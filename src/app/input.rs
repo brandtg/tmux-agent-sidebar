@@ -116,14 +116,13 @@ pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
     }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
-    // Undo window: while the last delete / clear-completed is still
-    // fresh, a plain `u` (Google's ⌘Z, terminal-flavored) restores it
-    // from any focus that is not a text input. The TODO add/edit line
-    // and the search line type `u` / `z` into their buffers instead
-    // (they own the keyboard while open), and the popups above own
-    // theirs. Outside the window the arm is inert — `u` is not bound
-    // anywhere else, so this is a transient claim, not a global
-    // rebinding.
+    // Undo: a plain `u` (Google's ⌘Z, terminal-flavored) pops the newest
+    // delete / clear-completed from the TODO undo history, from any focus
+    // that is not a text input. The TODO add/edit line and the search
+    // line type `u` / `z` into their buffers instead (they own the
+    // keyboard while open), and the popups above own theirs. With an
+    // empty history the arm is inert — `u` is not bound anywhere else,
+    // so this is a transient claim, not a global rebinding.
     let undo_key = (key.code == KeyCode::Char('u') && key.modifiers == KeyModifiers::NONE)
         || (key.code == KeyCode::Char('z') && ctrl);
     if undo_key {
@@ -1987,7 +1986,7 @@ mod tests {
     // ─── u (undo delete / clear-completed) ───────────────────────────
 
     #[test]
-    fn u_restores_a_deleted_todo_within_the_window() {
+    fn u_restores_a_deleted_todo() {
         let mut state = state_with_three_panes();
         state.todos.items = todo_items(&["a", "b", "c"]);
         handle_key_event(key(KeyCode::Char('t')), &mut state);
@@ -1995,7 +1994,10 @@ mod tests {
         handle_key_event(key(KeyCode::Char('x')), &mut state);
 
         assert_eq!(todo_texts(&state), vec!["a", "c"]);
-        assert!(state.todos.undo.is_some(), "the delete stashes the item");
+        assert!(
+            !state.todos.undo_stack.is_empty(),
+            "the delete stashes the item"
+        );
         assert!(
             state.flash.is_none(),
             "no banner — the list is the feedback"
@@ -2008,7 +2010,7 @@ mod tests {
             vec!["a", "b", "c"],
             "the stash is restored in place"
         );
-        assert!(state.todos.undo.is_none());
+        assert!(state.todos.undo_stack.is_empty());
     }
 
     #[test]
@@ -2032,7 +2034,7 @@ mod tests {
         handle_key_event(key(KeyCode::Char('u')), &mut state);
         assert_eq!(todo_texts(&state), vec!["a", "b"], "file order restored");
         assert!(state.todos.items[0].done, "the done flag comes back too");
-        assert!(state.todos.undo.is_none());
+        assert!(state.todos.undo_stack.is_empty());
     }
 
     #[test]
@@ -2047,7 +2049,7 @@ mod tests {
         // Same inside the focused panel.
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('u')), &mut state);
-        assert!(state.todos.undo.is_none());
+        assert!(state.todos.undo_stack.is_empty());
         assert_eq!(state.focus_state.focus, Focus::Todos, "u claims no focus");
     }
 
@@ -2057,7 +2059,7 @@ mod tests {
         state.todos.items = todo_items(&["a", "b"]);
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('x')), &mut state); // stash pending
-        assert!(state.todos.undo.is_some());
+        assert!(!state.todos.undo_stack.is_empty());
 
         handle_key_event(key(KeyCode::Char('a')), &mut state); // open add line
         handle_key_event(key(KeyCode::Char('u')), &mut state);
@@ -2067,7 +2069,7 @@ mod tests {
             Some("u"),
             "the add line owns the keyboard"
         );
-        assert!(state.todos.undo.is_some(), "undo did not fire");
+        assert!(!state.todos.undo_stack.is_empty(), "undo did not fire");
         assert_eq!(todo_texts(&state), vec!["b"], "the item stays deleted");
     }
 
@@ -2086,7 +2088,7 @@ mod tests {
             "bu",
             "the edit buffer owns the keyboard"
         );
-        assert!(state.todos.undo.is_some(), "undo did not fire");
+        assert!(!state.todos.undo_stack.is_empty(), "undo did not fire");
     }
 
     #[test]
@@ -2106,7 +2108,7 @@ mod tests {
             vec!["a", "b"],
             "the banner's u works from the agent list too"
         );
-        assert!(state.todos.undo.is_none());
+        assert!(state.todos.undo_stack.is_empty());
     }
 
     #[test]
@@ -2115,7 +2117,7 @@ mod tests {
         state.todos.items = todo_items(&["a", "b"]);
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('x')), &mut state);
-        assert!(state.todos.undo.is_some());
+        assert!(!state.todos.undo_stack.is_empty());
 
         handle_key_event(ctrl_key('u'), &mut state);
 
@@ -2124,7 +2126,7 @@ mod tests {
             vec!["b"],
             "only the plain u is the undo key"
         );
-        assert!(state.todos.undo.is_some());
+        assert!(!state.todos.undo_stack.is_empty());
     }
 
     #[test]
@@ -2133,14 +2135,14 @@ mod tests {
         state.todos.items = todo_items(&["a", "b"]);
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('x')), &mut state);
-        assert!(state.todos.undo.is_some());
+        assert!(!state.todos.undo_stack.is_empty());
 
         handle_key_event(key(KeyCode::Esc), &mut state);
         handle_key_event(key(KeyCode::Char('/')), &mut state);
         handle_key_event(key(KeyCode::Char('u')), &mut state);
 
         assert_eq!(state.search.query, "u", "the search line owns u");
-        assert!(state.todos.undo.is_some(), "undo did not fire");
+        assert!(!state.todos.undo_stack.is_empty(), "undo did not fire");
     }
 
     // ─── f (flag) ────────────────────────────────────────────────────

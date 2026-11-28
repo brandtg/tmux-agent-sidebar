@@ -1,42 +1,31 @@
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
 
 use super::{AppState, Focus, PopupOpResult, TodoScope};
 use crate::todo::TodoItem;
 
-/// How long a delete / clear-completed stays undoable. Matches the
-/// clear-completed flash banner's own 4-second window so the stash and
-/// the banner that names `u` as the undo key expire together (a plain
-/// delete sets no banner — `?` documents the key).
-const UNDO_WINDOW: Duration = Duration::from_secs(4);
-
-/// A delete / clear-completed stashed for the undo window. `items` keeps
-/// each removed item with its original index into `TodoState.items`;
-/// `file_stamp` is the file state the deletion landed in, so a write by
-/// another instance during the window invalidates the stash (restoring
-/// over newer external state would resurrect stale data).
+/// One delete / clear-completed in the undo history. `items` keeps each
+/// removed item with its index into `TodoState.items` at the moment of
+/// the removal, so entries compose in LIFO order (each restore puts the
+/// file back to the state the next-older entry expects). `landed` says
+/// whether the removal reached the backing file: a failed-persistence
+/// delete / clear removes the items from memory only — the file still
+/// holds them — so the undo must not write, or `update_in` would insert
+/// a second copy of items the file never lost.
 #[derive(Debug, Clone)]
 pub struct TodoUndo {
     pub items: Vec<(usize, TodoItem)>,
-    pub deadline: Instant,
-    pub file_stamp: Option<(SystemTime, u64)>,
-    /// Whether the removal actually reached the backing file. A
-    /// failed-persistence delete / clear removes the items from memory
-    /// only — the file still holds them — so the undo must restore
-    /// memory-only, or `update_in` would insert a second copy of items
-    /// the file never lost.
     pub landed: bool,
 }
 
 /// Outcome of an undo attempt. Only [`TodosUndo::NoStash`] stays silent
-/// (`u` outside an undo window is not an error); an expired or
-/// stale-stash refuse is surfaced so the key does not appear dead while
-/// the "u to undo" banner may still be on screen (audit 2026-11-25
-/// L-inp-1).
+/// (`u` with an empty history is not an error); a stale-history refuse
+/// is surfaced so the key does not appear dead while the "u to undo"
+/// banner may still be on screen (audit 2026-11-25 L-inp-1).
 pub(crate) enum TodosUndo {
     Restored,
     NoStash,
-    Expired,
+    Stale,
 }
 
 /// In-progress text edit for one item, opened with `e`. The buffer is
@@ -88,10 +77,14 @@ pub struct TodoState {
     pub error: Option<String>,
     /// Directory backing the list. `None` means in-memory only.
     pub dir: Option<PathBuf>,
-    /// The last destructive action (delete / clear-completed) stashed for
-    /// the undo window: `u` while this is `Some` and unexpired restores
-    /// the items. A new destructive action replaces the stash.
-    pub undo: Option<TodoUndo>,
+    /// The undo history: every delete / clear-completed this instance
+    /// made, newest last, kept for the lifetime of the process. `u`
+    /// pops the newest entry and restores it; a write by another
+    /// instance invalidates the whole history (the entries are relative
+    /// to this instance's own mutation sequence), so
+    /// `refresh_if_changed` clears it when it reloads an external
+    /// change.
+    pub undo_stack: Vec<TodoUndo>,
     /// True while a resume launch (`r`) runs on the popup-op worker:
     /// the window burst lands a second or two later, so a second press
     /// before the result arrives would launch a duplicate window
@@ -170,7 +163,11 @@ impl TodoState {
     }
 
     /// Reload when another instance changed the file. Cheap enough to run
-    /// once per refresh tick: one `stat` per second.
+    /// once per refresh tick: one `stat` per second. An external change
+    /// also clears the undo history: the stashed indices are relative to
+    /// this instance's own mutation sequence, and a list another
+    /// instance rewrote no longer matches them (restoring over newer
+    /// external state would resurrect stale data).
     pub fn refresh_if_changed(&mut self, hide_completed: bool) {
         let Some(dir) = self.dir.clone() else {
             return;
@@ -180,6 +177,7 @@ impl TodoState {
             return;
         }
         self.file_stamp = stamp;
+        self.undo_stack.clear();
         match crate::todo::load_in(&dir) {
             Ok(items) => {
                 self.items = items;
@@ -436,10 +434,10 @@ impl TodoState {
         self.selected = self.items.len().saturating_sub(1);
     }
 
-    /// Delete every completed item (both visible and hidden), stashing
-    /// them with their original indices for the undo window. Returns the
-    /// removed items in file order; empty when there was nothing to clear
-    /// (and no undo was stashed).
+    /// Delete every completed item (both visible and hidden), recording
+    /// them in the undo history with their indices at removal time.
+    /// Returns the removed items in file order; empty when there was
+    /// nothing to clear (and no entry was recorded).
     pub fn clear_completed(&mut self, hide_completed: bool) -> Vec<(usize, TodoItem)> {
         if !self.items.iter().any(|item| item.done) {
             return Vec::new();
@@ -541,10 +539,10 @@ impl TodoState {
         }
     }
 
-    /// Delete the item at `index`, stashing it for the undo window.
+    /// Delete the item at `index`, recording it in the undo history.
     /// Returns the deleted item, or `None` when nothing was deleted
     /// (bad index, or a concurrent edit that already removed the file
-    /// slot) — no undo is stashed in that case.
+    /// slot) — no history entry is recorded in that case.
     pub fn delete(&mut self, index: usize, hide_completed: bool) -> Option<TodoItem> {
         if index >= self.items.len() {
             return None;
@@ -586,61 +584,105 @@ impl TodoState {
         // A concurrent edit that shrank the file skipped the removal and
         // left a shorter `items` behind; keep the selection pinned before
         // either return — the `?` included.
+        if let Some((index, item)) = removed {
+            // Advance within the completed block when a completed item
+            // goes: the completed item that now holds its block rank
+            // (the next one) takes the selection, so repeated `x` walks
+            // the block instead of jumping onto an open item when the
+            // block runs out (2026-11-28 lost-todos report). Open items
+            // keep the old nearest-at-or-after clamp.
+            if item.done {
+                self.select_completed_neighbor(index, hide_completed);
+            } else {
+                self.clamp_selection(hide_completed);
+            }
+            self.stash(vec![(index, item.clone())], landed);
+            return Some(item);
+        }
         self.clamp_selection(hide_completed);
-        let (index, item) = removed?;
-        self.stash(vec![(index, item.clone())], landed);
-        Some(item)
+        None
     }
 
-    /// Record a destructive action's removals as the pending undo: the
-    /// stash is relative to the file state after the write, so a later
-    /// write by another instance invalidates it. `landed` says whether
-    /// the removal reached the backing file (see [`TodoUndo::landed`]).
-    /// A new destructive action replaces any still-pending stash.
+    /// Keep the selection inside the completed block after deleting the
+    /// completed item at `deleted`: select the completed item that now
+    /// holds its block rank (the next one in display order), the last
+    /// completed item when the deleted one was the last, or fall back to
+    /// the ordinary clamp when no completed items remain (or the
+    /// completed section is collapsed, where completed items are not
+    /// selectable anyway).
+    fn select_completed_neighbor(&mut self, deleted: usize, hide_completed: bool) {
+        if hide_completed {
+            self.clamp_selection(hide_completed);
+            return;
+        }
+        // Rank of the deleted item among the completed items that came
+        // before it — the position it held in the completed block.
+        let rank = self.items[..deleted.min(self.items.len())]
+            .iter()
+            .filter(|item| item.done)
+            .count();
+        let done: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.done)
+            .map(|(index, _)| index)
+            .collect();
+        match done.get(rank).or_else(|| done.last()) {
+            Some(&index) => self.selected = index,
+            None => self.clamp_selection(hide_completed),
+        }
+    }
+
+    /// Record a destructive action's removals in the undo history: the
+    /// entries are relative to this instance's own mutation sequence, so
+    /// a later write by another instance invalidates all of them (see
+    /// `refresh_if_changed` and the fresh-stat check in `undo`).
+    /// `landed` says whether the removal reached the backing file (see
+    /// [`TodoUndo::landed`]).
     fn stash(&mut self, items: Vec<(usize, TodoItem)>, landed: bool) {
-        self.undo = Some(TodoUndo {
-            deadline: Instant::now() + UNDO_WINDOW,
-            file_stamp: self.file_stamp,
-            landed,
-            items,
-        });
+        self.undo_stack.push(TodoUndo { items, landed });
     }
 
-    /// Restore the stashed items if the undo window is still open: the
-    /// deadline must not have passed and the file must not have changed
-    /// since the deletion (a write by another instance would make the
-    /// stashed indices stale — restoring over a newer state would
-    /// resurrect stale data). An invalid stash is refused with
-    /// [`TodosUndo::Expired`] so the caller can say why the key
-    /// no-oped; only the no-stash case stays silent.
+    /// Pop the newest entry from the undo history and restore its items.
+    /// The history is kept for the lifetime of the process — no time
+    /// window — but it only covers this instance's own mutations: when
+    /// the file changed underneath (a write by another instance that the
+    /// refresh tick has not picked up yet; the freshness check stats the
+    /// file fresh rather than trusting the per-tick `self.file_stamp`
+    /// cache, which can lag the disk by up to one refresh tick), the
+    /// whole history is dropped and [`TodosUndo::Stale`] returned rather
+    /// than resurrecting items over newer external state.
     ///
-    /// The freshness check stats the file fresh rather than trusting the
-    /// per-tick `self.file_stamp` cache, which can lag the disk by up to
-    /// one refresh tick — an external write inside that window must still
-    /// refuse the restore.
+    /// The items go back to the positions they held at the moment of
+    /// their removal: entries are applied in descending index order,
+    /// each at its original index minus the count of still-missing
+    /// earlier entries in the same stash (every earlier removed item
+    /// shifted the slot left by one). Entries compose in LIFO order: the
+    /// newest restore puts the file back to the state the next-older
+    /// entry's indices expect. Mutations that are not undoable
+    /// themselves (toggles, adds, edits, moves) may shift an older
+    /// entry's landing slot slightly; insertion never overwrites, so no
+    /// item can be lost by a restore.
     ///
-    /// The items go back to their original positions: entries are
-    /// applied in descending index order, each at its original index
-    /// minus the count of still-missing earlier entries (every earlier
-    /// removed item shifted the slot left by one), so the pre-delete
-    /// order comes back. When the removal reached the file the restore
-    /// persists through `update_in` like every other mutation; on a
-    /// persistence failure the restore still lands in memory and the
-    /// error is surfaced in the panel. When the removal never reached
-    /// the file (failed persistence) the restore is memory-only — the
-    /// file still holds the items, and a write would duplicate them.
+    /// When the removal reached the file the restore persists through
+    /// `update_in` like every other mutation; on a persistence failure
+    /// the restore still lands in memory and the error is surfaced in
+    /// the panel. When the removal never reached the file
+    /// (failed persistence) the file still holds the items — a reload
+    /// restores them without duplicating, whether memory still misses
+    /// them or already matches the file again.
     pub(crate) fn undo(&mut self, hide_completed: bool) -> TodosUndo {
-        let Some(undo) = self.undo.take() else {
+        if self.undo_stack.is_empty() {
             return TodosUndo::NoStash;
-        };
-        if Instant::now() >= undo.deadline {
-            return TodosUndo::Expired;
         }
         if let Some(dir) = self.dir.clone()
-            && crate::todo::stamp_in(&dir) != undo.file_stamp
+            && crate::todo::stamp_in(&dir) != self.file_stamp
         {
-            return TodosUndo::Expired;
+            self.undo_stack.clear();
+            return TodosUndo::Stale;
         }
+        let undo = self.undo_stack.pop().expect("the stack is non-empty");
         let mut entries = undo.items;
         entries.sort_unstable_by_key(|(index, _)| *index);
         let restore = |items: &mut Vec<TodoItem>| {
@@ -667,12 +709,12 @@ impl TodoState {
                     self.error = Some(format!("save failed: {err}"));
                 }
             },
-            // The removal never reached the file: memory is the only
-            // place the items are missing, so restoring there lands back
-            // in sync — which also retires the stale save error.
+            // The removal never reached the file: the file is the source
+            // of truth and never lost the items, so reading it back
+            // restores them (and retires a stale save error) without
+            // ever writing a second copy.
             Some(_) => {
-                restore(&mut self.items);
-                self.error = None;
+                self.reload();
             }
         }
         self.clamp_selection(hide_completed);
@@ -949,8 +991,9 @@ impl AppState {
     }
 
     /// Delete the selected item. No banner: the list changing is the
-    /// feedback, and the undo window is documented under `?` (`u` /
-    /// Ctrl-z). The stash still expires after [`UNDO_WINDOW`].
+    /// feedback, and the undo history is documented under `?` (`u` /
+    /// Ctrl-z). The deletion stays undoable for the lifetime of the
+    /// process.
     pub fn delete_todo_selected(&mut self) {
         let index = self.todos.selected;
         self.todos.delete(index, self.global.todo_hide_completed);
@@ -1071,8 +1114,8 @@ impl AppState {
         }
     }
 
-    /// Clear the completed section and offer the 4-second undo window
-    /// through the flash banner.
+    /// Clear the completed section, keeping every removed item undoable
+    /// with `u` for the lifetime of the process.
     pub fn clear_completed_todos(&mut self) {
         let removed = self.todos.clear_completed(self.global.todo_hide_completed);
         if removed.is_empty() {
@@ -1081,17 +1124,17 @@ impl AppState {
         self.set_flash(format!("cleared {} completed · u to undo", removed.len()));
     }
 
-    /// Restore the last delete / clear-completed while its undo window
-    /// is open. A silent no-op when there is no pending stash; an
-    /// expired window or a changed file flashes instead of silently
-    /// eating the key while the "u to undo" banner may still be on
-    /// screen (audit 2026-11-25 L-inp-1).
+    /// Pop the newest delete / clear-completed from the undo history and
+    /// restore it. A silent no-op when the history is empty; a
+    /// changed-elsewhere refuse flashes instead of silently eating the
+    /// key while the "u to undo" banner may still be on screen (audit
+    /// 2026-11-25 L-inp-1).
     pub fn undo_todo_last(&mut self) -> bool {
         match self.todos.undo(self.global.todo_hide_completed) {
             TodosUndo::Restored => true,
             TodosUndo::NoStash => false,
-            TodosUndo::Expired => {
-                self.set_flash_error("undo expired — list changed");
+            TodosUndo::Stale => {
+                self.set_flash_error("undo cleared — the list changed elsewhere");
                 false
             }
         }
@@ -2320,6 +2363,89 @@ mod tests {
         assert_eq!(state.todos.selected, 0);
     }
 
+    #[test]
+    fn deleting_a_completed_item_advances_to_the_next_completed() {
+        // 2026-11-28 lost-todos report: repeated `x` on the completed
+        // block used to fall off its end — the old nearest-at-or-after
+        // clamp landed the selection on the last open item once the
+        // block ran out, and the next `x` deleted real work.
+        let mut state = state_with(vec![
+            item("a", false),
+            item("b", true),
+            item("c", true),
+            item("d", true),
+        ]);
+        state.todos.selected = 1; // b, first completed
+
+        state.delete_todo_selected();
+        assert_eq!(state.todos.selected, 1, "c took b's block rank");
+
+        state.delete_todo_selected();
+        assert_eq!(state.todos.selected, 1, "d took c's block rank");
+
+        state.delete_todo_selected();
+        assert_eq!(
+            state.todos.selected, 0,
+            "the block is empty; the clamp picks the last open item"
+        );
+        assert_eq!(
+            state
+                .todos
+                .items
+                .iter()
+                .map(|i| i.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a"],
+            "the open item was never touched"
+        );
+    }
+
+    #[test]
+    fn deleting_the_last_completed_item_selects_the_previous_completed() {
+        let mut state = state_with(vec![item("a", false), item("b", true), item("c", true)]);
+        state.todos.selected = 2; // c, the last completed
+
+        state.delete_todo_selected();
+
+        assert_eq!(state.todos.selected, 1, "selection stays in the block");
+        assert_eq!(
+            state
+                .todos
+                .items
+                .iter()
+                .map(|i| i.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+    }
+
+    #[test]
+    fn deleting_a_completed_item_in_an_interleaved_list_stays_in_the_block() {
+        // The nearest-at-or-after clamp used to walk straight into the
+        // open block whenever the next item in file order was open; the
+        // completed-block rank keeps the selection on completed rows.
+        let mut state = state_with(vec![
+            item("a", false),
+            item("b", true),
+            item("c", false),
+            item("d", true),
+        ]);
+        state.todos.selected = 1; // b
+
+        state.delete_todo_selected();
+
+        assert_eq!(state.todos.selected, 2, "d — not the open c — is selected");
+        assert_eq!(
+            state
+                .todos
+                .items
+                .iter()
+                .map(|i| i.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "c", "d"]
+        );
+    }
+
     // ─── y (yank to clipboard) ──────────────────────────────────────
 
     #[test]
@@ -2523,7 +2649,10 @@ mod tests {
 
         state.delete_todo_selected();
         assert_eq!(state.todos.items.len(), 2);
-        assert!(state.todos.undo.is_some(), "the delete stashes the item");
+        assert!(
+            !state.todos.undo_stack.is_empty(),
+            "the delete stashes the item"
+        );
 
         state.undo_todo_last();
 
@@ -2537,7 +2666,7 @@ mod tests {
             vec!["a", "b", "c"],
             "b is back in its original slot"
         );
-        assert!(state.todos.undo.is_none(), "the stash is consumed");
+        assert!(state.todos.undo_stack.is_empty(), "the stash is consumed");
         assert_eq!(state.todos.selected, 1, "selection lands back on b");
     }
 
@@ -2564,45 +2693,22 @@ mod tests {
         assert!(!state.todos.items[1].done && state.todos.items[1].text == "b");
         assert!(state.todos.items[2].done && state.todos.items[2].text == "c");
         assert!(!state.todos.items[3].done && state.todos.items[3].text == "d");
-        assert!(state.todos.undo.is_none());
+        assert!(state.todos.undo_stack.is_empty());
     }
 
     #[test]
-    fn undo_is_a_no_op_after_the_deadline() {
-        let mut state = state_with(vec![item("a", false), item("b", false)]);
-        state.todos.selected = 0;
-        state.delete_todo_selected();
-
-        // Rewind the deadline into the past: the window has passed.
-        state.todos.undo.as_mut().unwrap().deadline = Instant::now() - Duration::from_secs(1);
-
-        assert!(!state.undo_todo_last());
-        assert_eq!(
-            state.todos.items.len(),
-            1,
-            "the expired stash is dropped with the item gone"
-        );
-        assert!(state.todos.undo.is_none());
-    }
-
-    #[test]
-    fn undo_with_no_pending_stash_is_a_no_op() {
-        let mut state = state_with(vec![item("a", false)]);
-        assert!(!state.undo_todo_last());
-        assert_eq!(state.todos.items.len(), 1);
-        assert!(state.todos.undo.is_none());
-    }
-
-    #[test]
-    fn a_new_destructive_action_replaces_the_undo_stash() {
+    fn undo_restores_deletes_in_lifo_order() {
+        // The history keeps every deletion for the lifetime of the
+        // process; `u` walks it newest-first (2026-11-28 lost-todos
+        // report: the single-slot stash used to make one late `u`
+        // permanent).
         let mut state = state_with(vec![item("a", false), item("b", false), item("c", false)]);
         state.todos.selected = 1;
-        state.delete_todo_selected(); // stash b
+        state.delete_todo_selected(); // b gone
         state.todos.selected = 0;
-        state.delete_todo_selected(); // stash a, replacing b
+        state.delete_todo_selected(); // a gone
 
-        state.undo_todo_last();
-
+        assert!(state.undo_todo_last());
         assert_eq!(
             state
                 .todos
@@ -2611,7 +2717,53 @@ mod tests {
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
             vec!["a", "c"],
-            "only the newest deletion is undoable"
+            "the newest deletion comes back first"
+        );
+
+        assert!(state.undo_todo_last());
+        assert_eq!(
+            state
+                .todos
+                .items
+                .iter()
+                .map(|i| i.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b", "c"],
+            "then the older one, each at its slot at removal time"
+        );
+    }
+
+    #[test]
+    fn undo_with_no_pending_stash_is_a_no_op() {
+        let mut state = state_with(vec![item("a", false)]);
+        assert!(!state.undo_todo_last());
+        assert_eq!(state.todos.items.len(), 1);
+        assert!(state.todos.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn the_undo_history_survives_unrelated_mutations() {
+        // Toggles and adds between deletions do not invalidate the older
+        // entries: LIFO restores compose with them (insert-only, so no
+        // item can be lost by a restore).
+        let mut state = state_with(vec![item("a", false), item("b", false)]);
+        state.todos.selected = 0;
+        state.delete_todo_selected(); // stash a
+        state.toggle_todo_selected(); // toggle b (no index shift)
+        state.begin_todo_add();
+        state.todo_input_push_char('x');
+        state.commit_todo_add(); // appends x
+
+        assert!(state.undo_todo_last());
+        assert_eq!(
+            state
+                .todos
+                .items
+                .iter()
+                .map(|i| i.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b", "x"],
+            "a comes back in front of the untouched tail"
         );
     }
 
@@ -2627,9 +2779,11 @@ mod tests {
             state.flash.is_none(),
             "the list changing is the feedback; no banner"
         );
-        assert!(state.todos.undo.is_some(), "the undo stash still arms");
+        assert!(
+            !state.todos.undo_stack.is_empty(),
+            "the undo history still arms"
+        );
     }
-
     #[test]
     fn clear_completed_flashes_the_undo_banner() {
         let mut state = state_with(vec![item("a", true), item("b", true), item("c", false)]);
@@ -2646,12 +2800,12 @@ mod tests {
     fn a_changeless_delete_or_clear_stashes_and_flashes_nothing() {
         let mut state = state_with(Vec::new());
         state.delete_todo_selected();
-        assert!(state.todos.undo.is_none());
+        assert!(state.todos.undo_stack.is_empty());
         assert!(state.flash.is_none(), "an empty-list delete is a no-op");
 
         state.todos.items = vec![item("open", false)];
         state.clear_completed_todos();
-        assert!(state.todos.undo.is_none());
+        assert!(state.todos.undo_stack.is_empty());
         assert!(state.flash.is_none(), "a no-completed clear is a no-op");
     }
 
@@ -2759,8 +2913,9 @@ mod tests {
         state.todos.selected = 0;
         state.delete_todo_selected();
 
-        // Another instance edits the list while the window is open; the
-        // per-tick refresh picks it up and moves the stamp.
+        // Another instance edits the list while the undo history is
+        // pending; the per-tick refresh picks it up and clears the
+        // history.
         crate::todo::update_in(tmp.path(), |items| {
             items.push(TodoItem {
                 text: "c".into(),
@@ -2784,7 +2939,7 @@ mod tests {
             vec!["b", "c"],
             "the external state stands; the deleted item stays gone"
         );
-        assert!(state.todos.undo.is_none());
+        assert!(state.todos.undo_stack.is_empty());
     }
 
     #[test]
@@ -2825,7 +2980,7 @@ mod tests {
             2,
             "the external write stands untouched"
         );
-        assert!(state.todos.undo.is_none());
+        assert!(state.todos.undo_stack.is_empty());
     }
 
     #[test]
