@@ -49,7 +49,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl-↑ / Ctrl-k", "Move task up"),
             ("d / x", "Delete the selected task"),
             ("D", "Clear completed"),
-            ("u / Ctrl-z", "Undo delete/clear (4 s)"),
+            ("u / Ctrl-z", "Undo delete/clear"),
             ("H", "Show / hide completed"),
             ("Esc", "Save / back to list"),
         ],
@@ -261,7 +261,7 @@ mod tests {
         │ Ctrl-↑ / Ctrl-k  Move task up            │
         │ d / x            Delete the selected task│
         │ D                Clear completed         │
-        │ u / Ctrl-z       Undo delete/clear (4 s) │
+        │ u / Ctrl-z       Undo delete/clear       │
         │ H                Show / hide completed   │
         │ Esc              Save / back to list     │
         │                                          │
@@ -321,7 +321,7 @@ mod tests {
         let last = render_help_text(&mut state, 44, 12);
         insta::assert_snapshot!(last, @"
         ╭ shortcuts · esc to close · j/k scrolls ──╮
-        │ u / Ctrl-z       Undo delete/clear (4 s) │
+        │ u / Ctrl-z       Undo delete/clear       │
         │ H                Show / hide completed   │
         │ Esc              Save / back to list     │
         │                                          │
