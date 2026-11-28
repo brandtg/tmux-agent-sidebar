@@ -155,3 +155,13 @@ rough on light terminals.
 - 2026-11-18 — Track created from the tmux 3.8 CHANGES review. Codebase
   confirmed already 3.8-tolerant (layout strings, show -g quoting). All
   batches open; T0 gates T1-T5. main @ 566eeae (v1.3.3).
+- 2026-11-28 — Arrangement replay shipped (window resize drift): the
+  maintain-width hook now keeps a rolling `#{window_layout}` snapshot per
+  sidebar window and replays it proportionally — sidebar pinned at its
+  configured width — whenever the window changes size, instead of letting
+  tmux's equal-share redistribution re-carve the arrangement on every
+  `window-size latest` session switch. This replaces and removes the
+  `layouts --keep` window-layout-changed hook (its builtin rebuild
+  destroyed user proportions the replay now preserves); `@sidebar_layout_base`
+  remains solely for the close-path builtin restore. Gated by
+  `@sidebar_layout_replay` (default on) and the JSON-layout version check.

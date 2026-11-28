@@ -387,8 +387,9 @@ fn close_sidebar(sidebar_pane: &str, window_id: &str) {
     // sweep, the popup view's session sweep, the duplicate collapse —
     // the auto-hide restore must not second-guess it. The maintain-width
     // hide re-writes the marker right after its own close call, so this
-    // clear makes the hide the only path that leaves one behind.
-    clear_auto_hidden_marker(window_id);
+    // clear makes the hide the only path that leaves one behind. The
+    // arrangement snapshot goes with it (see clear_close_path_state).
+    clear_close_path_state(window_id);
 }
 
 /// Write the auto-hide marker on `window_id`: its last sidebar close was
@@ -398,16 +399,30 @@ fn set_auto_hidden_marker(window_id: &str) {
     let _ = tmux::set_window_option(window_id, tmux::SIDEBAR_AUTO_HIDDEN, "1");
 }
 
-/// Remove the auto-hide marker (unset, matching how the saved-layout
-/// snapshot is cleared).
-fn clear_auto_hidden_marker(window_id: &str) {
-    let _ = tmux::run_tmux(&[
-        "set",
-        "-wu",
-        "-t",
-        window_id,
-        "--",
-        tmux::SIDEBAR_AUTO_HIDDEN,
+/// Clear the close-path window state in one chained client: the
+/// auto-hide marker (every close path clears it so only an auto-hide
+/// ever leaves one behind) and the arrangement snapshot (the replay's
+/// baseline describes the sidebar-bearing layout; once the sidebar is
+/// gone it is stale by one pane, and the next open re-snapshots from
+/// scratch on the hook's first firing).
+fn clear_close_path_state(window_id: &str) {
+    run_chained(&[
+        vec![
+            "set",
+            "-wu",
+            "-t",
+            window_id,
+            "--",
+            tmux::SIDEBAR_AUTO_HIDDEN,
+        ],
+        vec![
+            "set",
+            "-wu",
+            "-t",
+            window_id,
+            "--",
+            crate::cli::layouts::SIDEBAR_LAYOUT_SNAPSHOT,
+        ],
     ]);
 }
 
@@ -770,6 +785,15 @@ fn dedupe_window_sidebars() {
 /// window is direct evidence of a small viewport looking at it. Hook
 /// contexts without a client (server-side layout churn) pass nothing
 /// and fall back to the crossing rule alone.
+///
+/// For windows with a split sidebar the hook also drives the
+/// arrangement replay (`cli::layouts::maintain_window_layout`): the
+/// rolling `#{window_layout}` snapshot is refreshed on constant-size
+/// layout changes and rescaled — sidebar pinned at the configured
+/// width — whenever the window changes size, which is what keeps pane
+/// proportions stable across session switches (`window-size latest`
+/// resizes a stale-sized window on arrival, and tmux's redistribution
+/// re-carves every pane when it does).
 pub(crate) fn cmd_maintain_width(args: &[String]) -> i32 {
     let Some(window_id) = args.first().map(String::as_str) else {
         return 0;
@@ -889,7 +913,16 @@ pub(crate) fn cmd_maintain_width(args: &[String]) -> i32 {
     // `@sidebar_width_max`) — but only on an actual window-width change
     // and only when a max is configured, so pane-level layout churn and
     // configs without a cap behave exactly as before.
+    //
+    // The arrangement replay runs first: it restores the window's
+    // recorded proportions — sidebar pinned at the target — on every
+    // size change, which subsumes the re-clamp on windows it services.
+    // The re-clamp stays as the fallback for the shapes the replay
+    // skips (no snapshot yet, `@sidebar_layout_replay` off, tmux
+    // < 3.8, zoomed or floating panes); on a replayed window it sees
+    // the sidebar already at target and no-ops.
     if let Some(sidebar_pane) = &sidebar_pane {
+        crate::cli::layouts::maintain_window_layout(window_id, sidebar_pane);
         reclamp_sidebar_width(window_id, sidebar_pane, current_width, last_width);
     }
 
@@ -1079,6 +1112,12 @@ pub(crate) fn sidebar_width_cells_with(
 /// window growth across existing panes, so a percentage sidebar keeps
 /// widening with the screen even after creation — this re-pin is what
 /// makes `@sidebar_width_max` hold on an already-open sidebar.
+///
+/// Fallback only, since the arrangement replay subsumes it on windows
+/// it services (the replay pins the sidebar to the same target on
+/// every size change): this path covers windows the replay skips —
+/// no snapshot yet, `@sidebar_layout_replay` off, tmux < 3.8, zoomed
+/// or floating panes — under the same gates as before.
 ///
 /// Gated on an actual window-width change (the before/after pair from
 /// [`record_last_window_width`]) so ordinary `window-layout-changed`

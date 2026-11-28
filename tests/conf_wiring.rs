@@ -113,6 +113,37 @@ fn sidebar_auto_hide_is_seeded_to_on() {
 }
 
 #[test]
+fn sidebar_layout_replay_is_seeded_to_on() {
+    // The arrangement replay defaults on (it corrects the resize drift
+    // every `window-size latest` session switch produces); seeding keeps
+    // the default visible via `tmux show -g @sidebar_layout_replay`.
+    assert!(
+        CONF.contains(
+            "if -F '#{==:#{@sidebar_layout_replay},}' 'set -g @sidebar_layout_replay on'"
+        ),
+        "agent-sidebar.conf must seed @sidebar_layout_replay on"
+    );
+}
+
+#[test]
+fn retired_keep_hook_is_deduped_but_never_registered() {
+    // The `layouts --keep` window-layout-changed registration was
+    // superseded by the arrangement replay inside maintain-width (which
+    // restores the whole arrangement instead of rebuilding the recorded
+    // builtin). The registration must stay gone, while the dedupe line
+    // remains so an upgrade strips the stale hook from servers that
+    // loaded an older release.
+    let registrations: Vec<&str> = conf_lines_containing("layouts --keep")
+        .into_iter()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect();
+    assert!(
+        registrations.len() == 1 && registrations[0].contains("show-hooks"),
+        "exactly one non-comment --keep line (the dedupe) may exist, found: {registrations:?}"
+    );
+}
+
+#[test]
 fn sidebar_session_windows_is_seeded_to_off() {
     // The session-mode window level defaults to off; seeding it keeps the
     // default visible via `tmux show -g @sidebar_session_windows` (and
