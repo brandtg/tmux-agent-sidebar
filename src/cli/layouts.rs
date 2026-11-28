@@ -1379,24 +1379,19 @@ fn spread_proportional(old_sizes: &[u32], size: u32) -> Option<Vec<u32>> {
     let avail64 = u64::from(avail);
     let mut floors: Vec<u32> = Vec::with_capacity(n);
     let mut fracs: Vec<u64> = Vec::with_capacity(n);
-    let mut assigned: u64 = 0;
     for old in old_sizes {
         let scaled = avail64 * u64::from(*old);
-        let floor = scaled / total;
-        floors.push(u32::try_from(floor).ok()?);
+        floors.push(u32::try_from(scaled / total).ok()?);
         fracs.push(scaled % total);
-        assigned += floor;
     }
     // A heavy shrink can floor a child below the one-cell minimum.
     // (avail >= n is guaranteed by the bail above, so the clamp fits.)
-    {
-        for floor in &mut floors {
-            if *floor == 0 {
-                *floor = 1;
-            }
+    for floor in &mut floors {
+        if *floor == 0 {
+            *floor = 1;
         }
-        assigned = floors.iter().map(|s| u64::from(*s)).sum();
     }
+    let assigned: u64 = floors.iter().map(|s| u64::from(*s)).sum();
     let mut remainder = avail64 - assigned;
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|a, b| fracs[*b].cmp(&fracs[*a]).then(a.cmp(b)));
