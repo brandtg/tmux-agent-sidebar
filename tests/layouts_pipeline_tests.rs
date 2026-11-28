@@ -1,9 +1,11 @@
 //! End-to-end tests for the sidebar-aware builtin layouts: the real
 //! binary rebuilds tmux's builtin arrangements (prefix+M-1..M-5) with
-//! the sidebar pane pinned to its edge and width, re-pins it from the
-//! `--keep` hook, and restores the recorded base builtin when the
-//! sidebar closes. Same integration seam as toggle_pipeline_tests —
-//! real scoped tmux server, real binary, real geometry.
+//! the sidebar pane pinned to its edge and width, replays the window's
+//! recorded arrangement proportionally when the window changes size
+//! (the maintain-width hook's arrangement replay), and restores the
+//! recorded base builtin when the sidebar closes. Same integration seam
+//! as toggle_pipeline_tests — real scoped tmux server, real binary,
+//! real geometry.
 //!
 //! Same isolation rules as the other pipeline tests: throwaway server
 //! via `TMUX_TMPDIR`, serial execution (`make test-ignored`). The
@@ -319,52 +321,188 @@ fn layouts_main_vertical_gives_the_main_pane_its_width_next_to_the_sidebar() {
 
 #[test]
 #[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
-fn keep_hook_repins_a_drifted_sidebar_width() {
+fn maintain_width_replays_proportions_after_a_window_resize() {
     if skip_without_json_layouts() {
         return;
     }
     let server = ScopedServer::spawn();
     let sidebar = create_sidebar(&server);
-    let code = run_layouts(&["layouts", "even-vertical", &server.window]);
-    assert_eq!(code, 0);
 
-    // Simulate a layout change that redistributed the sidebar's
-    // columns (e.g. a pane close next to it).
+    // Snapshot the even arrangement (first maintain-width run records
+    // the live layout), then carve a non-uniform split: top pane 24
+    // rows, bottom 15. The second run adopts it as the baseline
+    // (constant-size layout change).
+    let code = run_toggle(&["maintain-width", &server.window]);
+    assert_eq!(code, 0);
     let status = Command::new("tmux")
-        .args(["resize-pane", "-t", &sidebar, "-x", "50"])
+        .args(["resize-pane", "-t", &server.pane, "-y", "24"])
         .status()
         .expect("tmux resize-pane");
     assert!(status.success());
-    assert_eq!(server.pane_geometry(&sidebar).2, 50);
+    let code = run_toggle(&["maintain-width", &server.window]);
+    assert_eq!(code, 0);
+    assert_eq!(server.pane_geometry(&server.pane), (31, 0, 129, 24));
 
-    let code = run_layouts(&["layouts", "--keep", &server.window]);
-    assert_eq!(code, 0, "--keep must exit 0");
+    // Resize the window the way `window-size latest` does on a session
+    // switch into a stale-sized window. tmux's redistribution drifts
+    // every pane (the sidebar grabs a share of the delta), so the
+    // sidebar is no longer at its configured width.
+    let status = Command::new("tmux")
+        .args(["resize-window", "-t", &server.window, "-x", "253"])
+        .status()
+        .expect("tmux resize-window");
+    assert!(status.success());
+    assert_ne!(
+        server.pane_geometry(&sidebar).2,
+        30,
+        "precondition: tmux's redistribution moved the sidebar"
+    );
+
+    // The replay restores the recorded proportions: sidebar pinned at
+    // 30 columns, the base subtree takes the freed 222, and the carved
+    // 24/15 height split survives exactly.
+    let code = run_toggle(&["maintain-width", &server.window]);
+    assert_eq!(code, 0);
     assert_eq!(
         server.pane_geometry(&sidebar),
         (0, 0, 30, 40),
-        "the keep hook re-pins the sidebar to the configured width"
+        "sidebar pinned at its configured width"
     );
+    assert_eq!(
+        server.pane_geometry(&server.pane),
+        (31, 0, 222, 24),
+        "top pane keeps its carved height and the freed width"
+    );
+    let other = server
+        .geometry()
+        .iter()
+        .map(|(id, ..)| id.clone())
+        .find(|id| *id != server.pane && *id != sidebar)
+        .expect("second base pane");
+    assert_eq!(
+        server.pane_geometry(&other),
+        (31, 25, 222, 15),
+        "bottom pane keeps its carved height"
+    );
+
+    // Idempotent: the hook re-fires after the replay's own
+    // select-layout and must not move anything.
+    let code = run_toggle(&["maintain-width", &server.window]);
+    assert_eq!(code, 0);
+    assert_eq!(server.pane_geometry(&sidebar), (0, 0, 30, 40));
+    assert_eq!(server.pane_geometry(&server.pane), (31, 0, 222, 24));
 }
 
 #[test]
 #[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
-fn keep_hook_is_inert_without_a_recorded_base() {
+fn maintain_width_adopts_constant_size_changes_and_never_fights_them() {
+    if skip_without_json_layouts() {
+        return;
+    }
     let server = ScopedServer::spawn();
     let sidebar = create_sidebar(&server);
-    // No `layouts` call: no base recorded. Drag the sidebar wide.
+    let code = run_toggle(&["maintain-width", &server.window]);
+    assert_eq!(code, 0);
+
+    // A manual sidebar widening is a constant-size layout change: the
+    // replay must adopt it as the new baseline, not revert it.
     let status = Command::new("tmux")
         .args(["resize-pane", "-t", &sidebar, "-x", "50"])
         .status()
         .expect("tmux resize-pane");
     assert!(status.success());
-
-    let code = run_layouts(&["layouts", "--keep", &server.window]);
+    let code = run_toggle(&["maintain-width", &server.window]);
     assert_eq!(code, 0);
     assert_eq!(
-        server.pane_geometry(&sidebar).2,
-        50,
-        "without a recorded base the keep hook must not touch geometry"
+        server.pane_geometry(&sidebar),
+        (0, 0, 50, 40),
+        "manual sidebar resize is respected at constant size"
     );
+
+    // A later window resize replays from the widened baseline: the
+    // sidebar is pinned back to its configured width (that policy is
+    // unchanged), and the base panes keep their proportions.
+    let status = Command::new("tmux")
+        .args(["resize-window", "-t", &server.window, "-x", "253"])
+        .status()
+        .expect("tmux resize-window");
+    assert!(status.success());
+    let code = run_toggle(&["maintain-width", &server.window]);
+    assert_eq!(code, 0);
+    assert_eq!(server.pane_geometry(&sidebar), (0, 0, 30, 40));
+    // The base subtree takes the freed 222 columns; the stacked split
+    // is preserved exactly (the fixture's -p 50 split gave the new
+    // bottom pane 20 rows, so the original top pane keeps 19).
+    let (l, _t, w, h) = server.pane_geometry(&server.pane);
+    assert_eq!((l, w), (31, 222));
+    assert_eq!(h, 19);
+}
+
+#[test]
+#[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
+fn maintain_width_self_heals_when_panes_change_then_replays() {
+    if skip_without_json_layouts() {
+        return;
+    }
+    let server = ScopedServer::spawn();
+    let sidebar = create_sidebar(&server);
+    let code = run_toggle(&["maintain-width", &server.window]);
+    assert_eq!(code, 0);
+
+    // A new base pane after the snapshot: the recorded arrangement no
+    // longer describes the window. A resize must NOT force the stale
+    // three-pane tree onto four panes.
+    let status = Command::new("tmux")
+        .args([
+            "split-window",
+            "-v",
+            "-p",
+            "50",
+            "-t",
+            &server.pane,
+            "sleep",
+            "300",
+        ])
+        .status()
+        .expect("tmux split-window");
+    assert!(status.success());
+    let status = Command::new("tmux")
+        .args(["resize-window", "-t", &server.window, "-x", "253"])
+        .status()
+        .expect("tmux resize-window");
+    assert!(status.success());
+    let code = run_toggle(&["maintain-width", &server.window]);
+    assert_eq!(code, 0);
+    assert_ne!(
+        server.pane_geometry(&sidebar).2,
+        30,
+        "a stale pane set must not be replayed"
+    );
+
+    // The skipped replay baselined the drifted four-pane layout; a
+    // further resize now replays proportionally with the sidebar
+    // pinned and all four panes tiled edge to edge.
+    let status = Command::new("tmux")
+        .args(["resize-window", "-t", &server.window, "-x", "200"])
+        .status()
+        .expect("tmux resize-window");
+    assert!(status.success());
+    let code = run_toggle(&["maintain-width", &server.window]);
+    assert_eq!(code, 0);
+    assert_eq!(server.pane_geometry(&sidebar), (0, 0, 30, 40));
+    let base: Vec<(u32, u32, u32, u32)> = server
+        .geometry()
+        .iter()
+        .filter(|(id, ..)| *id != sidebar)
+        .map(|(_, l, t, w, h)| (*l, *t, *w, *h))
+        .collect();
+    assert_eq!(base.len(), 3, "three base panes");
+    for (l, _t, w, _h) in &base {
+        assert_eq!(*l, 31, "no dead columns between sidebar and base panes");
+        assert_eq!(*w, 169, "base subtree fills the freed width");
+    }
+    let height_sum: u32 = base.iter().map(|(_, _, _, h)| h).sum();
+    assert_eq!(height_sum + 2, 40, "stacked base panes tile the height");
 }
 
 #[test]

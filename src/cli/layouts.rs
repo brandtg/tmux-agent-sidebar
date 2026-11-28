@@ -15,18 +15,27 @@
 //! full-height leaf at the window edge. Older tmux without JSON layout
 //! parsing falls back to the plain stock `select-layout`.
 //!
-//! Three entry points (see `cmd_layouts`):
+//! Two entry points (see `cmd_layouts`):
 //! - `layouts <builtin> [window]` — apply a sidebar-aware builtin
 //!   (bound to prefix+M-1..M-5 by the plugin conf) and record the
 //!   window's `@sidebar_layout_base`.
-//! - `layouts --keep <window>` — the `window-layout-changed` hook: when a
-//!   recorded window's sidebar width drifts from the target (a layout
-//!   change redistributed the columns), re-apply the recorded base
-//!   builtin with the sidebar re-pinned.
 //! - `layouts --restore-base <window>` — rebuild the recorded base
 //!   builtin over the window's remaining panes; the close path uses this
 //!   instead of the pre-sidebar layout snapshot so a toggle-off restores
 //!   the user's chosen arrangement at the current window size.
+//!
+//! The module also hosts the maintain-width hook's *arrangement replay*
+//! (`maintain_window_layout`): a rolling `#{window_layout}` snapshot per
+//! window that is rescaled proportionally — with the sidebar leaf pinned
+//! to its configured width — whenever the window changes size. Without
+//! it, tmux redistributes a resize one column at a time across every
+//! leaf pane (verified on 3.8: +100 columns spread +34/+33/+33 over a
+//! sidebar and two base panes), so every session switch into a
+//! stale-sized window re-carves the arrangement. A one-shot snapshot
+//! taken at sidebar creation would fight the user — arrangements change
+//! constantly — so the snapshot is refreshed from live state on every
+//! hook firing that does not resize, and is never more than one event
+//! behind the last split, kill, or manual resize.
 
 use std::collections::{HashMap, HashSet};
 
@@ -743,7 +752,6 @@ struct PaneRow {
     id: String,
     role: String,
     floating: bool,
-    width: u32,
 }
 
 /// Everything the layout paths need about a window, batched into three
@@ -765,7 +773,7 @@ fn probe_window(window_id: &str) -> Option<WindowProbe> {
         "-t",
         window_id,
         "-F",
-        "#{pane_id}|#{@pane_role}|#{pane_floating}|#{pane_width}",
+        "#{pane_id}|#{@pane_role}|#{pane_floating}",
     ])?;
 
     let meta = tmux::display_message(
@@ -816,7 +824,7 @@ fn probe_window(window_id: &str) -> Option<WindowProbe> {
 
     let mut panes = Vec::new();
     for line in panes_out.lines() {
-        let mut parts = line.splitn(4, '|');
+        let mut parts = line.splitn(3, '|');
         let Some(id) = parts.next() else {
             continue;
         };
@@ -827,7 +835,6 @@ fn probe_window(window_id: &str) -> Option<WindowProbe> {
             id: id.to_string(),
             role: parts.next().unwrap_or("").to_string(),
             floating: parts.next().unwrap_or("") == "1",
-            width: parts.next().unwrap_or("").trim().parse().unwrap_or(0),
         });
     }
     if panes.is_empty() {
@@ -881,10 +888,14 @@ fn version_supports_json_layouts(version: &str) -> bool {
 
 // ─── Command entry points ───────────────────────────────────────────
 
-/// `layouts` — dispatch for the apply, keep, and restore-base paths.
+/// `layouts` — dispatch for the apply and restore-base paths.
 pub(crate) fn cmd_layouts(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
-        Some("--keep") => cmd_keep(args.get(1).map(String::as_str)),
+        // Retired registration (superseded by the arrangement replay in
+        // the maintain-width hook): accepted as a no-op so the stale
+        // hook a server loaded from an older release never errors — the
+        // conf's dedupe line removes it on the next plugin reload.
+        Some("--keep") => 0,
         Some("--restore-base") => {
             if restore_base_builtin(args.get(1).map(String::as_str).unwrap_or("")) {
                 0
@@ -963,68 +974,6 @@ fn cmd_apply(name: &str, window_id: Option<&str>) -> i32 {
             passthrough_select_layout(window_id, name)
         }
     }
-}
-
-/// The `window-layout-changed` hook: re-pin a recorded window's sidebar
-/// when a layout change redistributed its width. A sidebar already at
-/// the target width (the common firing — our own writes, pane churn
-/// elsewhere in the window) is a cheap no-op.
-fn cmd_keep(window_id: Option<&str>) -> i32 {
-    let Some(window_id) = window_id.filter(|w| !w.is_empty()) else {
-        return 0;
-    };
-    // Cheap first gate (audit 2026-11-25 L-tmux-7): most firings are
-    // windows that never had a sidebar-aware builtin, and the recorded
-    // base is one display-message away. The full probe costs three
-    // spawns (list-panes, display-message, show-window-options) — pay
-    // it only for windows that could actually need a re-pin.
-    let base_hint = tmux::display_message(window_id, "#{@sidebar_layout_base}");
-    if base_hint.trim().is_empty() {
-        return 0;
-    }
-    let Some(probe) = probe_window(window_id) else {
-        return 0;
-    };
-    if probe.base.trim().is_empty() {
-        // The window never had a sidebar-aware builtin applied: stay out
-        // of the user's geometry entirely.
-        return 0;
-    }
-    let Some(sidebar) = probe.panes.iter().find(|pane| pane.role == "sidebar") else {
-        return 0;
-    };
-    let Some(target) = resolve_sidebar_target(&probe) else {
-        return 0;
-    };
-    if sidebar.width == target {
-        return 0;
-    }
-
-    let sidebar_ids: Vec<String> = probe
-        .panes
-        .iter()
-        .filter(|pane| pane.role == "sidebar")
-        .map(|pane| pane.id.clone())
-        .collect();
-    let base_ids: Vec<String> = probe
-        .panes
-        .iter()
-        .filter(|pane| pane.role != "sidebar")
-        .map(|pane| pane.id.clone())
-        .collect();
-    if base_ids.is_empty() {
-        return 0;
-    }
-    if let Some(json) = build_window_layout(
-        &probe,
-        probe.base.trim(),
-        &base_ids,
-        &sidebar_ids,
-        Some(&sidebar.id),
-    ) {
-        let _ = tmux::run_tmux(&["select-layout", "-t", window_id, &json]);
-    }
-    0
 }
 
 /// Rebuild the recorded base builtin over the window's remaining panes.
@@ -1118,6 +1067,455 @@ fn resolve_sidebar_target(probe: &WindowProbe) -> Option<u32> {
         probe.width,
     );
     cells.trim().parse().ok()
+}
+
+// ─── Arrangement replay (resize drift correction) ───────────────────
+
+/// Window-scoped rolling snapshot of the window's arrangement: the raw
+/// `#{window_layout}` string as last observed by the maintain-width
+/// hook. Refreshed on every hook firing that does not resize the window,
+/// so it is never more than one event behind the user's last split,
+/// kill, or manual resize; rescaled and re-applied when the window
+/// changes size. Cleared by every sidebar close path. The feature
+/// switch is `@sidebar_layout_replay` (read batched in `probe_replay`;
+/// seeded `on` by the conf — unset means on inside the binary).
+pub(crate) const SIDEBAR_LAYOUT_SNAPSHOT: &str = "@sidebar_layout_snapshot";
+
+/// Whether the replay may act on `window_id`: the feature switch is on
+/// and this tmux parses JSON layout trees (the snapshot grammar). The
+/// version probe mirrors `cmd_apply`'s gate; on older tmux the
+/// maintain-width caller keeps its plain width re-clamp fallback.
+fn replay_allowed(switch: &str) -> bool {
+    if !switch.trim().is_empty() && !switch.trim().eq_ignore_ascii_case("on") {
+        return false;
+    }
+    json_layouts_supported()
+}
+
+/// One batched probe of everything the replay decides on. `layout` is
+/// the live `#{window_layout}`, `snapshot` the stored
+/// [`SIDEBAR_LAYOUT_SNAPSHOT`].
+struct ReplayProbe {
+    width: u32,
+    height: u32,
+    zoomed: bool,
+    width_setting: String,
+    width_max: String,
+    replay_switch: String,
+    layout: String,
+    snapshot: String,
+}
+
+fn probe_replay(window_id: &str) -> Option<ReplayProbe> {
+    let meta = tmux::display_message(
+        window_id,
+        "#{window_width}|#{window_height}|#{window_zoomed_flag}|#{@sidebar_width}|#{@sidebar_width_max}|#{@sidebar_layout_replay}|#{window_layout}|#{@sidebar_layout_snapshot}",
+    );
+    let mut fields = meta.splitn(8, '|');
+    let width: u32 = fields.next()?.trim().parse().ok()?;
+    let height: u32 = fields.next()?.trim().parse().ok()?;
+    let zoomed = fields.next()?.trim() == "1";
+    let width_setting = fields.next()?.to_string();
+    let width_max = fields.next()?.to_string();
+    let replay_switch = fields.next()?.to_string();
+    let layout = fields.next()?.to_string();
+    let snapshot = fields.next()?.to_string();
+    Some(ReplayProbe {
+        width,
+        height,
+        zoomed,
+        width_setting,
+        width_max,
+        replay_switch,
+        layout,
+        snapshot,
+    })
+}
+
+/// The maintain-width hook's replay, run for every window with a
+/// role-tagged split sidebar on each firing. Three regimes:
+///
+/// 1. Nothing changed since the last observation (stored snapshot equals
+///    the live layout — the overwhelmingly common firing): return
+///    without a single write.
+/// 2. The layout changed at constant size (a pane split, closed, or
+///    manually resized; a stock builtin applied): the changed arrangement
+///    is the user's newest intent, so it becomes the new snapshot. No
+///    geometry is touched — a manual sidebar resize or a deliberate
+///    stock M-6/M-7 keeps what it produced.
+/// 3. The window changed size (a session switch into a stale-sized
+///    window with `window-size latest`, a client resize, an attach): the
+///    stored snapshot is rescaled proportionally to the new size with
+///    the sidebar leaf pinned to its configured width, and applied via
+///    `select-layout`. tmux's own redistribution cannot be corrected
+///    after the fact (it equalizes one column at a time, at every tree
+///    level), so the recorded pre-resize arrangement is the only usable
+///    source of truth.
+///
+/// Guards, in order: zoomed windows (the zoom layout is transient —
+/// neither replayed nor snapshotted), floating panes (not supported by
+/// the tree model), unparseable snapshots, and pane-set mismatches (a
+/// pane opened or closed since the snapshot — self-heals by refreshing).
+/// Every failure path degrades to regime 2 (refresh the snapshot), so
+/// the worst case is "no correction this firing", never a wrong layout.
+///
+/// After a replay the authored layout is stored as the new snapshot:
+/// hook re-fires then see regime 1 and stay silent. The replay is
+/// therefore idempotent under the multi-hook double fires
+/// `run-shell -b` produces.
+pub(crate) fn maintain_window_layout(window_id: &str, sidebar_pane: &str) {
+    let Some(probe) = probe_replay(window_id) else {
+        return;
+    };
+    if probe.width == 0 || probe.height == 0 || probe.zoomed || probe.layout.is_empty() {
+        return;
+    }
+    if !replay_allowed(&probe.replay_switch) {
+        return;
+    }
+
+    // Regime 1: the live layout is exactly what was last observed —
+    // the overwhelmingly common firing (our own writes, hook re-fires,
+    // state-only churn). Return before any further probing: the one
+    // batched display-message above is the whole cost. (The layout
+    // string carries the window size in its root, so equality also
+    // proves the size is unchanged.)
+    if probe.snapshot == probe.layout {
+        return;
+    }
+
+    // Something changed. The replay needs JSON layout trees (the
+    // snapshot grammar); on older tmux nothing is ever snapshotted and
+    // the caller's width re-clamp remains the only maintenance.
+    if !json_layouts_supported() {
+        return;
+    }
+
+    // Current pane identity: listing order (for index stamping) and the
+    // floating guard.
+    let panes_out = tmux::run_tmux(&[
+        "list-panes",
+        "-t",
+        window_id,
+        "-F",
+        "#{pane_id}|#{pane_floating}",
+    ])
+    .unwrap_or_default();
+    let mut pane_order: Vec<String> = Vec::new();
+    for line in panes_out.lines() {
+        let mut parts = line.splitn(2, '|');
+        let Some(id) = parts.next() else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        if parts.next().unwrap_or("") == "1" {
+            // A floating pane in the window: the tree model does not
+            // cover it. Leave both geometry and snapshot alone.
+            return;
+        }
+        pane_order.push(id.to_string());
+    }
+    if pane_order.is_empty() {
+        return;
+    }
+
+    // The live layout differs from the snapshot. Either the arrangement
+    // changed at this size (regime 2: accept it), or the window changed
+    // size under a recorded arrangement (regime 3: correct it).
+    let Some(mut tree) = parse_layout_json(&probe.snapshot, &pane_order) else {
+        // Missing, foreign-grammar (tmux < 3.8 classic), or unresolvable
+        // snapshot: nothing to replay from. Baseline what is on screen.
+        store_layout_snapshot(window_id, &probe.layout);
+        return;
+    };
+    let same_size = tree.w() == probe.width && tree.h() == probe.height;
+    if same_size {
+        // Regime 2 — constant-size layout change. Refresh only.
+        store_layout_snapshot(window_id, &probe.layout);
+        return;
+    }
+
+    // Regime 3 — the window changed size. The snapshot must describe
+    // exactly the panes that exist now: any drift (a pane opened or
+    // closed since it was written) makes the tree unbuildable for the
+    // current window, and the honest fallback is to baseline the live
+    // layout instead of forcing a stale arrangement.
+    let mut snapshot_leaf_ids: Vec<String> = Vec::new();
+    collect_leaf_ids(&tree, &mut snapshot_leaf_ids);
+    let mut current_ids: Vec<String> = pane_order.clone();
+    snapshot_leaf_ids.sort();
+    current_ids.sort();
+    if snapshot_leaf_ids != current_ids {
+        store_layout_snapshot(window_id, &probe.layout);
+        return;
+    }
+
+    if rescale_cell(&mut tree, probe.width, probe.height).is_none() {
+        store_layout_snapshot(window_id, &probe.layout);
+        return;
+    }
+    // Pin the sidebar to its configured share. The target resolution can
+    // fail for a raw-setting width (a unit tmux accepts for split-window
+    // -l but cells math does not) — keep the proportional result then.
+    let target = crate::cli::toggle::sidebar_width_cells_with(
+        window_id,
+        &probe.width_setting,
+        &probe.width_max,
+        probe.width,
+    );
+    if let Ok(target) = target.trim().parse::<u32>() {
+        pin_sidebar_leaf(&mut tree, sidebar_pane, target, probe.width, probe.height);
+    }
+    if validate_tree(&tree).is_err() {
+        store_layout_snapshot(window_id, &probe.layout);
+        return;
+    }
+    let sidebar_ids: HashSet<String> = [sidebar_pane.to_string()].into_iter().collect();
+    let Some(indices) = stamp_indices(&mut tree, &pane_order, &sidebar_ids) else {
+        store_layout_snapshot(window_id, &probe.layout);
+        return;
+    };
+    let json = serialize_tree(&tree, &indices);
+    if tmux::run_tmux(&["select-layout", "-t", window_id, &json]).is_some() {
+        // The authored tree is what tmux now reports: store it so the
+        // hook re-fire lands in regime 1.
+        store_layout_snapshot(window_id, &json);
+    } else {
+        store_layout_snapshot(window_id, &probe.layout);
+    }
+}
+
+fn store_layout_snapshot(window_id: &str, layout: &str) {
+    if layout.is_empty() {
+        return;
+    }
+    let _ = tmux::set_window_option(
+        window_id,
+        SIDEBAR_LAYOUT_SNAPSHOT,
+        &tmux::sanitize_option_value(layout),
+    );
+}
+
+/// Parse tmux's JSON layout tree (`{"V":2,"L":...}`, the grammar
+/// `#{window_layout}` emits on tmux 3.8+) into a [`Cell`] tree. Leaf
+/// identity comes from the `"I"` pane-id field tmux itself writes; a
+/// leaf carrying only `"i"` (a tree this binary serialized —
+/// `serialize_tree` omits `"I"`) resolves through `pane_order[i]`, the
+/// listing order the index was stamped against. `None` for anything
+/// that does not parse or whose indices do not resolve.
+fn parse_layout_json(layout: &str, pane_order: &[String]) -> Option<Cell> {
+    let value: serde_json::Value = serde_json::from_str(layout).ok()?;
+    let tree = value.get("L").unwrap_or(&value);
+    parse_cell(tree, pane_order)
+}
+
+fn parse_cell(value: &serde_json::Value, pane_order: &[String]) -> Option<Cell> {
+    let w = u32::try_from(value.get("w")?.as_u64()?).ok()?;
+    let h = u32::try_from(value.get("h")?.as_u64()?).ok()?;
+    match value.get("t")?.as_str()? {
+        "p" => {
+            let id = match value.get("I").and_then(serde_json::Value::as_str) {
+                Some(id) => id.to_string(),
+                None => {
+                    let index = usize::try_from(value.get("i")?.as_u64()?).ok()?;
+                    pane_order.get(index)?.clone()
+                }
+            };
+            Some(Cell::Leaf { id, w, h })
+        }
+        tag @ ("h" | "v") => {
+            let children_value = value.get("c")?.as_array()?;
+            let mut children = Vec::with_capacity(children_value.len());
+            for child in children_value {
+                children.push(parse_cell(child, pane_order)?);
+            }
+            Some(Cell::Node {
+                dir: if tag == "h" { Dir::Row } else { Dir::Col },
+                w,
+                h,
+                children,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn collect_leaf_ids(cell: &Cell, out: &mut Vec<String>) {
+    match cell {
+        Cell::Leaf { id, .. } => out.push(id.clone()),
+        Cell::Node { children, .. } => {
+            for child in children {
+                collect_leaf_ids(child, out);
+            }
+        }
+    }
+}
+
+/// Redistribute `old_sizes` (one entry per child of a split node) into
+/// `size` cells excluding the `n - 1` border separators, keeping each
+/// child's proportion of the old distribution. Floors at one cell per
+/// child, hands the remainder to the largest fractional shares (ties to
+/// the earlier child, like tmux's own spread), and returns `None` when
+/// the children cannot fit — mirroring `layout_spread_cell`'s
+/// precondition.
+fn spread_proportional(old_sizes: &[u32], size: u32) -> Option<Vec<u32>> {
+    let n = old_sizes.len();
+    let n_u32 = u32::try_from(n).ok()?;
+    if n == 0 || size < n_u32 - 1 {
+        return None;
+    }
+    let avail = size - (n_u32 - 1);
+    if avail < n_u32 {
+        // Every child needs at least one cell: below this, tmux's own
+        // spread bails (each == 0).
+        return None;
+    }
+    let total: u64 = old_sizes.iter().map(|s| u64::from(*s)).sum();
+    if total == 0 {
+        return None;
+    }
+    let avail64 = u64::from(avail);
+    let mut floors: Vec<u32> = Vec::with_capacity(n);
+    let mut fracs: Vec<u64> = Vec::with_capacity(n);
+    let mut assigned: u64 = 0;
+    for old in old_sizes {
+        let scaled = avail64 * u64::from(*old);
+        let floor = scaled / total;
+        floors.push(u32::try_from(floor).ok()?);
+        fracs.push(scaled % total);
+        assigned += floor;
+    }
+    // A heavy shrink can floor a child below the one-cell minimum.
+    // (avail >= n is guaranteed by the bail above, so the clamp fits.)
+    {
+        for floor in &mut floors {
+            if *floor == 0 {
+                *floor = 1;
+            }
+        }
+        assigned = floors.iter().map(|s| u64::from(*s)).sum();
+    }
+    let mut remainder = avail64 - assigned;
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|a, b| fracs[*b].cmp(&fracs[*a]).then(a.cmp(b)));
+    for index in order {
+        if remainder == 0 {
+            break;
+        }
+        floors[index] += 1;
+        remainder -= 1;
+    }
+    Some(floors)
+}
+
+/// Rescale `cell` to `(w, h)`: a leaf takes the sizes outright; a node
+/// keeps its direction, passes the shared dimension down to every
+/// child, and redistributes the split dimension proportionally over the
+/// children's old shares. Returns `None` when any level cannot fit its
+/// children (the caller baselines the live layout instead).
+fn rescale_cell(cell: &mut Cell, w: u32, h: u32) -> Option<()> {
+    match cell {
+        Cell::Leaf {
+            w: leaf_w,
+            h: leaf_h,
+            ..
+        } => {
+            *leaf_w = w;
+            *leaf_h = h;
+        }
+        Cell::Node { dir, children, .. } => match *dir {
+            Dir::Row => {
+                let old: Vec<u32> = children.iter().map(Cell::w).collect();
+                let sizes = spread_proportional(&old, w)?;
+                for (child, size) in children.iter_mut().zip(sizes) {
+                    rescale_cell(child, size, h)?;
+                }
+            }
+            Dir::Col => {
+                let old: Vec<u32> = children.iter().map(Cell::h).collect();
+                let sizes = spread_proportional(&old, h)?;
+                for (child, size) in children.iter_mut().zip(sizes) {
+                    rescale_cell(child, w, size)?;
+                }
+            }
+        },
+    }
+    if let Cell::Node {
+        w: node_w,
+        h: node_h,
+        ..
+    } = cell
+    {
+        *node_w = w;
+        *node_h = h;
+    }
+    Some(())
+}
+
+/// Pin the sidebar leaf of an already-rescaled tree back to `target`
+/// columns, handing the difference to its sibling subtrees: the sidebar
+/// created by `toggle` is a direct child of the window's root row (tmux
+/// inserts it beside the split target), whether the other children are
+/// plain leaves or a nested subtree from a sidebar-aware layout apply.
+/// Each sibling is rescaled proportionally to its post-rescale width so
+/// the row tiles the window exactly. Returns `false` when the tree does
+/// not have the sidebar as a direct root child (a stock builtin nested
+/// it deeper) — the caller keeps the purely proportional result then,
+/// and the next sidebar-aware layout apply restores the pinned shape.
+fn pin_sidebar_leaf(
+    root: &mut Cell,
+    sidebar_id: &str,
+    target: u32,
+    window_w: u32,
+    window_h: u32,
+) -> bool {
+    let Cell::Node { dir, children, .. } = root else {
+        return false;
+    };
+    if *dir != Dir::Row || children.len() < 2 {
+        return false;
+    }
+    let Some(side_index) = children.iter().position(|child| leaf_is(child, sidebar_id)) else {
+        return false;
+    };
+    // The siblings must fill `window_w - target` minus the root's
+    // borders — as a spread input that is `window_w - target - 1`
+    // regardless of the sibling count (the spread subtracts the
+    // siblings' own borders internally).
+    let Some(spread_size) = window_w.checked_sub(target + 1) else {
+        return false;
+    };
+    let old: Vec<u32> = children
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != side_index)
+        .map(|(_, child)| child.w())
+        .collect();
+    let Some(sizes) = spread_proportional(&old, spread_size) else {
+        return false;
+    };
+    let mut sizes = sizes.into_iter();
+    for (index, child) in children.iter_mut().enumerate() {
+        if index == side_index {
+            let Cell::Leaf { w, h, .. } = child else {
+                return false;
+            };
+            *w = target;
+            *h = window_h;
+        } else {
+            let size = sizes.next().unwrap_or(0);
+            if rescale_cell(child, size, window_h).is_none() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn leaf_is(cell: &Cell, id: &str) -> bool {
+    matches!(cell, Cell::Leaf { id: leaf_id, .. } if leaf_id.as_str() == id)
 }
 
 /// tmux < 3.8 (no JSON layout parsing) and degenerate geometries fall
@@ -1639,5 +2037,259 @@ mod tests {
                 ("%3".into(), 48, 19),
             ]
         );
+    }
+
+    // ─── snapshot parsing ───────────────────────────────────────────
+
+    #[test]
+    fn parse_reads_tmux_json_with_pane_id_fields() {
+        // The exact shape `#{window_layout}` emits on tmux 3.8 (live
+        // capture): nodes as h/v, panes carrying i and I, plus the a
+        // (active) flag tmux writes on the focused pane.
+        let json = r#"{"V":2,"L":{"t":"h","w":253,"h":40,"x":0,"y":0,"c":[
+            {"t":"p","w":40,"h":40,"x":0,"y":0,"i":1,"I":"%1"},
+            {"t":"p","w":212,"h":40,"x":41,"y":0,"a":true,"i":0,"I":"%0"}]}}"#;
+        let order = vec!["%0".to_string(), "%1".to_string()];
+        let tree = parse_layout_json(json, &order).unwrap();
+        assert_eq!(tree.w(), 253);
+        assert_eq!(tree.h(), 40);
+        assert_eq!(
+            leaves_of(&tree),
+            vec![("%1".into(), 40, 40), ("%0".into(), 212, 40)]
+        );
+    }
+
+    #[test]
+    fn parse_resolves_index_only_leaves_through_the_listing_order() {
+        // A tree this binary serialized (serialize_tree omits I): the
+        // leaf's i is its pane's listing position.
+        let json = r#"{"V":2,"L":{"t":"h","w":160,"h":40,"x":0,"y":0,"c":[
+            {"t":"p","w":30,"h":40,"x":0,"y":0,"i":1},
+            {"t":"p","w":129,"h":40,"x":31,"y":0,"i":0}]}}"#;
+        let order = vec!["%0".to_string(), "%1".to_string(), "%2".to_string()];
+        let tree = parse_layout_json(json, &order).unwrap();
+        assert_eq!(
+            leaves_of(&tree),
+            vec![("%1".into(), 30, 40), ("%0".into(), 129, 40)]
+        );
+        // An index without a pane in the listing: unusable.
+        let json = r#"{"V":2,"L":{"t":"h","w":160,"h":40,"x":0,"y":0,"c":[
+            {"t":"p","w":30,"h":40,"x":0,"y":0,"i":7}]}}"#;
+        assert!(parse_layout_json(json, &order).is_none());
+        // The classic checksum grammar (tmux < 3.8) never parses.
+        assert!(parse_layout_json("b3a4,160x40,0,0,80x40,80,0,79x40", &order).is_none());
+    }
+
+    // ─── proportional spread ────────────────────────────────────────
+
+    #[test]
+    fn spread_proportional_keeps_exact_proportions() {
+        // 221 available over old shares 24:15 — 136/85 split exactly.
+        assert_eq!(spread_proportional(&[24, 15], 222), Some(vec![136, 85]));
+        // Old shares already summing to the target are preserved.
+        assert_eq!(spread_proportional(&[40, 119], 160), Some(vec![40, 119]));
+    }
+
+    #[test]
+    fn spread_proportional_gives_the_remainder_to_the_largest_share() {
+        // 3 available over 1:1 — both fractions equal, tie goes to the
+        // earlier child (tmux's spread does the same).
+        assert_eq!(spread_proportional(&[1, 1], 4), Some(vec![2, 1]));
+        // 99 over 1:1:1 — 33 each, exact.
+        assert_eq!(spread_proportional(&[1, 1, 1], 101), Some(vec![33, 33, 33]));
+    }
+
+    #[test]
+    fn spread_proportional_floors_at_one_cell_per_child() {
+        // A heavy shrink: 3 available over 10:1 — the floors are 2 and
+        // 0; the zero is clamped to the one-cell minimum before the
+        // (already zero) remainder is handed out.
+        assert_eq!(spread_proportional(&[10, 1], 4), Some(vec![2, 1]));
+    }
+
+    #[test]
+    fn spread_proportional_bails_when_children_cannot_fit() {
+        // Fewer cells than children (plus separators): tmux's own spread
+        // bails and the replay baselines the live layout instead.
+        assert_eq!(spread_proportional(&[1, 1, 1], 2), None);
+        assert_eq!(spread_proportional(&[0, 0], 10), None, "zero total");
+        assert_eq!(spread_proportional(&[], 10), None, "no children");
+    }
+
+    // ─── rescale ────────────────────────────────────────────────────
+
+    #[test]
+    fn rescale_scales_every_level_proportionally() {
+        // Sidebar tree at 160x40: [sidebar 40][base 119 stacked 20/19],
+        // grown to 253x40. Root row splits 253 over old [40, 119]:
+        // avail 252, 252*40/159 = 63.4 → 63, remainder 1 to the larger
+        // fraction (0.4 vs 0.6 → base) → [63, 189]. Base column splits
+        // 40 over old [20, 19]: avail 39, exact [20, 19]... wait — the
+        // base node was rescaled to 189 wide, its heights spread over 40
+        // rows: exact 20/19. Sidebar leaf takes the root's share.
+        let mut tree = Cell::Node {
+            dir: Dir::Row,
+            w: 160,
+            h: 40,
+            children: vec![
+                Cell::leaf("%1", 40, 40),
+                Cell::Node {
+                    dir: Dir::Col,
+                    w: 119,
+                    h: 40,
+                    children: vec![Cell::leaf("%0", 119, 20), Cell::leaf("%2", 119, 19)],
+                },
+            ],
+        };
+        rescale_cell(&mut tree, 253, 40).unwrap();
+        assert_eq!(
+            leaves_of(&tree),
+            vec![
+                ("%1".into(), 63, 40),
+                ("%0".into(), 189, 20),
+                ("%2".into(), 189, 19),
+            ]
+        );
+        assert!(validate_tree(&tree).is_ok());
+    }
+
+    #[test]
+    fn rescale_handles_the_height_axis_too() {
+        let mut tree = Cell::Node {
+            dir: Dir::Col,
+            w: 160,
+            h: 40,
+            children: vec![Cell::leaf("%0", 160, 24), Cell::leaf("%1", 160, 15)],
+        };
+        // Shrink to 40x25: avail 24 over old [24, 15] → 24*24/39 = 14.8
+        // → 14, 24*15/39 = 9.2 → 9, remainder 1 to the larger fraction
+        // (0.77 vs 0.23 → first) → [15, 9].
+        rescale_cell(&mut tree, 160, 25).unwrap();
+        assert_eq!(
+            leaves_of(&tree),
+            vec![("%0".into(), 160, 15), ("%1".into(), 160, 9)]
+        );
+        assert!(validate_tree(&tree).is_ok());
+    }
+
+    // ─── sidebar pinning ────────────────────────────────────────────
+
+    #[test]
+    fn pin_gives_the_freed_columns_to_the_base_subtree() {
+        // After a proportional grow to 253 the sidebar sits at 63; pin
+        // it back to 30 and the base subtree takes 222 (its stacked
+        // children re-spread inside that width, heights untouched).
+        let mut tree = Cell::Node {
+            dir: Dir::Row,
+            w: 253,
+            h: 40,
+            children: vec![
+                Cell::leaf("%1", 63, 40),
+                Cell::Node {
+                    dir: Dir::Col,
+                    w: 189,
+                    h: 40,
+                    children: vec![Cell::leaf("%0", 189, 20), Cell::leaf("%2", 189, 19)],
+                },
+            ],
+        };
+        assert!(pin_sidebar_leaf(&mut tree, "%1", 30, 253, 40));
+        assert_eq!(
+            leaves_of(&tree),
+            vec![
+                ("%1".into(), 30, 40),
+                ("%0".into(), 222, 20),
+                ("%2".into(), 222, 19),
+            ]
+        );
+        assert!(validate_tree(&tree).is_ok());
+    }
+
+    #[test]
+    fn pin_handles_a_flat_root_with_the_sidebar_among_siblings() {
+        // The shape a plain `toggle` split produces: the sidebar is
+        // inserted beside the split target, so the root row carries
+        // [sidebar, base, base] flat. Pin at 240: the two base panes
+        // re-spread proportionally over the freed 199.
+        let mut tree = Cell::Node {
+            dir: Dir::Row,
+            w: 240,
+            h: 40,
+            children: vec![
+                Cell::leaf("%2", 38, 40),
+                Cell::leaf("%0", 96, 40),
+                Cell::leaf("%1", 104, 40),
+            ],
+        };
+        assert!(pin_sidebar_leaf(&mut tree, "%2", 40, 240, 40));
+        assert_eq!(
+            leaves_of(&tree),
+            vec![
+                ("%2".into(), 40, 40),
+                ("%0".into(), 95, 40),
+                ("%1".into(), 103, 40),
+            ]
+        );
+        assert!(validate_tree(&tree).is_ok());
+    }
+
+    #[test]
+    fn pin_skips_a_sidebar_nested_inside_a_stock_builtin() {
+        // After a stock even-vertical every pane — sidebar included —
+        // sits inside one column node; the pin has no root-level slice
+        // to adjust and must leave the proportional result alone.
+        let mut tree = Cell::Node {
+            dir: Dir::Col,
+            w: 253,
+            h: 40,
+            children: vec![
+                Cell::Node {
+                    dir: Dir::Row,
+                    w: 253,
+                    h: 20,
+                    children: vec![Cell::leaf("%1", 127, 20), Cell::leaf("%0", 125, 20)],
+                },
+                Cell::leaf("%2", 253, 19),
+            ],
+        };
+        assert!(!pin_sidebar_leaf(&mut tree, "%1", 30, 253, 40));
+        // Root is a leaf (single-pane window): nothing to pin.
+        let mut tree = Cell::leaf("%1", 253, 40);
+        assert!(!pin_sidebar_leaf(&mut tree, "%1", 30, 253, 40));
+    }
+
+    // ─── end-to-end replay round trip ───────────────────────────────
+
+    #[test]
+    fn parsed_snapshot_rescales_pins_and_revalidates() {
+        // The full replay path on a real-shaped capture: tmux's JSON
+        // (with I fields) for sidebar 40 + stacked 119/119-at-212-wide
+        // base at 253x40, replayed at 149x40 with the sidebar pinned to
+        // 29 (@sidebar_width 20% of 149 → 29 cells, under the 40 cap).
+        let json = r#"{"V":2,"L":{"t":"h","w":253,"h":40,"x":0,"y":0,"c":[
+            {"t":"p","w":40,"h":40,"x":0,"y":0,"i":1,"I":"%724"},
+            {"t":"v","w":212,"h":40,"x":41,"y":0,"i":0,"c":[
+                {"t":"p","w":212,"h":20,"x":41,"y":0,"i":0,"I":"%296"},
+                {"t":"p","w":212,"h":19,"x":41,"y":21,"i":2,"I":"%297"}]}]}}"#;
+        let order: Vec<String> = vec!["%296".into(), "%724".into(), "%297".into()];
+        let mut tree = parse_layout_json(json, &order).unwrap();
+        rescale_cell(&mut tree, 149, 40).unwrap();
+        // Root row over old [40, 212]: avail 148, floors 23/124,
+        // remainder 1 to the base (larger fraction) → [23, 125]. The
+        // pin then re-splits: sidebar 29, base subtree 119 wide with
+        // its stacked heights (exact 20/19) untouched.
+        pin_sidebar_leaf(&mut tree, "%724", 29, 149, 40);
+        let sidebar_ids: HashSet<String> = ["%724".to_string()].into_iter().collect();
+        let indices = stamp_indices(&mut tree, &order, &sidebar_ids).unwrap();
+        assert!(validate_tree(&tree).is_ok());
+        let out = serialize_tree(&tree, &indices);
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["L"]["w"], 149);
+        let children = value["L"]["c"].as_array().unwrap();
+        assert_eq!(children[0]["w"], 29, "sidebar pinned");
+        assert_eq!(children[0]["i"], 1, "sidebar keeps its listing index");
+        assert_eq!(children[1]["w"], 119, "base subtree takes the freed width");
+        assert_eq!(children[1]["c"][0]["h"], 20, "base proportions survive");
+        assert_eq!(children[1]["c"][1]["h"], 19);
     }
 }
