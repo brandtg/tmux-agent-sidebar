@@ -47,6 +47,7 @@ fn session_end() {
         adapter.parse("session-end", &json!({})).unwrap(),
         AgentEvent::SessionEnd {
             end_reason: "".into(),
+            agent_id: None,
             session_id: None,
         }
     );
@@ -62,7 +63,32 @@ fn session_end_captures_reason() {
         event,
         AgentEvent::SessionEnd {
             end_reason: "logout".into(),
+            agent_id: None,
             session_id: None,
+        }
+    );
+}
+
+#[test]
+fn session_end_prefers_upstream_reason_field() {
+    let adapter = ClaudeAdapter;
+    let event = adapter
+        .parse(
+            "session-end",
+            &json!({
+                "reason": "bypass_permissions_disabled",
+                "end_reason": "legacy_fallback",
+                "agent_id": "sub-7",
+                "session_id": "sess-9",
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        event,
+        AgentEvent::SessionEnd {
+            end_reason: "bypass_permissions_disabled".into(),
+            agent_id: Some("sub-7".into()),
+            session_id: Some("sess-9".into()),
         }
     );
 }
@@ -80,6 +106,7 @@ fn session_end_captures_session_id() {
         event,
         AgentEvent::SessionEnd {
             end_reason: "logout".into(),
+            agent_id: None,
             session_id: Some("sess-9".into()),
         }
     );
@@ -899,6 +926,22 @@ fn cwd_changed_event() {
         event,
         AgentEvent::CwdChanged {
             cwd: "/new/path".into(),
+            worktree: None,
+            agent_id: None,
+            session_id: None,
+        }
+    );
+}
+
+#[test]
+fn cwd_changed_prefers_upstream_new_cwd_over_cwd() {
+    let adapter = ClaudeAdapter;
+    let input = json!({"cwd": "/old/path", "new_cwd": "/fresh/path"});
+    let event = adapter.parse("cwd-changed", &input).unwrap();
+    assert_eq!(
+        event,
+        AgentEvent::CwdChanged {
+            cwd: "/fresh/path".into(),
             worktree: None,
             agent_id: None,
             session_id: None,

@@ -121,8 +121,13 @@ impl AppState {
     /// the tick in flight even though the snapshot still shows the old
     /// cursor. Toggling `w` needs no re-resolution — the render layer
     /// decides applicability from the live toggle state.
-    pub(crate) fn resolve_proxy_focus(&mut self) {
-        self.focus_state.proxy_focused_pane_id = self.compute_proxy_focus();
+    ///
+    /// `own_session` is the tmux session holding the sidebar's own pane
+    /// (see `sidebar_own_session_name` in `state/refresh.rs`): the scan
+    /// is scoped to it, so another attached client's active shell pane
+    /// can no longer hijack this sidebar's active bar (audit B-31).
+    pub(crate) fn resolve_proxy_focus(&mut self, own_session: Option<&str>) {
+        self.focus_state.proxy_focused_pane_id = self.compute_proxy_focus(own_session);
     }
 
     /// The cursor scan reads only data already in the last snapshot: the
@@ -133,7 +138,23 @@ impl AppState {
     /// `other_windows` (they are skipped at collection), so sitting on
     /// the sidebar itself yields no proxy and the preserved
     /// `focused_pane_id` keeps ruling.
-    fn compute_proxy_focus(&self) -> Option<String> {
+    fn compute_proxy_focus(&self, own_session: Option<&str>) -> Option<String> {
+        // Only the sidebar's own session counts: other attached clients
+        // mark their own sessions' panes active, and adopting those let
+        // one client's shell pane hijack another client's active bar
+        // (audit B-31). An unresolved own session (a window holding only
+        // the sidebar) stands down.
+        let own_session = own_session?;
+        // The proxy stands in for a cursor that is not itself a live
+        // agent row: when the focused pane resolves to an agent in the
+        // list, its own marker rules apply, and a proxy computed from
+        // some other on-screen cursor would flash the wrong row
+        // (audit B-31).
+        if let Some(pane_id) = &self.focus_state.focused_pane_id
+            && self.pane_by_id(pane_id).is_some()
+        {
+            return None;
+        }
         // Multiple attached clients can mark several panes active at
         // once; `other_windows` is an IndexMap in tmux line order, so
         // first-wins stays deterministic across frames.
@@ -141,6 +162,7 @@ impl AppState {
             .other_windows
             .values()
             .flatten()
+            .filter(|w| w.session_name == own_session)
             .find(|w| w.session_attached && w.window_active && w.pane_active)?;
         // Group iteration order matches the render order's stable sort
         // (`ordered_group_rows`: session → window → pane), so the first
@@ -164,6 +186,7 @@ impl AppState {
         if next >= 0 && next < len {
             self.global.selected_pane_row = next as usize;
             self.supersede_pre_search_cursor();
+            self.scrolls.panes.follow_selection = true;
             true
         } else {
             false
@@ -190,6 +213,7 @@ impl AppState {
         }
         self.global.selected_pane_row = next as usize;
         self.supersede_pre_search_cursor();
+        self.scrolls.panes.follow_selection = true;
         true
     }
 
@@ -198,7 +222,7 @@ impl AppState {
     /// where the user most recently stood rather than to a position they
     /// have since walked away from. Moves while the input owns the
     /// keyboard are search navigation and keep the restore point.
-    fn supersede_pre_search_cursor(&mut self) {
+    pub(crate) fn supersede_pre_search_cursor(&mut self) {
         if !self.search.is_active() {
             self.search.pre_search_row = None;
             self.search.pre_search_pane_id = None;
@@ -270,32 +294,20 @@ impl AppState {
         // `read_spawn_markers` depends on for window-scope markers — and
         // `splitn(4)` keeps a `|` inside a cwd intact as part of the
         // path field.
-        let probe = tmux::display_message(
-            &target_pane_id,
-            "#{window_id}|#{window_width}|#{@sidebar_popup_max_width}|#{pane_current_path}",
-        );
-        let mut fields = probe.splitn(4, '|');
-        let window_id = fields.next().unwrap_or("").to_string();
-        if window_id.is_empty() {
-            return;
+        // The probe and the create-only toggle are pure tmux side
+        // effects: the jump is already complete (focus moved, freshness
+        // stamped above) and nothing in the event loop consumes their
+        // result. `cmd_toggle` chains several spawns (split creation,
+        // layout replay), so both run on a detached thread instead of
+        // the input thread (audit B-22). Spawn failure (resource
+        // exhaustion) skips the optional summon; the jump itself is
+        // unaffected.
+        let summon = std::thread::Builder::new()
+            .name("sidebar-summon".into())
+            .spawn(move || summon_sidebar_for_jump(&target_pane_id));
+        if summon.is_err() {
+            crate::debug::log("summon: worker thread spawn failed; sidebar not summoned");
         }
-        // Below the popup threshold a window is popup territory: a forced
-        // split would strand a sliver, and the summon must not fight the
-        // auto-hide. This reads the post-jump width — `select_pane` may
-        // have just grown the window (the switched-to client becomes the
-        // latest active one, and `window-size latest` resizes to it), so
-        // a desktop jump into a session a phone was driving summons
-        // normally while a genuinely narrow arrival does not.
-        let width: u32 = fields.next().unwrap_or("").parse().unwrap_or(0);
-        let threshold = popup_max_width_from_setting(fields.next().unwrap_or(""));
-        if threshold > 0 && width > 0 && width < threshold {
-            return;
-        }
-        let pane_path = match fields.next() {
-            Some(path) if !path.is_empty() => path.to_string(),
-            _ => "~".to_string(),
-        };
-        crate::cli::toggle::cmd_toggle(&["--create-only".to_string(), window_id, pane_path]);
     }
 
     /// Jump the tmux client to a window, clicked via its header row
@@ -368,6 +380,39 @@ impl AppState {
             if flagged { "1" } else { "0" },
         );
     }
+}
+
+/// The detached-thread body of [`AppState::activate_selected_pane`]'s
+/// summon step: probe the jumped-to window's geometry, then run the
+/// create-only toggle when a sidebar should be summoned there. Runs off
+/// the render thread (audit B-22) — nothing consumes its result.
+fn summon_sidebar_for_jump(target_pane_id: &str) {
+    let probe = tmux::display_message(
+        target_pane_id,
+        "#{window_id}|#{window_width}|#{@sidebar_popup_max_width}|#{pane_current_path}",
+    );
+    let mut fields = probe.splitn(4, '|');
+    let window_id = fields.next().unwrap_or("").to_string();
+    if window_id.is_empty() {
+        return;
+    }
+    // Below the popup threshold a window is popup territory: a forced
+    // split would strand a sliver, and the summon must not fight the
+    // auto-hide. This reads the post-jump width — `select_pane` may
+    // have just grown the window (the switched-to client becomes the
+    // latest active one, and `window-size latest` resizes to it), so
+    // a desktop jump into a session a phone was driving summons
+    // normally while a genuinely narrow arrival does not.
+    let width: u32 = fields.next().unwrap_or("").parse().unwrap_or(0);
+    let threshold = popup_max_width_from_setting(fields.next().unwrap_or(""));
+    if threshold > 0 && width > 0 && width < threshold {
+        return;
+    }
+    let pane_path = match fields.next() {
+        Some(path) if !path.is_empty() => path.to_string(),
+        _ => "~".to_string(),
+    };
+    crate::cli::toggle::cmd_toggle(&["--create-only".to_string(), window_id, pane_path]);
 }
 
 #[cfg(test)]
@@ -703,7 +748,7 @@ mod tests {
             .other_windows
             .insert("repo".into(), vec![cursor_in("main", 0, "%10")]);
 
-        state.resolve_proxy_focus();
+        state.resolve_proxy_focus(Some("main"));
         assert_eq!(
             state.focus_state.proxy_focused_pane_id.as_deref(),
             Some("%1"),
@@ -726,7 +771,7 @@ mod tests {
             .other_windows
             .insert("repo".into(), vec![cursor_in("main", 0, "%10")]);
 
-        state.resolve_proxy_focus();
+        state.resolve_proxy_focus(Some("main"));
         assert!(state.focus_state.proxy_focused_pane_id.is_none());
     }
 
@@ -744,18 +789,49 @@ mod tests {
         cursor.window_active = false;
         state.other_windows.insert("repo".into(), vec![cursor]);
 
-        state.resolve_proxy_focus();
+        state.resolve_proxy_focus(Some("main"));
         assert!(state.focus_state.proxy_focused_pane_id.is_none());
     }
 
     #[test]
-    fn proxy_focus_prefers_cursor_window_over_stale_focus() {
-        // The cursor sits with %2 in window 1; %1 is the stale preserved
-        // focus from the window the user left. The proxy must name %2 —
-        // the render side lets it outrank `focused_pane_id`.
+    fn proxy_focus_stands_down_when_the_focused_pane_is_a_live_agent() {
+        // Audit B-31: the proxy exists to stand in for a cursor that is
+        // NOT an agent row. When the focused pane itself resolves to a
+        // live agent in the list, its own marker rules apply — a proxy
+        // computed from some other on-screen cursor (another client's
+        // shell) would flash the wrong row.
         let mut state = AppState::new("%99".into());
         state.global.show_windows = false;
         state.focus_state.focused_pane_id = Some("%1".into());
+        state.repo_groups = vec![RepoGroup {
+            name: "repo".into(),
+            has_focus: false,
+            panes: vec![
+                (agent_in("%1", "main", 0), PaneGitInfo::default()),
+                (agent_in("%2", "main", 1), PaneGitInfo::default()),
+            ],
+        }];
+        // A cursor on %2's window: previously outranked the live focus.
+        state
+            .other_windows
+            .insert("repo".into(), vec![cursor_in("main", 1, "%10")]);
+
+        state.resolve_proxy_focus(Some("main"));
+        assert!(
+            state.focus_state.proxy_focused_pane_id.is_none(),
+            "a live agent pane needs no stand-in"
+        );
+    }
+
+    #[test]
+    fn proxy_focus_prefers_cursor_window_over_stale_focus() {
+        // The focused pane is stale (the agent there exited — it is not
+        // in the list anymore), and the cursor sits with %2 in window 1.
+        // The proxy must name %2 — the render side lets it outrank
+        // `focused_pane_id`.
+        let mut state = AppState::new("%99".into());
+        state.global.show_windows = false;
+        state.focus_state.focused_pane_id = Some("%9".into());
         state.repo_groups = vec![RepoGroup {
             name: "repo".into(),
             has_focus: false,
@@ -768,10 +844,56 @@ mod tests {
             .other_windows
             .insert("repo".into(), vec![cursor_in("main", 1, "%10")]);
 
-        state.resolve_proxy_focus();
+        state.resolve_proxy_focus(Some("main"));
         assert_eq!(
             state.focus_state.proxy_focused_pane_id.as_deref(),
             Some("%2")
         );
+    }
+
+    #[test]
+    fn proxy_focus_ignores_cursors_in_other_sessions() {
+        // Audit B-31: another client attached to another session marks
+        // its own panes active; scanning every attached session let that
+        // foreign cursor hijack this sidebar's active bar. Only the
+        // sidebar's own session's windows may produce a cursor.
+        let mut state = AppState::new("%99".into());
+        state.global.show_windows = false;
+        state.focus_state.focused_pane_id = Some("%9".into());
+        state.repo_groups = vec![RepoGroup {
+            name: "repo".into(),
+            has_focus: false,
+            panes: vec![(agent_in("%1", "main", 0), PaneGitInfo::default())],
+        }];
+        // "work" is a different session — its on-screen shell is not
+        // this sidebar's cursor.
+        state
+            .other_windows
+            .insert("repo".into(), vec![cursor_in("work", 0, "%10")]);
+
+        state.resolve_proxy_focus(Some("main"));
+        assert!(
+            state.focus_state.proxy_focused_pane_id.is_none(),
+            "a foreign session's cursor must not name this sidebar's agent"
+        );
+    }
+
+    #[test]
+    fn proxy_focus_stands_down_without_an_own_session() {
+        // Own session unresolved (a window holding only the sidebar):
+        // nothing scopes the scan, so the proxy must not compute.
+        let mut state = AppState::new("%99".into());
+        state.global.show_windows = false;
+        state.repo_groups = vec![RepoGroup {
+            name: "repo".into(),
+            has_focus: false,
+            panes: vec![(agent_in("%1", "main", 0), PaneGitInfo::default())],
+        }];
+        state
+            .other_windows
+            .insert("repo".into(), vec![cursor_in("main", 0, "%10")]);
+
+        state.resolve_proxy_focus(None);
+        assert!(state.focus_state.proxy_focused_pane_id.is_none());
     }
 }

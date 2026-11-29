@@ -19,7 +19,11 @@ use super::context::pane_writes_allowed_with;
 /// trim (read whole file → truncate-write) raced concurrent appends and
 /// silently dropped entries — this log also feeds task-progress parsing,
 /// so lost lines corrupt the task counters.
-pub(super) fn write_activity_entry(pane: &str, tool_name: &str, label: &str) {
+///
+/// `pub(crate)`: the TUI's Antigravity approval-scan worker writes the
+/// same `Notify` feed entries hook-side handlers do (audit B-27) and must
+/// reuse this locking/sanitizing writer rather than a raw append.
+pub(crate) fn write_activity_entry(pane: &str, tool_name: &str, label: &str) {
     let log_path = crate::activity::log_file_path(pane);
     // Both fields are agent-controlled. The record is `ts|tool|label`, so
     // a newline or pipe in either one would split the record or forge a
@@ -148,10 +152,11 @@ pub(super) fn handle_activity_log(
         });
     }
 
-    // One batched read for the five options the resume/plan gates inspect
+    // One batched read for the six options the resume/plan gates inspect
     // (audit 2026-11-19 C2): status, wait reason, the run clock, the
-    // subagent guard, and the session binding the post-turn guard compares
-    // against used to be separate spawns per tool event.
+    // subagent guard, the session binding the post-turn guard compares
+    // against, and the permission mode the plan gates read used to be
+    // separate spawns per tool event.
     let Some(reads) = tmux::get_pane_options(
         pane,
         &[
@@ -160,6 +165,7 @@ pub(super) fn handle_activity_log(
             tmux::PANE_STARTED_AT,
             tmux::PANE_SUBAGENTS,
             tmux::PANE_SESSION_ID,
+            tmux::PANE_PERMISSION_MODE,
         ],
     ) else {
         // A failed read must not read as five empty options: an empty
@@ -280,7 +286,18 @@ pub(super) fn handle_activity_log(
                 tmux::set_pane_option(pane, tmux::PANE_PERMISSION_MODE, "plan");
             }
             "ExitPlanMode" => {
-                tmux::set_pane_option(pane, tmux::PANE_PERMISSION_MODE, "default");
+                // The tool payload carries no mode change (audit B-58):
+                // writing a hardcoded `default` clobbered hook-reported
+                // auto/acceptEdits/bypassPermissions badges. Gate on the
+                // badge reading `plan`. That covers a pane this hook
+                // flipped into `plan` via EnterPlanMode, but also a pane
+                // whose `plan` badge was hook-reported from a real
+                // user-entered plan mode — for those, `default` is
+                // transiently wrong until the next mode-carrying event
+                // rewrites it. Any other mode is preserved.
+                if reads.get(5).map(String::as_str).unwrap_or_default() == "plan" {
+                    tmux::set_pane_option(pane, tmux::PANE_PERMISSION_MODE, "default");
+                }
             }
             _ => {}
         }
@@ -1395,5 +1412,56 @@ mod tests {
             Some("default"),
             "child EnterPlanMode must not overwrite parent's permission_mode"
         );
+    }
+
+    #[test]
+    fn handle_activity_log_exit_plan_mode_returns_plan_to_default() {
+        // A pane the hook flipped into `plan` goes back to `default` when
+        // the plan tool exits.
+        let _guard = tmux::test_mock::install();
+        let pane = "%EXIT_PLAN";
+        tmux::test_mock::set(pane, tmux::PANE_PERMISSION_MODE, "plan");
+
+        handle_activity_log(
+            pane,
+            "claude",
+            "ExitPlanMode",
+            &Value::Null,
+            &Value::Null,
+            None,
+        );
+
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_PERMISSION_MODE).as_deref(),
+            Some("default")
+        );
+    }
+
+    #[test]
+    fn handle_activity_log_exit_plan_mode_preserves_other_modes() {
+        // The ExitPlanMode payload carries no mode change (audit B-58):
+        // hardcoding `default` clobbered hook-reported
+        // auto/acceptEdits/bypassPermissions badges until the next
+        // lifecycle hook. Every mode other than `plan` is preserved.
+        for mode in ["auto", "acceptEdits", "bypassPermissions"] {
+            let pane = format!("%EXIT_KEEP_{mode}");
+            let _guard = tmux::test_mock::install();
+            tmux::test_mock::set(&pane, tmux::PANE_PERMISSION_MODE, mode);
+
+            handle_activity_log(
+                &pane,
+                "claude",
+                "ExitPlanMode",
+                &Value::Null,
+                &Value::Null,
+                None,
+            );
+
+            assert_eq!(
+                tmux::test_mock::get(&pane, tmux::PANE_PERMISSION_MODE).as_deref(),
+                Some(mode),
+                "ExitPlanMode must not clobber the {mode} badge"
+            );
+        }
     }
 }

@@ -426,14 +426,6 @@ fn clear_close_path_state(window_id: &str) {
     ]);
 }
 
-/// Whether `window_id`'s last sidebar close was the maintain-width
-/// auto-hide (marker present).
-fn auto_hidden_marker_set(window_id: &str) -> bool {
-    tmux::display_message(window_id, &format!("#{{{}}}", tmux::SIDEBAR_AUTO_HIDDEN))
-        .trim()
-        .eq("1")
-}
-
 /// Apply the saved pre-sidebar layout, then clear the snapshot. A
 /// failed `select-layout` (panes opened or closed since the snapshot)
 /// leaves the option in place: it is stale, but a fresh snapshot
@@ -535,34 +527,77 @@ pub(crate) fn schedule_restore_after_pane_exit(pane_id: &str) {
     if window_id.is_empty() {
         return;
     }
+    // Mirror `close_sidebar`: clear the auto-hide marker and rolling
+    // arrangement snapshot so quitting the TUI with `q` leaves no stale
+    // state behind.
+    clear_close_path_state(&window_id);
+
     // A window with a recorded sidebar-aware layout base restores by
     // rebuilding that builtin a moment later, when the pane is actually
     // gone (the tree is generated from the surviving panes at fire
-    // time, so it is always size-correct). The snapshot path below
-    // stays for windows that never used the layout keys.
+    // time, so it is always size-correct), falling back to the saved
+    // pre-sidebar layout snapshot if `--restore-base` fails (mirroring
+    // `close_sidebar`). Windows that never used the layout keys go
+    // straight to the snapshot path below.
     let base = tmux::display_message(
         &window_id,
         &format!("#{{{}}}", crate::cli::layouts::SIDEBAR_LAYOUT_BASE),
     );
+    let layout = saved_window_layout(&window_id);
     if !base.trim().is_empty() {
         let self_bin = std::env::current_exe()
             .ok()
             .and_then(|p| p.to_str().map(|s| s.to_string()))
             .unwrap_or_else(|| "tmux-agent-sidebar".to_string());
-        let command = format!(
-            "sleep 0.3 && {} layouts --restore-base {} || true",
-            crate::cli::setup::shell_quote(&self_bin),
-            window_id
-        );
+        let command = scheduled_restore_base_command(&window_id, &self_bin, &layout);
         let _ = tmux::run_tmux(&["run-shell", "-b", &command]);
         return;
     }
-    let layout = saved_window_layout(&window_id);
     if layout.is_empty() {
         return;
     }
     let command = scheduled_restore_command(&window_id, &layout);
     let _ = tmux::run_tmux(&["run-shell", "-b", &command]);
+}
+
+/// Shell expression that restores `layout` (guarded by its recorded
+/// dimensions when parseable) and unsets `@sidebar_saved_layout` on
+/// success. Shared by [`scheduled_restore_command`] and the fallback
+/// branch of [`scheduled_restore_base_command`].
+fn saved_layout_restore_expr(window_id: &str, layout: &str) -> String {
+    let restore = format!(
+        "tmux select-layout -t {window_id} '{layout}' && tmux set -wu -t {window_id} -- {}",
+        tmux::SIDEBAR_SAVED_LAYOUT
+    );
+    // Guard with the snapshot's own dimensions: by the time the job fires
+    // the window may have changed size (see restore_window_layout). A
+    // failed guard skips both the restore and the clear, which also
+    // preserves a snapshot written by a concurrent re-open — same
+    // contract as the inline path's failed `select-layout`.
+    match layout_dimensions(layout) {
+        Some((width, height)) => format!(
+            "[ \"$(tmux display-message -t {window_id} -p '##{{window_width}}x##{{window_height}}')\" = \"{width}x{height}\" ] && {restore}"
+        ),
+        // Unparseable layout: keep the historical unconditional restore.
+        // `select-layout` still rejects it if the cell count drifted.
+        None => restore,
+    }
+}
+
+/// Shell command behind [`schedule_restore_after_pane_exit`] when a
+/// `@sidebar_layout_base` is recorded: attempts `layouts --restore-base`,
+/// falling back to the saved pre-sidebar layout snapshot if the base
+/// rebuild fails (matching `close_sidebar`).
+fn scheduled_restore_base_command(window_id: &str, self_bin: &str, saved_layout: &str) -> String {
+    let quoted_bin = crate::cli::setup::shell_quote(self_bin);
+    if saved_layout.is_empty() {
+        format!("sleep 0.3 && {quoted_bin} layouts --restore-base {window_id} || true")
+    } else {
+        let fallback = saved_layout_restore_expr(window_id, saved_layout);
+        format!(
+            "sleep 0.3 && ({quoted_bin} layouts --restore-base {window_id} || ({fallback})) || true"
+        )
+    }
 }
 
 /// Shell command behind [`schedule_restore_after_pane_exit`]. The
@@ -583,23 +618,10 @@ pub(crate) fn schedule_restore_after_pane_exit(pane_id: &str) {
 /// restore (stale snapshot, or `select-layout` rejecting a drifted
 /// cell count) from surfacing as that same error.
 fn scheduled_restore_command(window_id: &str, layout: &str) -> String {
-    let restore = format!(
-        "tmux select-layout -t {window_id} '{layout}' && tmux set -wu -t {window_id} -- {}",
-        tmux::SIDEBAR_SAVED_LAYOUT
-    );
-    // Guard with the snapshot's own dimensions: by the time the job fires
-    // the window may have changed size (see restore_window_layout). A
-    // failed guard skips both the restore and the clear, which also
-    // preserves a snapshot written by a concurrent re-open — same
-    // contract as the inline path's failed `select-layout`.
-    match layout_dimensions(layout) {
-        Some((width, height)) => format!(
-            "sleep 0.3 && [ \"$(tmux display-message -t {window_id} -p '##{{window_width}}x##{{window_height}}')\" = \"{width}x{height}\" ] && {restore} || true"
-        ),
-        // Unparseable layout: keep the historical unconditional restore.
-        // `select-layout` still rejects it if the cell count drifted.
-        None => format!("sleep 0.3 && {restore} || true"),
-    }
+    format!(
+        "sleep 0.3 && {} || true",
+        saved_layout_restore_expr(window_id, layout)
+    )
 }
 
 /// What `toggle --create-only` (new-window hook, toggle-all sweep)
@@ -800,44 +822,46 @@ pub(crate) fn cmd_maintain_width(args: &[String]) -> i32 {
     };
     let client_width = args.get(1).and_then(|s| s.trim().parse::<u32>().ok());
 
-    let current_width: u32 = tmux::display_message(window_id, "#{window_width}")
-        .parse()
-        .unwrap_or(0);
+    let probe = tmux::display_message(
+        window_id,
+        &format!(
+            "#{{window_width}}|#{{{}}}|#{{{}}}|#{{{}}}|#{{{}}}",
+            tmux::SIDEBAR_LAST_WINDOW_WIDTH,
+            tmux::SIDEBAR_POPUP_MAX_WIDTH,
+            tmux::SIDEBAR_AUTO_HIDE,
+            tmux::SIDEBAR_AUTO_HIDDEN,
+        ),
+    );
+    let mut fields = probe.splitn(5, '|');
+    let current_width: u32 = fields.next().unwrap_or("").trim().parse().unwrap_or(0);
     if current_width == 0 {
         // Window gone (or tmux too busy to answer): nothing to measure,
         // and a 0 recording would poison the next crossing decision.
         return 0;
     }
-
-    let sidebar_pane = find_window_sidebar(window_id);
-    let last_width = tmux::display_message(
-        window_id,
-        &format!("#{{{}}}", tmux::SIDEBAR_LAST_WINDOW_WIDTH),
-    )
-    .trim()
-    .parse()
-    .ok();
-    let threshold = popup_max_width_from_setting(&tmux::display_message(
-        window_id,
-        &format!("#{{{}}}", tmux::SIDEBAR_POPUP_MAX_WIDTH),
-    ));
-
-    // Record the observation before acting: the close below changes the
-    // layout, which re-fires this hook, and the recording turns that
-    // second run into a no-op (last == current, no crossing). It also
-    // keeps the last-seen width tracking the latest observation in every
-    // case, hidden sidebar or not — and gives the resize re-clamp below
-    // its before/after signal even when auto-hide is off.
-    record_last_window_width(window_id, current_width);
-
+    let last_width: Option<u32> = fields.next().unwrap_or("").trim().parse().ok();
+    let threshold = popup_max_width_from_setting(fields.next().unwrap_or(""));
     // `@sidebar_auto_hide` gates the hide path only. Unset/empty means on
     // (the conf seeds it, but hand-rolled configs may not); anything but
     // an explicit `on` switches the feature off.
-    let auto_hide = tmux::display_message(window_id, &format!("#{{{}}}", tmux::SIDEBAR_AUTO_HIDE));
+    let auto_hide = fields.next().unwrap_or("");
+    let auto_hidden = fields.next().unwrap_or("").trim() == "1";
+
+    let sidebar_pane = find_window_sidebar(window_id);
+
+    // Record the observation before acting when the width changed: the
+    // close below changes the layout, which re-fires this hook, and the
+    // recording turns that second run into a no-op (last == current, no
+    // crossing). Skipping the write when `last_width == Some(current_width)`
+    // avoids an unnecessary tmux spawn on constant-width layout churn.
+    if last_width != Some(current_width) {
+        record_last_window_width(window_id, current_width);
+    }
+
     let narrow_client =
         should_hide_for_narrow_client(client_width, threshold, sidebar_pane.is_some());
     let crossing = should_auto_hide(last_width, current_width, threshold, sidebar_pane.is_some());
-    if auto_hide_enabled(&auto_hide) && (narrow_client || crossing) {
+    if auto_hide_enabled(auto_hide) && (narrow_client || crossing) {
         // Narrow viewport detected: hide this window's sidebar so the
         // real panes keep the whole viewport. Either a client narrower
         // than the popup threshold drove this event (a phone attached,
@@ -869,9 +893,9 @@ pub(crate) fn cmd_maintain_width(args: &[String]) -> i32 {
     // closes and toggle-all sweeps, and every close path clears it, so
     // each auto-hide is undone at most once.
     if sidebar_pane.is_none()
-        && auto_hide_enabled(&auto_hide)
+        && auto_hide_enabled(auto_hide)
         && should_restore_sidebar(
-            auto_hidden_marker_set(window_id),
+            auto_hidden,
             last_width,
             current_width,
             threshold,
@@ -879,24 +903,20 @@ pub(crate) fn cmd_maintain_width(args: &[String]) -> i32 {
             sidebar_pane.is_some(),
         )
     {
-        let pane_path = tmux::display_message(window_id, "#{pane_current_path}");
-        let probe = tmux::display_message(
+        let restore_probe = tmux::display_message(
             window_id,
-            "#{@sidebar_width}|#{@sidebar_width_max}|#{@sidebar_position}",
+            "#{@sidebar_width}|#{@sidebar_width_max}|#{@sidebar_position}|#{pane_current_path}",
         );
-        let mut settings = probe.splitn(3, '|');
+        let mut settings = restore_probe.splitn(4, '|');
         let width_setting = settings.next().unwrap_or("").to_string();
         let width_max = settings.next().unwrap_or("").to_string();
         let sidebar_position = SidebarPosition::from_setting(settings.next().unwrap_or(""));
+        let pane_path = settings.next().unwrap_or("");
         let sidebar_width =
             sidebar_width_cells_with(window_id, &width_setting, &width_max, current_width);
         return open_split_sidebar(
             window_id,
-            if pane_path.is_empty() {
-                "~"
-            } else {
-                &pane_path
-            },
+            if pane_path.is_empty() { "~" } else { pane_path },
             sidebar_position,
             &sidebar_width,
             current_width,
@@ -917,13 +937,15 @@ pub(crate) fn cmd_maintain_width(args: &[String]) -> i32 {
     // The arrangement replay runs first: it restores the window's
     // recorded proportions — sidebar pinned at the target — on every
     // size change, which subsumes the re-clamp on windows it services.
-    // The re-clamp stays as the fallback for the shapes the replay
-    // skips (no snapshot yet, `@sidebar_layout_replay` off, tmux
-    // < 3.8, zoomed or floating panes); on a replayed window it sees
-    // the sidebar already at target and no-ops.
+    // Skip `reclamp_sidebar_width` when replay already pinned the
+    // sidebar; keep it as the fallback for the shapes replay skips
+    // (no snapshot yet, `@sidebar_layout_replay` off, tmux < 3.8,
+    // zoomed or floating panes, or unpinned proportional replay).
     if let Some(sidebar_pane) = &sidebar_pane {
-        crate::cli::layouts::maintain_window_layout(window_id, sidebar_pane);
-        reclamp_sidebar_width(window_id, sidebar_pane, current_width, last_width);
+        let replayed = crate::cli::layouts::maintain_window_layout(window_id, sidebar_pane);
+        if !replayed {
+            reclamp_sidebar_width(window_id, sidebar_pane, current_width, last_width);
+        }
     }
 
     0
@@ -1067,18 +1089,25 @@ fn clamp_width_max(cells: u32, max_setting: &str) -> u32 {
 /// Resolve `@sidebar_width` into absolute cells for `window_id`,
 /// converting a percentage against the window's current width, then
 /// clamping to `@sidebar_width_max` when one is configured. Falls back
-/// to the raw setting (or 30 cells when unset) when the window width
-/// cannot be queried — an unresolvable percentage passes through
-/// unclamped. Shared with the sidebar-aware layout paths
-/// (`cli::layouts`), which re-pin the sidebar to this same resolution.
+/// to the raw setting (or `15%` when unset, matching
+/// `agent-sidebar.conf`) when the window width cannot be queried — an
+/// unresolvable percentage passes through unclamped. Shared with the
+/// sidebar-aware layout paths (`cli::layouts`), which re-pin the
+/// sidebar to this same resolution.
 pub(crate) fn sidebar_width_cells(window_id: &str) -> String {
-    let setting = tmux::display_message(window_id, &format!("#{{{}}}", tmux::SIDEBAR_WIDTH));
-    let max_setting =
-        tmux::display_message(window_id, &format!("#{{{}}}", tmux::SIDEBAR_WIDTH_MAX));
-    let window_width: u32 = tmux::display_message(window_id, "#{window_width}")
-        .parse()
-        .unwrap_or(0);
-    sidebar_width_cells_with(window_id, &setting, &max_setting, window_width)
+    let probe = tmux::display_message(
+        window_id,
+        &format!(
+            "#{{{}}}|#{{{}}}|#{{window_width}}",
+            tmux::SIDEBAR_WIDTH,
+            tmux::SIDEBAR_WIDTH_MAX
+        ),
+    );
+    let mut parts = probe.splitn(3, '|');
+    let setting = parts.next().unwrap_or("");
+    let max_setting = parts.next().unwrap_or("");
+    let window_width: u32 = parts.next().unwrap_or("").trim().parse().unwrap_or(0);
+    sidebar_width_cells_with(window_id, setting, max_setting, window_width)
 }
 
 /// [`sidebar_width_cells`] with the settings and window width already
@@ -1091,7 +1120,7 @@ pub(crate) fn sidebar_width_cells_with(
     max_setting: &str,
     window_width: u32,
 ) -> String {
-    let setting = if setting.is_empty() { "30" } else { setting };
+    let setting = if setting.is_empty() { "15%" } else { setting };
     if !setting.ends_with('%') {
         return match setting.trim().parse::<u32>() {
             Ok(cells) => clamp_width_max(cells, max_setting).to_string(),
@@ -1104,7 +1133,7 @@ pub(crate) fn sidebar_width_cells_with(
     if window_width == 0 || pct == 0 {
         return setting.to_string();
     }
-    clamp_width_max((window_width * pct / 100).max(1), max_setting).to_string()
+    clamp_width_max((window_width.saturating_mul(pct) / 100).max(1), max_setting).to_string()
 }
 
 /// Shrink an oversize split-pane sidebar back to the resolved
@@ -1139,12 +1168,21 @@ fn reclamp_sidebar_width(
         // correct, and the tmux queries below stay unspent.
         return;
     }
-    let max_setting =
-        tmux::display_message(window_id, &format!("#{{{}}}", tmux::SIDEBAR_WIDTH_MAX));
-    if width_max_from_setting(&max_setting) == 0 {
+    let probe = tmux::display_message(
+        window_id,
+        &format!(
+            "#{{{}}}|#{{{}}}",
+            tmux::SIDEBAR_WIDTH,
+            tmux::SIDEBAR_WIDTH_MAX
+        ),
+    );
+    let mut settings = probe.splitn(2, '|');
+    let width_setting = settings.next().unwrap_or("");
+    let max_setting = settings.next().unwrap_or("");
+    if width_max_from_setting(max_setting) == 0 {
         return;
     }
-    let target = sidebar_width_cells(window_id);
+    let target = sidebar_width_cells_with(window_id, width_setting, max_setting, current_width);
     let Ok(target_cells) = target.parse::<u32>() else {
         return;
     };

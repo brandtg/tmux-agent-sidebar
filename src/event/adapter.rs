@@ -52,6 +52,7 @@ mod tests {
             event,
             Some(AgentEvent::SessionEnd {
                 end_reason: "".into(),
+                agent_id: None,
                 session_id: None,
             })
         );
@@ -239,6 +240,7 @@ mod tests {
             claude.parse("session-end", &json!({})),
             Some(AgentEvent::SessionEnd {
                 end_reason: "".into(),
+                agent_id: None,
                 session_id: None,
             }),
         );
@@ -326,7 +328,7 @@ mod tests {
     fn codex_ignores_new_events() {
         let adapter = resolve_adapter("codex").unwrap();
         assert!(adapter.parse("permission-denied", &json!({})).is_none());
-        assert!(adapter.parse("tool-start", &json!({})).is_none());
+        // PreToolUse is wired to ToolStart as of audit 2026-11-28 B-26.
         assert!(adapter.parse("cwd-changed", &json!({})).is_none());
         assert!(adapter.parse("task-created", &json!({})).is_none());
         assert!(adapter.parse("task-completed", &json!({})).is_none());

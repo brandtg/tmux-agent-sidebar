@@ -123,6 +123,7 @@ fn agent_command_maps_known_agents_to_their_binaries() {
     assert_eq!(agent_command("claude"), "claude");
     assert_eq!(agent_command("codex"), "codex");
     assert_eq!(agent_command("opencode"), "opencode");
+    assert_eq!(agent_command("hermes"), "hermes");
     assert_eq!(agent_command("antigravity"), "agy");
 }
 
@@ -147,4 +148,8 @@ fn agents_list_is_non_empty_and_unique() {
     for a in AGENTS {
         assert!(seen.insert(*a), "duplicate agent {a:?}");
     }
+    assert!(
+        AGENTS.contains(&"hermes"),
+        "hermes must be selectable from the spawn modal"
+    );
 }

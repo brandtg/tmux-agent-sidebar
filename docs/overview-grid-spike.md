@@ -116,8 +116,10 @@ Rendering rules:
   panes (majority explicit light background) lose all backgrounds and
   get dark text lifted to light grey; dark-themed panes keep their
   colors except per-cell light backgrounds.
-- Wide (CJK) characters: the existing parser advances one cell per char,
-  so wide glyphs render slightly off. Known spike limitation; latin-first.
+- Wide (CJK) characters: `capture::ansi::parse_ansi` advances wide glyphs
+  two cells with a marked continuation cell, and the HTML renderer plus
+  the overview grid skip that cell, so wide glyphs stay 2 columns wide
+  (audit 2026-11-28 B-48).
 
 Containers, cheapest first (the TUI is identical; only the spawner
 differs):

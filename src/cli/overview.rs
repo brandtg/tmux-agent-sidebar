@@ -71,7 +71,7 @@ use crossterm::{
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
-    buffer::Buffer,
+    buffer::{Buffer, CellDiffOption},
     layout::{Constraint, Direction, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -162,32 +162,56 @@ fn handle_drive_key(key: &KeyEvent) -> DriveAction {
     }
 }
 
-/// How long after a forwarded Enter a second Enter is treated as the
-/// same paste run's next line break rather than a deliberate submit.
+/// How long after the previous key event a subsequent key is still considered
+/// part of the same paste burst rather than human typing.
 const PASTE_ENTER_DEBOUNCE: Duration = Duration::from_millis(20);
 
+/// Running burst state for [`forward_for_drive`]: tracks the timestamp of the
+/// most recent key event (not just Enter) so rapid interleaved characters in a
+/// multi-line paste (`cmd1\ncmd2\ncmd3\n`) stay in the same burst and do not
+/// reset Enter suppression, while any human pause (`>= PASTE_ENTER_DEBOUNCE`)
+/// ends the burst cleanly.
+#[derive(Default)]
+struct DrivePasteDebounce {
+    last_key_at: Option<Instant>,
+    enter_seen_in_burst: bool,
+}
+
+impl DrivePasteDebounce {
+    fn reset(&mut self) {
+        self.last_key_at = None;
+        self.enter_seen_in_burst = false;
+    }
+}
+
 /// Translate one key press into what drive mode sends, debouncing the
-/// paste-run Enters (audit 2026-11-25 L-cli-3). Without `Event::Paste`
-/// support in the terminal chain, a multi-line paste arrives as a key
-/// run and every Enter in it would submit a line into the agent —
-/// Enters closer together than any human repeats them are the paste
-/// run's line breaks, so the first is forwarded and the rest are
-/// dropped: the visible, recoverable failure (lines left unsubmitted
-/// in the agent's input) instead of one accidental send per line.
-/// `last_enter_forward` is the event loop's running state; any
-/// non-Enter key resets it, since typing between Enters is a human.
-fn forward_for_drive(
+/// paste-run Enters (audit 2026-11-25 L-cli-3, 2026-11-28 B-42). Without
+/// `Event::Paste` support in the terminal chain, a multi-line paste arrives as
+/// a rapid key run (`< 20ms` inter-key gap) and every Enter in it would submit
+/// a line into the agent. The first Enter in a rapid burst is forwarded and
+/// any subsequent Enters within that same burst (even with characters in
+/// between) are dropped until a human-paced pause ends the burst.
+fn forward_for_drive(key: &KeyEvent, debounce: &mut DrivePasteDebounce) -> Option<ForwardedKey> {
+    forward_for_drive_at(key, debounce, Instant::now())
+}
+
+fn forward_for_drive_at(
     key: &KeyEvent,
-    last_enter_forward: &mut Option<Instant>,
+    debounce: &mut DrivePasteDebounce,
+    now: Instant,
 ) -> Option<ForwardedKey> {
+    let in_burst = debounce
+        .last_key_at
+        .is_some_and(|at| now.saturating_duration_since(at) < PASTE_ENTER_DEBOUNCE);
+    if !in_burst {
+        debounce.enter_seen_in_burst = false;
+    }
+    debounce.last_key_at = Some(now);
     if key.code == KeyCode::Enter {
-        let paste_run = last_enter_forward.is_some_and(|at| at.elapsed() < PASTE_ENTER_DEBOUNCE);
-        *last_enter_forward = Some(Instant::now());
-        if paste_run {
+        if debounce.enter_seen_in_burst {
             return None;
         }
-    } else {
-        *last_enter_forward = None;
+        debounce.enter_seen_in_burst = true;
     }
     forward_key_name(key)
 }
@@ -334,6 +358,7 @@ fn target_pane<'a>(
 /// back.
 struct WindowZoom {
     pane_id: String,
+    restored: bool,
 }
 
 impl WindowZoom {
@@ -349,17 +374,27 @@ impl WindowZoom {
         tmux::run_tmux_capture(&["resize-pane", "-Z", "-t", pane_id]).ok()?;
         Some(Self {
             pane_id: pane_id.to_string(),
+            restored: false,
         })
     }
 
-    /// Lift the temporary zoom — flag-gated, so a zoom someone else
-    /// already lifted is never re-toggled (`resize-pane -Z` would zoom
-    /// again) and a pane that died while zoomed degrades to a silent
-    /// no-op (the probe fails). A restore that still fails (the window
-    /// died) lands in the debug trace; a crash mid-zoom leaves the pane
-    /// zoomed exactly like a user zoom — recoverable with prefix-z, the
-    /// agent unaffected.
-    fn restore(&self) {
+    /// Consume the guard and lift the temporary zoom eagerly, marking it
+    /// restored so `Drop` does not issue a duplicate tmux round-trip.
+    fn restore(mut self) {
+        self.restore_once();
+    }
+
+    /// Lift the temporary zoom at most once — flag-gated, so a zoom someone
+    /// else already lifted is never re-toggled (`resize-pane -Z` would zoom
+    /// again) and a pane that died while zoomed degrades to a silent no-op
+    /// (the probe fails). A restore that still fails (the window died) lands
+    /// in the debug trace; a crash mid-zoom leaves the pane zoomed exactly
+    /// like a user zoom — recoverable with prefix-z, the agent unaffected.
+    fn restore_once(&mut self) {
+        if self.restored {
+            return;
+        }
+        self.restored = true;
         if !zoom_flag_set(&tmux::display_message(
             &self.pane_id,
             "#{window_zoomed_flag}",
@@ -377,7 +412,7 @@ impl WindowZoom {
 
 impl Drop for WindowZoom {
     fn drop(&mut self) {
-        self.restore();
+        self.restore_once();
     }
 }
 
@@ -436,7 +471,7 @@ fn pane_dimensions_for(pane_id: &str) -> Option<(u16, u16)> {
 pub fn cmd_overview(args: &[String]) -> i32 {
     let mut popup = false;
     let mut popup_client: Option<String> = None;
-    let mut interval = Duration::from_millis(DEFAULT_INTERVAL_MS);
+    let mut interval_ms: Option<u64> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -455,7 +490,7 @@ pub fn cmd_overview(args: &[String]) -> i32 {
                 popup_client = Some(value);
             }
             "--interval-ms" => match iter.next().and_then(|v| v.parse::<u64>().ok()) {
-                Some(ms) if ms >= 100 => interval = Duration::from_millis(ms),
+                Some(ms) if ms >= 100 => interval_ms = Some(ms),
                 _ => {
                     eprintln!("overview: --interval-ms requires a number >= 100");
                     return 2;
@@ -469,7 +504,7 @@ pub fn cmd_overview(args: &[String]) -> i32 {
     }
 
     if popup {
-        return match spawn_popup(popup_client) {
+        return match spawn_popup(popup_client, interval_ms) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("overview: {e}");
@@ -478,6 +513,7 @@ pub fn cmd_overview(args: &[String]) -> i32 {
         };
     }
 
+    let interval = Duration::from_millis(interval_ms.unwrap_or(DEFAULT_INTERVAL_MS));
     match run_tui(interval) {
         Ok(code) => code,
         Err(e) => {
@@ -485,6 +521,39 @@ pub fn cmd_overview(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// Build the `tmux display-popup` argv for [`spawn_popup`], forwarding
+/// `--interval-ms` to the child TUI when explicitly requested.
+fn popup_command_args(
+    exe: &str,
+    cwd: &str,
+    client: Option<&str>,
+    interval_ms: Option<u64>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "display-popup".into(),
+        "-E".into(),
+        "-w".into(),
+        "100%".into(),
+        "-h".into(),
+        "100%".into(),
+        "-d".into(),
+        cwd.to_string(),
+    ];
+    if let Some(client) = client {
+        args.push("-t".into());
+        args.push(client.to_string());
+    }
+    // Positional argv: tmux execs directly, no `sh -c` (tmux 3.8) —
+    // the raw path is safe, quoting would corrupt argv[0].
+    args.push(exe.to_string());
+    args.push("overview".into());
+    if let Some(ms) = interval_ms {
+        args.push("--interval-ms".into());
+        args.push(ms.to_string());
+    }
+    args
 }
 
 /// Open the overview in a fullscreen tmux popup. The popup runs this same
@@ -495,7 +564,7 @@ pub fn cmd_overview(args: &[String]) -> i32 {
 /// passes `#{client_name}` at keypress time, because a run-shell child has
 /// no current client of its own. Without it, tmux resolves the client from
 /// `TMUX_PANE` (the manual `--popup` invocation from any pane shell).
-fn spawn_popup(client: Option<String>) -> Result<(), String> {
+fn spawn_popup(client: Option<String>, interval_ms: Option<u64>) -> Result<(), String> {
     if client.is_none() && std::env::var("TMUX_PANE").unwrap_or_default().is_empty() {
         return Err("--popup must be run from inside tmux".into());
     }
@@ -505,24 +574,12 @@ fn spawn_popup(client: Option<String>) -> Result<(), String> {
     // 2026-11-19 C3). `run_tmux_blocking` matches this call's contract:
     // display-popup's invoking process owns the popup for its lifetime,
     // so the command intentionally blocks until it closes.
-    let mut args: Vec<String> = vec![
-        "display-popup".into(),
-        "-E".into(),
-        "-w".into(),
-        "100%".into(),
-        "-h".into(),
-        "100%".into(),
-        "-d".into(),
-        cwd.to_string_lossy().to_string(),
-    ];
-    if let Some(client) = client {
-        args.push("-t".into());
-        args.push(client);
-    }
-    // Two positionals: tmux execs them directly, no `sh -c` (tmux
-    // 3.8) — the raw path is safe, quoting would corrupt argv[0].
-    args.push(exe.to_string_lossy().to_string());
-    args.push("overview".into());
+    let args = popup_command_args(
+        &exe.to_string_lossy(),
+        &cwd.to_string_lossy(),
+        client.as_deref(),
+        interval_ms,
+    );
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     if tmux::run_tmux_blocking(&args).is_some() {
         Ok(())
@@ -623,9 +680,10 @@ fn run_tui(interval: Duration) -> io::Result<i32> {
         // DRIVE_INTERVAL while zoomed (see the fast-capture block below).
         let mut last_zoom_refresh = Instant::now();
         // Running state for the paste-Enter debounce (audit 2026-11-25
-        // L-cli-3): the instant the last Enter was forwarded, reset by
-        // any non-Enter key.
-        let mut last_enter_forward: Option<Instant> = None;
+        // L-cli-3, 2026-11-28 B-42): tracks the whole recent key run, not
+        // just the last Enter, so rapid interleaved characters in a
+        // multi-line paste stay inside one burst.
+        let mut last_enter_forward = DrivePasteDebounce::default();
         // Refresh on the first iteration: the elapsed time starts "in the past".
         let mut last_refresh = Instant::now() - interval;
         // The listing + process snapshot run on a worker thread, the same
@@ -912,7 +970,7 @@ fn run_tui(interval: Duration) -> io::Result<i32> {
                                             });
                                             // Fresh session, fresh paste-run window
                                             // (audit 2026-11-25 L-cli-3).
-                                            last_enter_forward = None;
+                                            last_enter_forward.reset();
                                             // Capture immediately: the view may
                                             // be a slow tick stale, and prompting
                                             // types into what it shows.
@@ -947,6 +1005,18 @@ fn run_tui(interval: Duration) -> io::Result<i32> {
                                         selected = step_selection(&panes, selected, 1);
                                     }
                                     KeyCode::Left | KeyCode::BackTab | KeyCode::Char('k') => {
+                                        selected = step_selection(&panes, selected, -1);
+                                    }
+                                    // Up/Down move the grid selection too —
+                                    // a row-major walk (the grid orders panes
+                                    // in cells left-to-right, top-to-bottom),
+                                    // so they step like j/k instead of
+                                    // jumping rows; the old dead arrows just
+                                    // did nothing (audit B-59).
+                                    KeyCode::Down => {
+                                        selected = step_selection(&panes, selected, 1);
+                                    }
+                                    KeyCode::Up => {
                                         selected = step_selection(&panes, selected, -1);
                                     }
                                     _ => {}
@@ -1601,6 +1671,7 @@ fn header_line(
         " ".repeat(COLLAPSE_BUTTON_WIDTH as usize - 1),
         muted,
     ));
+    let mut counts_shown = false;
     for status in [
         PaneStatus::Waiting,
         PaneStatus::Error,
@@ -1611,24 +1682,36 @@ fn header_line(
     ] {
         let count = panes.iter().filter(|p| p.info.status == status).count();
         if count > 0 {
+            counts_shown = true;
             spans.push(Span::styled(
                 format!(" {}{count}", status.icon()),
                 Style::default().fg(theme.status_color(&status)),
             ));
         }
     }
-    // Key hints degrade by dropping whole segments when the row gets tight;
-    // `q quit` is the one everyone needs (except while prompting — see the
-    // doc), so it survives even when the rest is squeezed out, and the `✕`
-    // keeps its pinned columns at any width.
+    // Key hints degrade by dropping whole segments when the row gets
+    // tight; `q quit` is the one everyone needs (except while prompting
+    // — see the doc), so it claims its budget up front and renders last,
+    // dropping only when the row is too tight for even it — the old
+    // unconditional push overflowed past the `✕` on narrow rows (audit
+    // B-59). Each extra segment's cost includes the ` · ` separator it
+    // joins with, and the separator between the counts and the first
+    // hint is part of the hints' cost too (the counts used to jam
+    // straight into them).
     const REQUIRED: &str = "q quit";
     use unicode_width::UnicodeWidthStr as _;
     let used_prefix: usize = spans.iter().map(|s| s.width()).sum();
+    let counts_separator = usize::from(counts_shown) * 3;
     let hint_budget = (width as usize)
         .saturating_sub(used_prefix)
-        .saturating_sub(" ✕".width());
+        .saturating_sub(" ✕".width())
+        .saturating_sub(counts_separator);
     let mut shown: Vec<&str> = Vec::new();
     let mut hints_width = if quit_hint { REQUIRED.width() } else { 0 };
+    let required_dropped = hints_width > hint_budget;
+    if required_dropped {
+        hints_width = 0;
+    }
     for hint in optional_hints {
         // Each extra segment costs its own width plus the " · " separator.
         let cost = hint.width() + 3;
@@ -1638,10 +1721,14 @@ fn header_line(
         shown.push(hint);
         hints_width += cost;
     }
-    if quit_hint {
+    if quit_hint && !required_dropped {
         shown.push(REQUIRED);
     }
-    spans.push(Span::styled(shown.join(" · "), muted));
+    let mut hints_text = shown.join(" · ");
+    if counts_shown && !hints_text.is_empty() {
+        hints_text = format!(" · {hints_text}");
+    }
+    spans.push(Span::styled(hints_text, muted));
     // The close button owns the row's last two columns in every state —
     // the same contract the mouse handler uses for its hit zone.
     let used: usize = spans.iter().map(|s| s.width()).sum();
@@ -1793,8 +1880,23 @@ fn paint_grid(buf: &mut Buffer, area: Rect, grid: &[Vec<StyledCell>], center: bo
             }
             let pos = Position::new(area.x + x_off + x as u16, area.y + y as u16);
             if let Some(target) = buf.cell_mut(pos) {
-                target.set_char(cell.ch);
-                target.set_style(sgr_style(cell));
+                // Reset first so a skip flag (or style) left over from a
+                // previous frame's wide glyph cannot leak into this
+                // frame's cell: `set_char`/`set_style` never clear it.
+                target.reset();
+                if cell.continuation {
+                    // Trailing half of a wide glyph: the leading cell's
+                    // symbol already covers both terminal columns, so
+                    // mark the cell skip — ratatui's diff never emits it
+                    // and the wide glyph's column advance keeps the row
+                    // aligned (the `parse_ansi` continuation contract).
+                    // Writing a normal char here would clear the skip
+                    // state and shift everything after it right by one.
+                    target.set_diff_option(CellDiffOption::Skip);
+                } else {
+                    target.set_char(cell.ch);
+                    target.set_style(sgr_style(cell));
+                }
             }
         }
     }
@@ -1996,7 +2098,7 @@ mod tests {
             err: None,
         };
         insta::assert_snapshot!(render_frame(&[pane], None, None, SortMode::Sidebar, 40, 10), @"
-        «   ●1tab move · enter zoom · q quit   ✕
+        «   ●1 · tab move · q quit             ✕
         ┌ ● claude · project───────────────────┐
         │ Editing src/main.rs …                │
         │                                      │
@@ -2031,7 +2133,7 @@ mod tests {
         let mut panes = panes;
         sort_for_grid(&mut panes);
         insta::assert_snapshot!(render_frame(&panes, Some(0), None, SortMode::Status, 80, 12), @"
-        «   ◐1 ●1tab move · enter zoom · p prompt · f go · s sidebar · q quit          ✕
+        «   ◐1 ●1 · tab move · enter zoom · p prompt · f go · s sidebar · q quit       ✕
         ┏ ◐ claude · project━━━━━━━━━━━━━━━━━━━┓┌ ● claude · project───────────────────┐
         ┃ Waiting · permission                 ┃│ Reviewing the diff …                 │
         ┃                                      ┃│                                      │
@@ -2054,7 +2156,7 @@ mod tests {
             err: Some("pane vanished".into()),
         };
         insta::assert_snapshot!(render_frame(&[pane], None, None, SortMode::Sidebar, 40, 6), @"
-        «   ✕1tab move · enter zoom · q quit   ✕
+        «   ✕1 · tab move · q quit             ✕
         ┌ ✕ hermes · project───────────────────┐
         │ Error · failed                       │
         │pane vanished                         │
@@ -2073,7 +2175,7 @@ mod tests {
             err: None,
         };
         insta::assert_snapshot!(render_zoom(&[pane], 0, None, 40, 12), @"
-        «   ●1esc grid · enter go · q quit     ✕
+        «   ●1 · esc grid · enter go · q quit  ✕
         ┏ ● codex · project━━━━━━━━━━━━━━━━━━━━┓
         ┃ Refactoring the export path …        ┃
         ┃                                      ┃
@@ -2211,6 +2313,73 @@ mod tests {
         let line = header_line(&panes, &theme, ZOOM_HINTS, true, 60);
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.contains("q quit"), "{text:?}");
+    }
+
+    #[test]
+    fn header_separates_counts_from_hints_and_never_overflows() {
+        // Audit B-59: the status counts jammed straight into the hints
+        // ("●1tab move"), and `q quit` overflowed tight widths. Every
+        // width renders exactly `width` columns, with the ` · `
+        // separator between the counts and the first hint.
+        use unicode_width::UnicodeWidthStr as _;
+        let panes = [OverviewPane {
+            info: make_pane(AgentType::Claude, PaneStatus::Running, "%1"),
+            grid: None,
+            err: None,
+        }];
+        let theme = ColorTheme::default();
+        for width in [8u16, 12, 16, 20, 24, 28, 32, 40, 60, 80] {
+            let line = header_line(&panes, &theme, grid_hints(SortMode::Sidebar), true, width);
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            assert_eq!(
+                text.width(),
+                width as usize,
+                "header at width {width} overflowed: {text:?}"
+            );
+            assert!(text.ends_with(" ✕"), "close button pinned: {text:?}");
+            // Wherever hints render, they never touch the counts.
+            if let Some(start) = text.find("tab move") {
+                assert!(
+                    text[..start].ends_with(" · "),
+                    "counts and hints are separated: {text:?}"
+                );
+            }
+        }
+        // A row too tight for even `q quit` drops the hints entirely
+        // instead of overflowing.
+        let line = header_line(&panes, &theme, grid_hints(SortMode::Sidebar), true, 8);
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(!text.contains("tab move"), "{text:?}");
+        assert!(!text.contains("q quit"), "{text:?}");
+    }
+
+    #[test]
+    fn up_and_down_arrows_move_the_grid_selection() {
+        // Audit B-59: the arrows did nothing in grid mode. The key arms
+        // route to the same `step_selection` the Right/Left keys use;
+        // this locks the stepping semantics they share.
+        let panes = vec![
+            OverviewPane {
+                info: make_pane(AgentType::Claude, PaneStatus::Running, "%1"),
+                grid: None,
+                err: None,
+            },
+            OverviewPane {
+                info: make_pane(AgentType::Codex, PaneStatus::Idle, "%2"),
+                grid: None,
+                err: None,
+            },
+        ];
+        let selected = step_selection(&panes, None, 1);
+        assert_eq!(selected, Some("%1".into()));
+        // Down from %1 lands on %2 (the same cell step Right makes);
+        // Up walks back, and off the top deselects.
+        assert_eq!(step_selection(&panes, selected, 1), Some("%2".into()));
+        assert_eq!(
+            step_selection(&panes, Some("%2".into()), -1),
+            Some("%1".into())
+        );
+        assert_eq!(step_selection(&panes, Some("%1".into()), -1), None);
     }
 
     #[test]
@@ -2503,7 +2672,7 @@ mod tests {
         insta::assert_snapshot!(
             render_zoom(&[pane], 0, Some(&make_drive(None)), 40, 12),
             @"
-        «   ●1ctrl-g leave                     ✕
+        «   ●1 · ctrl-g leave                  ✕
         ┏ ● claude · project━━━━━━━━━━━━━━━━━━━┓
         ┃ Editing src/main.rs …                ┃
         ┃                                      ┃
@@ -2530,7 +2699,7 @@ mod tests {
         insta::assert_snapshot!(
             render_zoom(&[pane], 0, Some(&drive), 100, 7),
             @"
-        «   ◐1ctrl-g leave                                                                                 ✕
+        «   ◐1 · ctrl-g leave                                                                              ✕
         ┏ ◐ claude · project━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
         ┃ Waiting · input                                                                                  ┃
         ┃(pane gone)                                                                                       ┃
@@ -2766,6 +2935,38 @@ mod tests {
     }
 
     #[test]
+    fn paint_grid_marks_wide_glyph_continuation_cells_skip() {
+        // `日` occupies two columns: the leading cell carries the glyph,
+        // the trailing cell is the parser's continuation placeholder. The
+        // trailing cell must be marked skip so ratatui's diff never emits
+        // it — writing a normal char there would shift the rest of the
+        // row right by one against the wide glyph's two-column advance
+        // (the `parse_ansi` continuation contract).
+        let grid = ansi::parse_ansi("a日b".as_bytes(), 4, 1);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 4, 1));
+        paint_grid(&mut buf, Rect::new(0, 0, 4, 1), &grid, false);
+        assert_eq!(buf[(0, 0)].symbol(), "a");
+        assert_eq!(buf[(1, 0)].symbol(), "日");
+        assert_eq!(buf[(3, 0)].symbol(), "b");
+        let empty = Buffer::empty(Rect::new(0, 0, 4, 1));
+        let emitted: Vec<(u16, u16)> = empty.diff_iter(&buf).map(|(x, y, _)| (x, y)).collect();
+        assert!(
+            !emitted.contains(&(2, 0)),
+            "continuation cell must not be emitted: {emitted:?}"
+        );
+        // A following frame that repaints the position with a normal
+        // char clears the stale skip state: the cell is emitted again.
+        let grid = ansi::parse_ansi(b"abcd", 4, 1);
+        paint_grid(&mut buf, Rect::new(0, 0, 4, 1), &grid, false);
+        let emitted: Vec<(u16, u16)> = empty.diff_iter(&buf).map(|(x, y, _)| (x, y)).collect();
+        assert!(
+            emitted.contains(&(2, 0)),
+            "repaint must clear the stale skip: {emitted:?}"
+        );
+        assert_eq!(buf[(2, 0)].symbol(), "c");
+    }
+
+    #[test]
     fn snapshot_zoomed_centers_a_source_narrower_than_the_area() {
         let mut info = make_pane(AgentType::Codex, PaneStatus::Running, "%1");
         info.prompt = "Refactoring the export path".into();
@@ -2779,7 +2980,7 @@ mod tests {
         // for sources that cannot reach the popup's width even zoomed
         // (multi-client setups).
         insta::assert_snapshot!(render_zoom(&[pane], 0, None, 60, 12), @"
-        «   ●1esc grid · enter go · p prompt · q quit              ✕
+        «   ●1 · esc grid · enter go · p prompt · q quit           ✕
         ┏ ● codex · project━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
         ┃ Refactoring the export path …                            ┃
         ┃                                                          ┃

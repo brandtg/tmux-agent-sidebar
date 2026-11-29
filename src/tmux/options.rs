@@ -5,12 +5,13 @@ use super::commands::run_tmux;
 // Single source of truth for every `@pane_*` tmux option the sidebar
 // writes or reads. Hooks, the TUI refresh path, and the query layer
 // all go through these constants so a typo can't silently corrupt
-// pane state. Keep `clear_agent_pane_state` in `tmux/query.rs` and
-// `clear_all_meta` in `cli/hook/context/meta.rs` in sync with this
-// list — both sweep the full set on teardown.
+// pane state. The hook-side sweeps (`clear_agent_pane_state` in
+// `tmux/query.rs`, `clear_all_meta` in `cli/hook/context/meta.rs`)
+// clear overlapping but narrower subsets of this list — see
+// `AGENT_PANE_META_KEYS` for exactly what each leaves out.
 
 /// Agent name the hooks identified for the pane (`claude` / `codex`
-/// / `opencode`). Drives the sidebar's per-row icon.
+/// / `opencode` / `hermes` / `antigravity`). Drives the sidebar's per-row icon.
 pub const PANE_AGENT: &str = "@pane_agent";
 /// Optional human-readable pane label. Currently queried to preserve
 /// the `list-panes` field layout, but not rendered.
@@ -124,6 +125,56 @@ pub const PANE_LAST_CMD: &str = "@pane_last_cmd";
 /// (`precmd` / `PROMPT_COMMAND`). Read by `collect_other_panes` so a
 /// finished non-agent task can be marked failed on a non-zero code.
 pub const PANE_LAST_EXIT: &str = "@pane_last_exit";
+
+/// The canonical teardown set: every `@pane_*` option an agent's hook
+/// flow can leave on a pane. Sidebar-side teardown paths (dead-pane
+/// reaping in `state/refresh.rs`) unset exactly this list in one batched
+/// write, so a plain shell — or a fresh agent session — inheriting the
+/// pane never renders a previous session's metadata: a leaked
+/// `@pane_session_title` permanently masks future titles, a leaked
+/// `@pane_bg_pid` breaks background-shell discovery for the next
+/// session in the same pane, and the notification keys would silently
+/// suppress the next run's desktop notifications. Deliberately NOT
+/// here: the shell-integration keys ([`PANE_LAST_CMD`] /
+/// [`PANE_LAST_EXIT`]) and the user's own pin ([`PANE_FLAGGED`]) — they
+/// belong to the shell and the user, not to the agent session.
+/// Hook-side sweeps clear overlapping but narrower subsets of this
+/// list, so they deliberately do NOT mirror it:
+/// `clear_all_meta` (`cli/hook/context/meta.rs`, SessionEnd teardown)
+/// omits PANE_STATUS / PANE_ATTENTION — its caller
+/// `run_session_end_teardown` clears both around it — plus the four
+/// notification keys; `clear_agent_pane_state` (`tmux/query.rs`,
+/// shell-drop reaping) omits the four notification keys too. This
+/// list is the canonical full teardown (dead-pane reaping in
+/// `state/refresh.rs`), which is also what reaps the notification
+/// keys for a pane's next occupant. When adding a key: add it here,
+/// then check whether either sweep needs it too.
+pub const AGENT_PANE_META_KEYS: &[&str] = &[
+    PANE_AGENT,
+    PANE_STATUS,
+    PANE_ATTENTION,
+    PANE_PROMPT,
+    PANE_PROMPT_SOURCE,
+    PANE_SUBAGENTS,
+    PANE_SUBAGENT_ROUTES,
+    PANE_CWD,
+    PANE_LAUNCH_CWD,
+    PANE_PERMISSION_MODE,
+    PANE_WORKTREE_NAME,
+    PANE_WORKTREE_BRANCH,
+    PANE_SESSION_ID,
+    PANE_SESSION_TITLE,
+    PANE_STARTED_AT,
+    PANE_WAIT_REASON,
+    PANE_BG_CMD,
+    PANE_BG_PID,
+    PANE_PENDING_SESSION_END,
+    PANE_PENDING_WORKTREE_REMOVE,
+    PANE_NOTIFICATION_RUN_ID,
+    PANE_OS_NOTIFY_PERMISSION_REQUIRED,
+    PANE_OS_NOTIFY_TASK_COMPLETED,
+    PANE_OS_NOTIFY_TASK_FAILED,
+];
 
 // ─── Sidebar global option keys ─────────────────────────────────────
 
@@ -254,8 +305,9 @@ pub const SIDEBAR_LAST_WINDOW_WIDTH: &str = "@sidebar_last_window_width";
 pub const SIDEBAR_NOTIFICATIONS: &str = "@sidebar_notifications";
 pub const SIDEBAR_NOTIFICATIONS_EVENTS: &str = "@sidebar_notifications_events";
 /// Comma-separated allow-list of agents (`claude`, `codex`, `opencode`,
-/// `hermes`) the ⓘ notices evaluates for hook-setup problems. Unset/empty
-/// means "no restriction". Parsed by `state::notices::parse_enabled_agents`.
+/// `hermes`, `antigravity` / `agy`) the ⓘ notices evaluates for hook-setup
+/// problems. Unset/empty means "no restriction". Parsed by
+/// `state::notices::parse_enabled_agents`.
 pub const SIDEBAR_AGENTS: &str = "@sidebar_agents";
 
 /// Maximum number of lines the agent message preview (prompt / response
@@ -603,9 +655,19 @@ pub fn get_pane_options(pane: &str, keys: &[&str]) -> Option<Vec<String>> {
         .collect::<Vec<_>>()
         .join("|");
     let out = run_tmux(&["display-message", "-t", pane, "-p", &format])?;
-    let mut values: Vec<String> = out.split('|').map(str::to_string).collect();
-    values.resize(keys.len(), String::new());
-    Some(values)
+    Some(parse_display_message_fields(&out, keys.len()))
+}
+
+/// Split raw `tmux display-message -p` output into `expected_len` `|`-separated
+/// fields after stripping the trailing line terminator (`\n` / `\r\n`) that
+/// `display-message` always emits. Without trimming, 1-key calls and the last
+/// field of every multi-key call carry a trailing `\n` that breaks equality and
+/// emptiness checks in production while unit tests using `test_mock` stay green.
+fn parse_display_message_fields(out: &str, expected_len: usize) -> Vec<String> {
+    let trimmed = out.trim_end_matches(['\r', '\n']);
+    let mut values: Vec<String> = trimmed.split('|').map(str::to_string).collect();
+    values.resize(expected_len, String::new());
+    values
 }
 
 /// Per-thread in-memory tmux pane store used by tests. Activated by
@@ -641,10 +703,14 @@ pub mod test_mock {
     }
 
     /// Pre-populate a pane option in the mock store. Call after `install`.
+    /// Sanitizes values identically to `set_pane_option` so delimiter bugs
+    /// (e.g. storing `|` or `\n`) fail in unit tests instead of only in
+    /// production tmux.
     pub fn set(pane: &str, key: &str, value: &str) {
+        let sanitized = super::sanitize_option_value(value);
         MOCK.with(|m| {
             if let Some(store) = m.borrow_mut().as_mut() {
-                store.insert((pane.to_string(), key.to_string()), value.to_string());
+                store.insert((pane.to_string(), key.to_string()), sanitized);
             }
         });
     }
@@ -1062,5 +1128,30 @@ mod tests {
             "running",
             "fail_reads must only gate the batched read"
         );
+    }
+
+    #[test]
+    fn parse_display_message_fields_strips_trailing_newlines() {
+        // 1-key call (flag_waiting / clear_waiting / clear_dead_bg_shells)
+        assert_eq!(
+            parse_display_message_fields("running\n", 1),
+            vec!["running"]
+        );
+        assert_eq!(
+            parse_display_message_fields("background\r\n", 1),
+            vec!["background"]
+        );
+        // Multi-key call with unset last key (on_user_prompt_submit / read_pane_identity)
+        assert_eq!(
+            parse_display_message_fields("running|sess-1|\n", 3),
+            vec!["running", "sess-1", ""]
+        );
+        // Multi-key call with populated last key (handle_activity_log / on_tool_start)
+        assert_eq!(
+            parse_display_message_fields("idle|sess-42\n", 2),
+            vec!["idle", "sess-42"]
+        );
+        // All-empty single key
+        assert_eq!(parse_display_message_fields("\n", 1), vec![""]);
     }
 }

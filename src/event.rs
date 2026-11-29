@@ -41,6 +41,9 @@ pub enum AgentEvent {
     },
     SessionEnd {
         end_reason: String,
+        /// Subagent/teammate id when the SessionEnd came from a child
+        /// context sharing the parent's `$TMUX_PANE` (Claude Code).
+        agent_id: Option<String>,
         /// Claude Code reports the ending session's id. `None` when the
         /// agent does not provide one — handlers must not treat absence
         /// as a mismatch.
@@ -195,6 +198,32 @@ impl AgentEvent {
         }
     }
 
+    /// The subagent/teammate id when the event came from a child context
+    /// sharing the parent's `$TMUX_PANE` (Claude Code populates it only
+    /// for subagent/teammate hooks). Exhaustive over every variant so
+    /// newly added events cannot silently drop the parent-state gate.
+    pub fn agent_id(&self) -> Option<&str> {
+        match self {
+            Self::SessionStart { agent_id, .. }
+            | Self::SessionEnd { agent_id, .. }
+            | Self::UserPromptSubmit { agent_id, .. }
+            | Self::Notification { agent_id, .. }
+            | Self::Stop { agent_id, .. }
+            | Self::StopFailure { agent_id, .. }
+            | Self::SubagentStart { agent_id, .. }
+            | Self::SubagentStop { agent_id, .. }
+            | Self::ToolStart { agent_id, .. }
+            | Self::ToolFailure { agent_id, .. }
+            | Self::PermissionDenied { agent_id, .. }
+            | Self::CwdChanged { agent_id, .. } => agent_id.as_deref(),
+            Self::SessionTitle { .. }
+            | Self::ActivityLog { .. }
+            | Self::TaskCreated { .. }
+            | Self::TaskCompleted { .. }
+            | Self::TeammateIdle { .. } => None,
+        }
+    }
+
     /// Project an `AgentEvent` down to its `AgentEventKind` discriminant.
     pub fn kind(&self) -> AgentEventKind {
         match self {
@@ -279,6 +308,7 @@ mod tests {
         let cases: &[AgentEvent] = &[
             AgentEvent::SessionEnd {
                 end_reason: "exit".into(),
+                agent_id: None,
                 session_id: Some("s-end".into()),
             },
             AgentEvent::SubagentStart {

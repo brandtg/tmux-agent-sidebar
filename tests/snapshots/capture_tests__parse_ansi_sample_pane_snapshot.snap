@@ -15,6 +15,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'r',
@@ -27,6 +28,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'i',
@@ -39,6 +41,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'n',
@@ -51,6 +54,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 't',
@@ -63,6 +67,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'f',
@@ -75,6 +80,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -87,6 +93,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '\'',
@@ -99,6 +106,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '\\',
@@ -111,6 +119,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '0',
@@ -123,6 +132,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
@@ -135,6 +145,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
@@ -147,6 +158,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '[',
@@ -159,6 +171,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
@@ -171,6 +184,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '8',
@@ -183,6 +197,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ';',
@@ -195,6 +210,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '5',
@@ -207,6 +223,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ';',
@@ -219,6 +236,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '1',
@@ -231,6 +249,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '1',
@@ -243,6 +262,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '7',
@@ -255,6 +275,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'm',
@@ -267,6 +288,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'h',
@@ -279,6 +301,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'e',
@@ -291,6 +314,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'l',
@@ -303,6 +327,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'l',
@@ -315,6 +340,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'o',
@@ -327,6 +353,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '\\',
@@ -339,6 +366,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '0',
@@ -351,6 +379,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
@@ -363,6 +392,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
@@ -375,6 +405,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '[',
@@ -387,6 +418,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '0',
@@ -399,6 +431,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'm',
@@ -411,6 +444,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '\\',
@@ -423,6 +457,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'n',
@@ -435,6 +470,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '\\',
@@ -447,6 +483,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '0',
@@ -459,6 +496,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
@@ -471,6 +509,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
@@ -483,6 +522,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
     ],
     [
@@ -497,6 +537,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
@@ -509,6 +550,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '8',
@@ -521,6 +563,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ';',
@@ -533,6 +576,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '5',
@@ -545,6 +589,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ';',
@@ -557,6 +602,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '1',
@@ -569,6 +615,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '8',
@@ -581,6 +628,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '0',
@@ -593,6 +641,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'm',
@@ -605,6 +654,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'w',
@@ -617,6 +667,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'o',
@@ -629,6 +680,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'r',
@@ -641,6 +693,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'l',
@@ -653,6 +706,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'd',
@@ -665,6 +719,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '\\',
@@ -677,6 +732,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '0',
@@ -689,6 +745,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
@@ -701,6 +758,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
@@ -713,6 +771,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '[',
@@ -725,6 +784,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '0',
@@ -737,6 +797,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'm',
@@ -749,6 +810,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '\\',
@@ -761,6 +823,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'n',
@@ -773,6 +836,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '\'',
@@ -785,6 +849,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -797,6 +862,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -809,6 +875,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -821,6 +888,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -833,6 +901,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -845,6 +914,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -857,6 +927,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -869,6 +940,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -881,6 +953,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -893,6 +966,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -905,6 +979,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -917,6 +992,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -929,6 +1005,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -941,6 +1018,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -953,6 +1031,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -965,6 +1044,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
     ],
     [
@@ -981,6 +1061,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'r',
@@ -995,6 +1076,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'i',
@@ -1009,6 +1091,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'n',
@@ -1023,6 +1106,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 't',
@@ -1037,6 +1121,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'f',
@@ -1051,6 +1136,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -1063,11 +1149,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '\'',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1077,11 +1164,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '\\',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1091,11 +1179,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '0',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1105,11 +1194,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1119,11 +1209,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1133,11 +1224,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '[',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1147,11 +1239,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1161,11 +1254,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '8',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1175,11 +1269,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ';',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1189,11 +1284,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '5',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1203,11 +1299,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ';',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1217,11 +1314,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '1',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1231,11 +1329,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '1',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1245,11 +1344,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '7',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1259,11 +1359,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'm',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1273,11 +1374,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'h',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1287,11 +1389,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'e',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1301,11 +1404,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'l',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1315,11 +1419,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'l',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1329,11 +1434,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'o',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1343,11 +1449,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '\\',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1357,11 +1464,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '0',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1371,11 +1479,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1385,11 +1494,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1399,11 +1509,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '[',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1413,11 +1524,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '0',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1427,11 +1539,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'm',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1441,11 +1554,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '\\',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1455,11 +1569,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'n',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1469,11 +1584,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '\\',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1483,11 +1599,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '0',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1497,11 +1614,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1511,11 +1629,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1525,13 +1644,14 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
     ],
     [
         StyledCell {
             ch: '[',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1541,11 +1661,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1555,11 +1676,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '8',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1569,11 +1691,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ';',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1583,11 +1706,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '5',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1597,11 +1721,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ';',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1611,11 +1736,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '1',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1625,11 +1751,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '8',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1639,11 +1766,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '0',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1653,11 +1781,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'm',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1667,11 +1796,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'w',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1681,11 +1811,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'o',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1695,11 +1826,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'r',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1709,11 +1841,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'l',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1723,11 +1856,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'd',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1737,11 +1871,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '\\',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1751,11 +1886,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '0',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1765,11 +1901,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1779,11 +1916,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '3',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1793,11 +1931,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '[',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1807,11 +1946,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '0',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1821,11 +1961,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'm',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1835,11 +1976,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '\\',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1849,11 +1991,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: 'n',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1863,11 +2006,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '\'',
             fg: Some(
-                142,
+                100,
             ),
             bg: None,
             bold: false,
@@ -1877,6 +2021,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -1889,6 +2034,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -1901,6 +2047,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -1913,6 +2060,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -1925,6 +2073,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -1937,6 +2086,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -1949,6 +2099,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -1961,6 +2112,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -1973,6 +2125,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -1985,6 +2138,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -1997,6 +2151,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2009,6 +2164,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2021,6 +2177,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2033,6 +2190,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2045,6 +2203,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2057,13 +2216,14 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
     ],
     [
         StyledCell {
             ch: ']',
             fg: Some(
-                215,
+                209,
             ),
             bg: None,
             bold: false,
@@ -2073,11 +2233,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ']',
             fg: Some(
-                215,
+                209,
             ),
             bg: None,
             bold: false,
@@ -2087,11 +2248,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ']',
             fg: Some(
-                215,
+                209,
             ),
             bg: None,
             bold: false,
@@ -2101,11 +2263,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ']',
             fg: Some(
-                215,
+                209,
             ),
             bg: None,
             bold: false,
@@ -2115,11 +2278,12 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: '\'',
             fg: Some(
-                215,
+                209,
             ),
             bg: None,
             bold: false,
@@ -2129,6 +2293,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2141,6 +2306,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2153,6 +2319,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2165,6 +2332,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2177,6 +2345,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2189,6 +2358,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2201,6 +2371,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2213,6 +2384,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2225,6 +2397,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2237,6 +2410,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2249,6 +2423,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2261,6 +2436,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2273,6 +2449,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2285,6 +2462,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2297,6 +2475,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2309,6 +2488,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2321,6 +2501,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2333,6 +2514,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2345,6 +2527,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2357,6 +2540,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2369,6 +2553,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2381,6 +2566,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2393,6 +2579,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2405,6 +2592,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2417,6 +2605,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2429,6 +2618,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2441,6 +2631,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2453,6 +2644,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2465,6 +2657,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2477,6 +2670,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2489,6 +2683,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2501,6 +2696,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2513,6 +2709,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2525,6 +2722,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2537,6 +2735,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
         StyledCell {
             ch: ' ',
@@ -2549,6 +2748,7 @@ expression: grid
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         },
     ],
 ]

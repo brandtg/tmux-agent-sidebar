@@ -163,13 +163,36 @@ impl AppState {
         self.update_attention_stamps();
         self.refresh_window_tasks(&other_panes);
         self.prune_pane_states_to_current_panes();
+        // Session names before the target rebuild: the fresh parse
+        // carries an empty `session_name` on every pane, and the
+        // rebuild's `/` search matching includes that field — building
+        // the targets first let a search matching a polled session
+        // title omit rows the renderer still drew, desynchronizing
+        // `pane_row_targets` from the rendered rows for a tick
+        // (audit B-14: Enter/clicks/jumps then acted on the wrong pane
+        // or nothing at all).
+        self.refresh_session_names();
         self.rebuild_row_targets();
         // Shared-state owner: persist a stale repo-filter reset the
         // rebuild recorded locally (audit 2026-11-21 F-2).
         self.global.flush_pending_repo_filter_reset();
         self.find_focused_pane_from(&sidebar_window_panes, fetched_at);
         self.mark_active_window_panes_seen();
-        self.resolve_proxy_focus();
+        // Proxy focus reads the snapshot that just landed. A listing
+        // captured before an optimistic focus write is stale by
+        // definition — recomputing the proxy from it would flash the
+        // active indicator straight back to the row the user jumped
+        // away from (audit B-31), the same contract `find_focused_pane_from`
+        // applies to `focused_pane_id`.
+        let focus_stale = self
+            .focus_state
+            .focus_written_at
+            .is_some_and(|written_at| fetched_at < written_at);
+        if !focus_stale {
+            let own_session =
+                sidebar_own_session_name(&sessions, &self.tmux_pane, &sidebar_window_panes);
+            self.resolve_proxy_focus(own_session.as_deref());
+        }
         self.window_has_no_other_panes =
             !self.popup_mode && window_has_only_own_pane(&sidebar_window_panes, &self.tmux_pane);
         self.track_own_pane_cwd(&sidebar_window_panes);
@@ -263,23 +286,44 @@ impl AppState {
     /// gaze. Goes through the resolved seen-pane id like the agent
     /// path — that id is plain `pane_active` from tmux, so a window pane
     /// the user jumped to clears here too.
+    ///
+    /// The double guard at the top is what keeps the per-tick path
+    /// spawn-free for plain shells (audit B-16): with no tracked finish
+    /// *and* no attention flag there is nothing to consume, and without
+    /// the early return every focused shell/editor paid up to three
+    /// synchronous `tmux set -pu` spawns per tick (the two call sites in
+    /// [`Self::mark_active_window_panes_seen`] plus
+    /// [`Self::mark_focused_pane_seen`]). It also dampens the
+    /// multi-sidebar flash race: a sidebar whose `window_finished` is
+    /// `None` for a pane its process never tracked now only unsets when
+    /// its own snapshot still shows the flag set, instead of blindly
+    /// re-unsetting a flag another sidebar had just set and cancelling
+    /// its 5s grace in under a second.
     fn mark_window_finished_seen(&mut self, pane_id: &str) {
-        let pane_id = pane_id.to_string();
-        let is_window_pane = self
+        let Some(attention) = self
             .other_windows
             .values()
-            .any(|windows| windows.iter().any(|w| w.pane_id == pane_id));
-        if !is_window_pane {
+            .flatten()
+            .find(|w| w.pane_id == pane_id)
+            .map(|w| w.attention)
+        else {
+            return; // not a non-agent window pane: nothing to consume
+        };
+        let has_finished = self
+            .pane_states
+            .get(pane_id)
+            .is_some_and(|runtime| runtime.window_finished.is_some());
+        if attention == PaneAttention::None && !has_finished {
             return;
         }
         let now = self.now;
-        if let Some(runtime) = self.pane_states.get_mut(&pane_id) {
+        if let Some(runtime) = self.pane_states.get_mut(pane_id) {
             let fresh = runtime.window_finished.as_ref().is_some_and(|finished| {
                 now.saturating_sub(finished.finished_at) < ATTENTION_MIN_FLASH_SECS
             });
             if !fresh {
                 runtime.window_finished = None;
-                tmux::unset_pane_option(&pane_id, tmux::PANE_ATTENTION);
+                tmux::unset_pane_option(pane_id, tmux::PANE_ATTENTION);
                 // Mirror the agent path's in-memory clear: without it the
                 // row_collector still renders the row as Done and
                 // jump_to_next_attention can select the already-consumed
@@ -305,17 +349,13 @@ impl AppState {
     /// observes all panes across all windows via `list-panes -a`, so
     /// it can tell when any window pane is currently active on screen.
     pub(crate) fn mark_active_window_panes_seen(&mut self) {
-        let focused_ids: Vec<String> = self
+        let mut focused_ids: Vec<String> = self
             .other_windows
             .values()
             .flat_map(|windows| windows.iter())
             .filter(|w| w.session_attached && w.window_active && w.pane_active)
             .map(|w| w.pane_id.clone())
             .collect();
-
-        for pane_id in focused_ids {
-            self.mark_window_finished_seen(&pane_id);
-        }
 
         let seen_pane_id = if self.popup_mode {
             Some(self.tmux_pane.clone())
@@ -324,7 +364,15 @@ impl AppState {
         } else {
             None
         };
-        if let Some(pane_id) = seen_pane_id {
+        // The seen-pane fallback usually duplicates the loop above (the
+        // focused pane is one of the window panes already collected);
+        // consume each pane at most once per tick (audit B-16).
+        if let Some(pane_id) = seen_pane_id
+            && !focused_ids.contains(&pane_id)
+        {
+            focused_ids.push(pane_id);
+        }
+        for pane_id in focused_ids {
             self.mark_window_finished_seen(&pane_id);
         }
     }
@@ -567,26 +615,20 @@ impl AppState {
     }
 
     fn clear_dead_agent_metadata(pane_id: &str) {
-        for key in &[
-            tmux::PANE_AGENT,
-            tmux::PANE_STATUS,
-            tmux::PANE_ATTENTION,
-            tmux::PANE_PROMPT,
-            tmux::PANE_PROMPT_SOURCE,
-            tmux::PANE_SUBAGENTS,
-            tmux::PANE_SUBAGENT_ROUTES,
-            tmux::PANE_CWD,
-            tmux::PANE_LAUNCH_CWD,
-            tmux::PANE_PERMISSION_MODE,
-            tmux::PANE_WORKTREE_NAME,
-            tmux::PANE_WORKTREE_BRANCH,
-            tmux::PANE_STARTED_AT,
-            tmux::PANE_WAIT_REASON,
-            tmux::PANE_SESSION_ID,
-            tmux::PANE_BG_CMD,
-        ] {
-            tmux::unset_pane_option(pane_id, key);
-        }
+        // One batched tmux client for the whole teardown: the old loop
+        // paid one spawn per key — 16 serial round trips on the render
+        // thread per confirmed-dead pane (audit B-22). The key set is
+        // the canonical `AGENT_PANE_META_KEYS`, which also covers the
+        // session title, background-shell pid, pending-event markers,
+        // and notification dedup stamps the old list leaked — a leaked
+        // `@pane_session_title` permanently masked future titles and a
+        // leaked `@pane_bg_pid` broke `discover_bg_shells` for the next
+        // agent session in the same pane.
+        let writes: Vec<tmux::PaneOptionWrite> = tmux::AGENT_PANE_META_KEYS
+            .iter()
+            .map(|key| tmux::PaneOptionWrite::Unset { key })
+            .collect();
+        tmux::apply_pane_options(pane_id, &writes);
 
         let _ = std::fs::remove_file(activity::log_file_path(pane_id));
     }
@@ -1021,24 +1063,53 @@ impl AppState {
 
     /// Run the background-shell liveness sweep at most once per
     /// `BG_SHELL_SWEEP_INTERVAL`. The first call always runs so the
-    /// initial pane state is accurate.
+    /// initial pane state is accurate. The process snapshot arrives
+    /// pre-armed by the snapshot worker when the event loop saw the
+    /// sweep coming (audit B-22); a `None` snapshot here — the sweep
+    /// turned due after the request was built — falls back to an
+    /// inline scan.
     fn sweep_dead_bg_shells_if_due(
         &mut self,
         sessions: &mut [SessionInfo],
         process_snapshot: &mut Option<ProcessSnapshot>,
     ) {
-        const BG_SHELL_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
-        let should_run = self
-            .timers
-            .last_bg_shell_sweep
-            .is_none_or(|last| last.elapsed() >= BG_SHELL_SWEEP_INTERVAL);
+        let should_run = self.bg_shell_sweep_due();
         if !should_run {
             return;
         }
         sweep_dead_bg_shells(sessions, process_snapshot);
         self.timers.last_bg_shell_sweep = Some(std::time::Instant::now());
     }
+
+    /// Whether the periodic background-shell liveness sweep is due. The
+    /// event loop arms the snapshot worker's process scan with this so
+    /// the sweep's `ps` never runs inline on the render thread
+    /// (audit B-22).
+    pub(crate) fn bg_shell_sweep_due(&self) -> bool {
+        self.timers
+            .last_bg_shell_sweep
+            .is_none_or(|last| last.elapsed() >= BG_SHELL_SWEEP_INTERVAL)
+    }
+
+    /// Whether any pane gives the background-shell sweep work: a tracked
+    /// shell to liveness-check, or a Claude pane whose process tree may
+    /// hide an untracked spawn. Gates the worker-side scan arming so
+    /// sessions without Claude panes never pay the `ps` (audit B-22).
+    /// A session that gains its first Claude pane between this check and
+    /// the fold still sweeps — the fold's inline fallback covers it.
+    pub(crate) fn has_bg_shell_work(&self) -> bool {
+        self.repo_groups.iter().any(|group| {
+            group.panes.iter().any(|(pane, _)| {
+                pane.bg_shell_cmd.is_some()
+                    || (pane.agent == crate::tmux::AgentType::Claude && pane.pane_pid.is_some())
+            })
+        })
+    }
 }
+
+/// Cadence of the background-shell liveness sweep (dead-shell clears
+/// plus Claude spawn discovery).
+const BG_SHELL_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Consecutive dead scans required before the port-scan sweep tears down
 /// a pane's tmux metadata and activity log. Scans run every
@@ -1138,18 +1209,24 @@ pub(crate) fn clear_dead_bg_shells(
                         // whose payload only carries a shell id): fall
                         // back to matching the stored command against
                         // ps lines in the pane's tree. A placeholder has
-                        // no verifiable process; leave it alone.
+                        // no verifiable process — and with no pid there
+                        // is no other evidence either way — so it sweeps
+                        // as dead: skipping it pinned such panes in
+                        // `background` forever, since nothing could ever
+                        // clear the marker (audit B-51). A tracked pid
+                        // still governs its own placeholder (arm above).
                         if cmd == tmux::BG_CMD_PLACEHOLDER {
-                            continue;
+                            false
+                        } else {
+                            let Some(pane_pid) = pane.pane_pid else {
+                                continue;
+                            };
+                            process_snapshot
+                                .command_lines_for_tree(&[pane_pid])
+                                .iter()
+                                .map(|line| sanitize_tmux_value(line))
+                                .any(|line| ps_line_matches_cmd(&line, cmd))
                         }
-                        let Some(pane_pid) = pane.pane_pid else {
-                            continue;
-                        };
-                        process_snapshot
-                            .command_lines_for_tree(&[pane_pid])
-                            .iter()
-                            .map(|line| sanitize_tmux_value(line))
-                            .any(|line| ps_line_matches_cmd(&line, cmd))
                     }
                 };
                 if alive {
@@ -1210,11 +1287,18 @@ pub(crate) fn clear_dead_bg_shells(
 /// - Claude only. The snapshot marker is Claude-specific, and other
 ///   agents' shell spawns must never be adopted by a Claude rule.
 /// - Tracked commands are never overwritten — discovery only fills
-///   panes whose `@pane_bg_cmd` is empty.
-/// - Status is promoted only from `idle` → `background`. A `waiting`
-///   pane may have a live permission prompt that outranks any shell,
-///   and `running` may be mid-foreground-command (a foreground tool
-///   call's shell has the same snapshot shape while it executes).
+///   panes whose `@pane_bg_cmd` is empty, and clears a stale
+///   `@pane_bg_pid` a previous session in the same pane leaked (a
+///   dead pid would govern the next sweep's liveness check against
+///   the wrong process, audit B-53).
+/// - Status is promoted only from `idle` → `background`, and only
+///   after re-reading the live `@pane_status`: the listing is one
+///   tick old, and a new turn or approval wait may have started since
+///   it ran. A `waiting` pane may have a live permission prompt that
+///   outranks any shell, and `running` may be mid-foreground-command
+///   (a foreground tool call's shell has the same snapshot shape
+///   while it executes).
+/// - Both writes (and the pid clear) land in one batched tmux client.
 fn discover_bg_shells(sessions: &mut [SessionInfo], process_snapshot: &ProcessSnapshot) {
     for session in sessions.iter_mut() {
         for window in &mut session.windows {
@@ -1239,14 +1323,36 @@ fn discover_bg_shells(sessions: &mut [SessionInfo], process_snapshot: &ProcessSn
                 else {
                     continue;
                 };
+                // The snapshot is one tick old: re-read the live status
+                // before promoting, the same guard `clear_dead_bg_shells`
+                // applies before downgrading. An unset option reads as
+                // never-claimed (idle).
+                let promote = pane.status == PaneStatus::Idle
+                    && tmux::get_pane_options(&pane.pane_id, &[tmux::PANE_STATUS])
+                        .is_some_and(|vals| vals[0].is_empty() || vals[0] == "idle");
                 let stored = tmux::sanitize_option_value(&cmd);
-                tmux::set_pane_option(&pane.pane_id, tmux::PANE_BG_CMD, &stored);
+                let mut writes = vec![
+                    tmux::PaneOptionWrite::Set {
+                        key: tmux::PANE_BG_CMD,
+                        value: stored.as_str(),
+                    },
+                    tmux::PaneOptionWrite::Unset {
+                        key: tmux::PANE_BG_PID,
+                    },
+                ];
+                if promote {
+                    writes.push(tmux::PaneOptionWrite::Set {
+                        key: tmux::PANE_STATUS,
+                        value: "background",
+                    });
+                }
+                tmux::apply_pane_options(&pane.pane_id, &writes);
                 pane.bg_shell_cmd = Some(stored);
+                pane.bg_shell_pid = None;
                 // A shell alive while the pane sits idle means the spawn
                 // event was missed after the turn ended — the truthful
                 // status is background (green row + the command hint).
-                if pane.status == PaneStatus::Idle {
-                    tmux::set_pane_option(&pane.pane_id, tmux::PANE_STATUS, "background");
+                if promote {
                     pane.status = PaneStatus::Background;
                 }
             }
@@ -1310,6 +1416,35 @@ fn ps_line_matches_cmd(normalized_line: &str, cmd: &str) -> bool {
         let after_ok = end == bytes.len() || !is_cmd_token_byte(bytes[end]);
         before_ok && after_ok
     })
+}
+
+/// The tmux session holding the sidebar's own pane — used to scope proxy
+/// focus to the sidebar's own client (audit B-31). The sidebar pane
+/// itself is skipped at parse time (`@pane_role=sidebar`), but its
+/// window's sibling panes are all present in the parsed hierarchy, so
+/// the session containing any of the sidebar window's pane ids is the
+/// sidebar's own. `None` when the parse shows no such sibling (a window
+/// holding only the sidebar drops out of the hierarchy) — proxy focus
+/// then stands down for the tick.
+fn sidebar_own_session_name(
+    sessions: &[SessionInfo],
+    own_pane: &str,
+    sidebar_window_panes: &[(String, bool, String)],
+) -> Option<String> {
+    let window_panes: HashSet<&str> = sidebar_window_panes
+        .iter()
+        .map(|(pane_id, _, _)| pane_id.as_str())
+        .collect();
+    for session in sessions {
+        for window in &session.windows {
+            for pane in &window.panes {
+                if pane.pane_id != own_pane && window_panes.contains(pane.pane_id.as_str()) {
+                    return Some(session.session_name.clone());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// True when `panes` — every pane sharing the sidebar's window, captured
@@ -1501,6 +1636,59 @@ mod tests {
             tmux::test_mock::get(pane_id, tmux::PANE_STATUS).as_deref(),
             Some("background")
         );
+    }
+
+    #[test]
+    fn discover_bg_shells_respects_a_live_running_status() {
+        // Audit B-53: the listing is one tick old — a turn that started
+        // since it ran must not be promoted to background. The live
+        // `@pane_status` governs the promotion; the command is still
+        // adopted so the next Stop routes to background.
+        let _guard = tmux::test_mock::install();
+        let pane_id = "%BG_DISCOVER_RACE";
+        tmux::test_mock::set(pane_id, tmux::PANE_STATUS, "running");
+        let ps_out =
+            format!("100 1 zsh /bin/zsh\n200 100 claude claude\n300 200 zsh {SNAPSHOT_LINE}\n");
+        let snapshot = process_snapshot(&ps_out);
+
+        let mut sessions = test_session(vec![pane_untracked(pane_id, PaneStatus::Idle)]);
+        discover_bg_shells(&mut sessions, &snapshot);
+
+        let pane = &sessions[0].windows[0].panes[0];
+        assert!(
+            pane.bg_shell_cmd.is_some(),
+            "the untracked shell is still adopted"
+        );
+        assert_eq!(
+            pane.status,
+            PaneStatus::Idle,
+            "a live running status must not be promoted"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane_id, tmux::PANE_STATUS).as_deref(),
+            Some("running")
+        );
+    }
+
+    #[test]
+    fn discover_bg_shells_clears_a_stale_bg_pid() {
+        // Audit B-53: a pid leaked by a previous session in the same
+        // pane would govern the next sweep's liveness check against the
+        // wrong process; discovery adopts with no pid and must clear it.
+        let _guard = tmux::test_mock::install();
+        let pane_id = "%BG_STALE_PID";
+        tmux::test_mock::set(pane_id, tmux::PANE_BG_PID, "424242");
+        let ps_out =
+            format!("100 1 zsh /bin/zsh\n200 100 claude claude\n300 200 zsh {SNAPSHOT_LINE}\n");
+        let snapshot = process_snapshot(&ps_out);
+
+        let mut sessions = test_session(vec![pane_untracked(pane_id, PaneStatus::Idle)]);
+        discover_bg_shells(&mut sessions, &snapshot);
+
+        let pane = &sessions[0].windows[0].panes[0];
+        assert!(pane.bg_shell_cmd.is_some());
+        assert_eq!(pane.bg_shell_pid, None);
+        assert!(!tmux::test_mock::contains(pane_id, tmux::PANE_BG_PID));
     }
 
     #[test]
@@ -1729,10 +1917,14 @@ mod tests {
     }
 
     #[test]
-    fn clear_dead_bg_shells_preserves_placeholder_cmd() {
+    fn clear_dead_bg_shells_sweeps_a_pidless_placeholder_as_dead() {
+        // Audit B-51: a placeholder command with no tracked pid has no
+        // verifiable process — skipping it kept such panes permanently
+        // in `background`, because nothing could ever clear the marker.
         let _guard = tmux::test_mock::install();
         let pane_id = "%BG_PLACEHOLDER";
         tmux::test_mock::set(pane_id, tmux::PANE_BG_CMD, tmux::BG_CMD_PLACEHOLDER);
+        tmux::test_mock::set(pane_id, tmux::PANE_STATUS, "background");
 
         let mut sessions = test_session(vec![pane_with_bg(
             pane_id,
@@ -1743,12 +1935,17 @@ mod tests {
 
         clear_dead_bg_shells(&mut sessions, &snapshot);
 
-        assert_eq!(
-            sessions[0].windows[0].panes[0].bg_shell_cmd.as_deref(),
-            Some(tmux::BG_CMD_PLACEHOLDER),
-            "placeholder must survive — we cannot prove the shell is dead",
+        let pane = &sessions[0].windows[0].panes[0];
+        assert!(
+            pane.bg_shell_cmd.is_none(),
+            "an unverifiable placeholder sweeps as dead instead of pinning background forever",
         );
-        assert!(tmux::test_mock::contains(pane_id, tmux::PANE_BG_CMD));
+        assert!(!tmux::test_mock::contains(pane_id, tmux::PANE_BG_CMD));
+        assert_eq!(pane.status, PaneStatus::Idle);
+        assert_eq!(
+            tmux::test_mock::get(pane_id, tmux::PANE_STATUS).as_deref(),
+            Some("idle"),
+        );
     }
 
     #[test]
@@ -2090,6 +2287,44 @@ mod tests {
 
     fn scanned(pane_ids: &[&str]) -> HashSet<String> {
         pane_ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn dead_pane_teardown_clears_the_full_meta_key_set() {
+        // Audit B-22: the teardown previously leaked @pane_session_title,
+        // @pane_bg_pid, the pending-event markers, and the notification
+        // dedup stamps — all of which poison the pane's next session
+        // (a leaked title masks future titles, a leaked bg pid breaks
+        // shell discovery, a leaked run-id suppresses notifications).
+        // The canonical AGENT_PANE_META_KEYS set must clear entirely.
+        let _guard = tmux::test_mock::install();
+        let pane_id = "%DEAD_FULL";
+        for key in tmux::AGENT_PANE_META_KEYS {
+            tmux::test_mock::set(pane_id, key, "stale");
+        }
+        let mut state = AppState::new("%99".into());
+        // A scan that examined the pane's tree and found no live agent
+        // (the dead-scan streaks key off `scanned_agent_panes`). Two in
+        // a row confirm the pane.
+        let scan = |agent_scanned: HashSet<String>| crate::port::PaneProcessSnapshot {
+            ports_by_pane: std::collections::HashMap::new(),
+            command_by_pane: std::collections::HashMap::new(),
+            live_agent_panes: HashSet::new(),
+            scanned_panes: agent_scanned.clone(),
+            scanned_agent_panes: agent_scanned,
+            lsof_ok: true,
+        };
+        let scanned: HashSet<String> = [pane_id.to_string()].into_iter().collect();
+        state.apply_process_snapshot(scan(scanned.clone()));
+        state.apply_process_snapshot(scan(scanned));
+
+        for key in tmux::AGENT_PANE_META_KEYS {
+            assert!(
+                !tmux::test_mock::contains(pane_id, key),
+                "{key} must be unset by the teardown"
+            );
+        }
+        assert!(state.pane_state(pane_id).is_none());
     }
 
     #[test]
@@ -2510,11 +2745,10 @@ mod tests {
         // tmux query, and a freshly parsed `PaneInfo` always carries an
         // empty `session_name` — tmux does not know about Claude's
         // session names. So `refresh` cannot gate `refresh_session_names`
-        // on any change signal: the rebuild drops the label every tick,
-        // and only an unconditional re-apply restores it. This pins the
-        // precondition. If a future change makes the rebuild carry labels
-        // over, a change-flag gate becomes safe again and this test is
-        // the place that says so.
+        // on any change signal: the rebuild drops the label every tick.
+        // Since audit B-14 the fold applies the map itself (before the
+        // target rebuild, so `/` searches match), and this pins that the
+        // label is restored within the same fold.
         let mut state = state_with_panes(vec![pane_with_session("%1", "sess-a")]);
         state.sessions.names.insert("sess-a".into(), "alpha".into());
         state.refresh_session_names();
@@ -2528,16 +2762,16 @@ mod tests {
             std::time::Instant::now(),
         );
 
-        assert!(
-            state.repo_groups[0].panes[0].0.session_name.is_empty(),
-            "the rebuild drops the label, so a gated re-apply would lose it",
+        assert_eq!(
+            state.repo_groups[0].panes[0].0.session_name, "alpha",
+            "the fold re-applies the polled map the rebuild dropped",
         );
 
         state.refresh_session_names();
 
         assert_eq!(
             state.repo_groups[0].panes[0].0.session_name, "alpha",
-            "an unconditional re-apply restores the label the rebuild dropped",
+            "an unconditional re-apply keeps the label stable",
         );
     }
 
@@ -3183,5 +3417,297 @@ mod tests {
         );
 
         assert!(!state.window_has_no_other_panes);
+    }
+
+    // ─── audit 2026-11-28: fold ordering + proxy focus ──────────────
+
+    #[test]
+    fn apply_session_snapshot_matches_searches_by_polled_session_name() {
+        // Audit B-14: the target rebuild's `/` search matching includes
+        // `session_name`, and the fresh parse carries empty names — the
+        // fold must apply the polled name map BEFORE rebuilding targets,
+        // or a search matching a polled title omitted the row the
+        // renderer still drew (Enter/clicks then acted on the wrong pane
+        // or nothing at all).
+        let mut state = state_with_panes(vec![pane_with_session("%1", "sess-a")]);
+        state
+            .sessions
+            .names
+            .insert("sess-a".into(), "renamed-alpha".into());
+        state.search.query = "renamed-alpha".into();
+
+        let next_sessions = test_session(vec![pane_with_session("%1", "sess-a")]);
+        state.apply_session_snapshot(
+            next_sessions,
+            Vec::new(),
+            Vec::new(),
+            std::time::Instant::now(),
+        );
+
+        assert_eq!(
+            state
+                .layout
+                .pane_row_targets
+                .iter()
+                .map(|t| t.pane_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["%1"],
+            "the search matched the polled session title in the same fold"
+        );
+    }
+
+    /// An on-screen non-agent pane in the sidebar's own window: with the
+    /// agent fixture below, proxy focus has everything it needs to name
+    /// `%1` as the stand-in.
+    fn on_screen_other_pane(pane_id: &str) -> crate::tmux::OtherPane {
+        crate::tmux::OtherPane {
+            session_name: "main".into(),
+            session_attached: true,
+            window_id: "@0".into(),
+            window_index: 0,
+            window_name: "work".into(),
+            window_active: true,
+            pane_id: pane_id.into(),
+            pane_active: true,
+            attention: PaneAttention::None,
+            path: "/tmp".into(),
+            command: "nvim".into(),
+            command_args: None,
+            pane_pid: None,
+            status: crate::tmux::WindowStatus::Idle,
+            last_cmd: None,
+            last_exit: None,
+            pane_title: String::new(),
+            flagged: false,
+        }
+    }
+
+    fn own_session_snapshot(pane: PaneInfo) -> Vec<SessionInfo> {
+        vec![SessionInfo {
+            session_name: "main".into(),
+            windows: vec![WindowInfo {
+                window_id: "@0".into(),
+                window_name: "work".into(),
+                window_active: true,
+                auto_rename: false,
+                panes: vec![pane],
+            }],
+        }]
+    }
+
+    #[test]
+    fn stale_snapshot_does_not_repopulate_the_proxy_focus() {
+        // Audit B-31: a listing fetched before an optimistic focus write
+        // must not recompute the proxy — the jump cleared it, and a
+        // stale recomputation flashed the active bar straight back to
+        // the row the user left.
+        let mut state = AppState::new("%99".into());
+        let fetched_at = std::time::Instant::now();
+        state.focus_state.focused_pane_id = Some("%1".into());
+        // A nanosecond after the listing (see the stale-focus tests
+        // above for why plain equality is not enough).
+        state.focus_state.focus_written_at = Some(fetched_at + std::time::Duration::from_nanos(1));
+
+        let mut pane = test_pane("%1");
+        pane.tmux_session = "main".into();
+        pane.window_index = 0;
+        state.apply_session_snapshot(
+            own_session_snapshot(pane),
+            vec![on_screen_other_pane("%10")],
+            vec![
+                ("%99".into(), false, "/tmp".into()),
+                ("%1".into(), true, "/tmp".into()),
+            ],
+            fetched_at,
+        );
+
+        assert!(state.focus_state.proxy_focused_pane_id.is_none());
+    }
+
+    #[test]
+    fn fresh_snapshot_recomputes_the_proxy_for_a_hidden_cursor() {
+        // The healthy half of the B-31 gate: a fresh listing still
+        // resolves the proxy, scoped to the sidebar's own session.
+        let mut state = AppState::new("%99".into());
+        state.focus_state.focused_pane_id = Some("%10".into());
+        state.global.show_windows = false;
+
+        let mut pane = test_pane("%1");
+        pane.tmux_session = "main".into();
+        pane.window_index = 0;
+        // Inactive siblings: `find_focused_pane_from` must not rename
+        // the focus this fixture parked on the hidden process pane.
+        state.apply_session_snapshot(
+            own_session_snapshot(pane),
+            vec![on_screen_other_pane("%10")],
+            vec![
+                ("%99".into(), false, "/tmp".into()),
+                ("%1".into(), false, "/tmp".into()),
+            ],
+            std::time::Instant::now(),
+        );
+
+        assert_eq!(
+            state.focus_state.proxy_focused_pane_id.as_deref(),
+            Some("%1"),
+            "the own-session cursor's window names its first agent"
+        );
+    }
+
+    #[test]
+    fn fresh_snapshot_ignores_foreign_session_cursors() {
+        // Audit B-31: another client attached to another session marks
+        // its own panes active; the proxy must not adopt that cursor.
+        // %1 sits in session "main"; the on-screen cursor is "work"'s.
+        let mut state = AppState::new("%99".into());
+        state.global.show_windows = false;
+        state.focus_state.focused_pane_id = Some("%10".into());
+
+        let mut pane = test_pane("%1");
+        pane.tmux_session = "main".into();
+        pane.window_index = 0;
+        let mut foreign = on_screen_other_pane("%20");
+        foreign.session_name = "work".into();
+        state.apply_session_snapshot(
+            own_session_snapshot(pane),
+            vec![foreign],
+            vec![
+                ("%99".into(), false, "/tmp".into()),
+                ("%1".into(), true, "/tmp".into()),
+            ],
+            std::time::Instant::now(),
+        );
+
+        assert!(state.focus_state.proxy_focused_pane_id.is_none());
+    }
+
+    // ─── mark_window_finished_seen guards (audit B-16) ──────────────
+
+    fn window_row(pane_id: &str, attention: PaneAttention) -> crate::group::OtherWindow {
+        crate::group::OtherWindow {
+            window_id: "@5".into(),
+            window_index: 0,
+            window_name: "tests".into(),
+            window_active: false,
+            session_name: "main".into(),
+            session_attached: true,
+            attention,
+            pane_id: pane_id.into(),
+            pane_active: true,
+            pane_pid: None,
+            command: "cargo".into(),
+            command_args: None,
+            path: "/tmp".into(),
+            git_info: crate::group::PaneGitInfo::default(),
+            status: crate::tmux::WindowStatus::Idle,
+            pane_title: String::new(),
+            flagged: false,
+        }
+    }
+
+    #[test]
+    fn mark_window_finished_seen_never_spawns_for_an_untracked_shell() {
+        // Audit B-16: a plain shell pane with no tracked finish and no
+        // attention flag has nothing to consume — the early return must
+        // keep the per-tick path spawn-free (the old code unset the
+        // attention option on every call regardless).
+        let _guard = tmux::test_mock::install();
+        let pane_id = "%SHELL_UNTRACKED";
+        let mut state = state_with_panes(vec![test_pane("%1")]);
+        state.other_windows.insert(
+            "repo".into(),
+            vec![window_row(pane_id, PaneAttention::None)],
+        );
+        state.now = 10_000;
+
+        state.mark_window_finished_seen(pane_id);
+
+        assert!(
+            !tmux::test_mock::contains(pane_id, tmux::PANE_ATTENTION),
+            "nothing was set; nothing may be written"
+        );
+    }
+
+    #[test]
+    fn mark_window_finished_seen_leaves_another_sidebars_flash_alone() {
+        // Audit B-16, the multi-sidebar race: this process never tracked
+        // the finish (window_finished None) and its snapshot shows no
+        // attention — a flag another sidebar just set must survive
+        // instead of being unset within a second.
+        let _guard = tmux::test_mock::install();
+        let pane_id = "%SHELL_FOREIGN_FLASH";
+        tmux::test_mock::set(pane_id, tmux::PANE_ATTENTION, "done");
+        let mut state = state_with_panes(vec![test_pane("%1")]);
+        state.other_windows.insert(
+            "repo".into(),
+            vec![window_row(pane_id, PaneAttention::None)],
+        );
+        state.now = 10_000;
+
+        state.mark_window_finished_seen(pane_id);
+
+        assert!(
+            tmux::test_mock::contains(pane_id, tmux::PANE_ATTENTION),
+            "the other sidebar's 5s flash must not be cancelled"
+        );
+    }
+
+    #[test]
+    fn mark_window_finished_seen_consumes_a_tracked_finish_past_the_grace() {
+        // The consume path survives the guard: a tracked finish aged
+        // past ATTENTION_MIN_FLASH_SECS clears in memory and in tmux.
+        let _guard = tmux::test_mock::install();
+        let pane_id = "%SHELL_CONSUMED";
+        tmux::test_mock::set(pane_id, tmux::PANE_ATTENTION, "done");
+        let mut state = state_with_panes(vec![test_pane("%1")]);
+        state.other_windows.insert(
+            "repo".into(),
+            vec![window_row(pane_id, PaneAttention::Done)],
+        );
+        state.now = 20_000;
+        state.pane_state_mut(pane_id).window_finished = Some(crate::state::WindowFinished {
+            command: "cargo test".into(),
+            exit_code: Some(0),
+            finished_at: state.now - ATTENTION_MIN_FLASH_SECS - 1,
+        });
+
+        state.mark_window_finished_seen(pane_id);
+
+        let runtime = state.pane_state(pane_id).unwrap();
+        assert!(runtime.window_finished.is_none());
+        assert!(!tmux::test_mock::contains(pane_id, tmux::PANE_ATTENTION));
+        assert_eq!(
+            state.other_windows["repo"][0].attention,
+            PaneAttention::None,
+            "the in-memory window flag clears with it"
+        );
+    }
+
+    #[test]
+    fn mark_window_finished_seen_holds_a_fresh_flash() {
+        // Within ATTENTION_MIN_FLASH_SECS the tracked finish is still
+        // flashing: focus must not consume it.
+        let _guard = tmux::test_mock::install();
+        let pane_id = "%SHELL_FRESH";
+        tmux::test_mock::set(pane_id, tmux::PANE_ATTENTION, "done");
+        let mut state = state_with_panes(vec![test_pane("%1")]);
+        state.other_windows.insert(
+            "repo".into(),
+            vec![window_row(pane_id, PaneAttention::Done)],
+        );
+        state.now = 20_000;
+        state.pane_state_mut(pane_id).window_finished = Some(crate::state::WindowFinished {
+            command: "cargo test".into(),
+            exit_code: Some(0),
+            finished_at: state.now - 1,
+        });
+
+        state.mark_window_finished_seen(pane_id);
+
+        assert!(
+            state.pane_state(pane_id).unwrap().window_finished.is_some(),
+            "a fresh flash survives the seen tick"
+        );
+        assert!(tmux::test_mock::contains(pane_id, tmux::PANE_ATTENTION));
     }
 }

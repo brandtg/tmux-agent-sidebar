@@ -538,11 +538,14 @@ const PACKAGE_RUNNERS: [&str; 5] = ["npx", "bunx", "uvx", "dlx", "pnpx"];
 
 /// Whether `args` invokes `agent_name` strictly enough to trust.
 ///
-/// A token whose basename equals the agent name matches only when it is a
-/// path into the agent binary (`node .../bin/claude --model opus`) or sits
-/// directly after a package runner (`npx claude`). A bare agent name
-/// anywhere else is data, not a program: `ansible-playbook --tags hermes`
-/// once turned an ordinary shell pane into a Hermes agent row.
+/// A token whose basename equals the agent name matches when it is the
+/// executable itself (`index == 0`, e.g. native Claude Code running with
+/// kernel `comm="2.1.x"` and bare `argv[0]="claude"`, or Linux `agy`
+/// running with `comm="exe"` and bare `argv[0]="agy"`), a path into the
+/// agent binary (`node .../bin/claude --model opus`), or directly after a
+/// package runner (`npx claude`). A bare agent name anywhere else (`index > 0`)
+/// is data, not a program: `ansible-playbook --tags hermes` once turned an
+/// ordinary shell pane into a Hermes agent row.
 fn argv_tokens_match_agent(args: &str, agent_name: &str) -> bool {
     let tokens: Vec<&str> = args.split_whitespace().collect();
     tokens.iter().enumerate().any(|(index, raw_token)| {
@@ -550,12 +553,11 @@ fn argv_tokens_match_agent(args: &str, agent_name: &str) -> bool {
         if !basename_matches_agent(command_basename(token), agent_name) {
             return false;
         }
-        if token.contains('/') {
+        if index == 0 || token.contains('/') {
             return true;
         }
-        index > 0
-            && (PACKAGE_RUNNERS.contains(&command_basename(tokens[index - 1]))
-                || command_basename(tokens[index - 1]).starts_with("npx"))
+        PACKAGE_RUNNERS.contains(&command_basename(tokens[index - 1]))
+            || command_basename(tokens[index - 1]).starts_with("npx")
     })
 }
 
@@ -1089,5 +1091,36 @@ mod tests {
             npm_title_snap.resolve_pane_command(100, "npm", cwd),
             ("npm".into(), Some("run precommit".into()))
         );
+    }
+
+    #[test]
+    fn process_matches_agent_accepts_bare_argv0_when_comm_differs() {
+        // Native Claude Code runs with kernel `comm` set to the version
+        // string (`2.1.x`) and bare `argv[0] = "claude"` when invoked from PATH.
+        let native_claude = ProcessInfo {
+            comm: "2.1.104".into(),
+            args: "claude --resume abc".into(),
+        };
+        assert!(process_matches_agent(&native_claude, "claude"));
+
+        // Linux Antigravity (`agy`) runs with `comm = "exe"` and bare `argv[0]`.
+        let linux_agy = ProcessInfo {
+            comm: "exe".into(),
+            args: "agy --model pro".into(),
+        };
+        assert!(process_matches_agent(&linux_agy, "antigravity"));
+
+        let self_updated_agy = ProcessInfo {
+            comm: "exe".into(),
+            args: "agy.1795800000.old".into(),
+        };
+        assert!(process_matches_agent(&self_updated_agy, "antigravity"));
+
+        // Bare agent name at index > 0 without a package runner is still data.
+        let ansible_tags = ProcessInfo {
+            comm: "ansible-playbook".into(),
+            args: "ansible-playbook --tags hermes site.yml".into(),
+        };
+        assert!(!process_matches_agent(&ansible_tags, "hermes"));
     }
 }

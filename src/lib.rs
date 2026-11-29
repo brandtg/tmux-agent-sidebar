@@ -36,6 +36,25 @@ pub const DONE_PULSE: &[u8] = &[22, 28, 34, 114, 34, 28];
 /// pinks and never drops toward dark orchid, which read as a flicker
 /// rather than a breathe.
 pub const PROCESS_PULSE: &[u8] = &[213, 207, 212, 218, 219, 218, 212, 207];
+
+const fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+const fn lcm(a: usize, b: usize) -> usize {
+    a / gcd(a, b) * b
+}
+
+/// Period the spinner tick's frame counter wraps at: the least common
+/// multiple of every pulse table's length, so each consumer's `% len`
+/// walks its whole cycle without a hiccough at the counter's wrap.
+/// Wrapping at `SPINNER_PULSE.len()` (8) made the 6-step `DONE_PULSE`
+/// double-blink every 1.6s (audit B-49).
+pub const SPINNER_FRAME_PERIOD: usize = lcm(
+    SPINNER_PULSE.len(),
+    lcm(DONE_PULSE.len(), PROCESS_PULSE.len()),
+);
+
 /// One-shot ramps for the chyron row: when an agent event fires (turn
 /// finished / waiting on the user / failed), the row's foreground reads
 /// the ramp by phase (see `state::chyron`). Step 0 is the flash

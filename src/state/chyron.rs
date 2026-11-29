@@ -114,8 +114,15 @@ impl ChyronEvent {
     /// the renderer against live pane state and forces
     /// [`ChyronPhase::Rest`].
     pub fn phase(&self, text_w: usize, avail_w: usize) -> ChyronPhase {
-        let frame = self.shown_at.elapsed().as_millis() / CHYRON_FRAME.as_millis();
-        let frame = frame as usize;
+        let frame = (self.shown_at.elapsed().as_millis() / CHYRON_FRAME.as_millis()) as usize;
+        self.phase_at(frame, text_w, avail_w)
+    }
+
+    /// The phase at an explicit frame index — the render pass computes
+    /// the elapsed frame once and shares it with the display-window
+    /// check, so the two never straddle a tick boundary (two separate
+    /// `elapsed()` reads left one blank frame at expiry, audit B-62).
+    pub fn phase_at(&self, frame: usize, text_w: usize, avail_w: usize) -> ChyronPhase {
         let scrolls = text_w > avail_w;
         let hold = if scrolls {
             CHYRON_HOLD_FRAMES
@@ -205,6 +212,17 @@ pub struct ChyronState {
 }
 
 impl ChyronState {
+    /// Frame index the current event is in (elapsed time in
+    /// [`CHYRON_FRAME`] units). Computed once per render pass and
+    /// shared by the display-window check and the phase machine
+    /// (audit B-62).
+    fn frame_index(&self) -> usize {
+        let Some(event) = self.current.as_ref() else {
+            return 0;
+        };
+        (event.shown_at.elapsed().as_millis() / CHYRON_FRAME.as_millis()) as usize
+    }
+
     /// True when the event's pane no longer carries its condition:
     /// the flag cleared (the user looked), the status moved off
     /// error, or the pane disappeared entirely. A consumed event
@@ -238,6 +256,15 @@ impl ChyronState {
     /// banner for the actual drawing, twice per frame while scrolling
     /// (audit 2026-11-16 J6).
     pub fn visible_banner(&self, state: &AppState) -> Option<(String, ChyronKind)> {
+        self.visible_banner_at(state)
+            .map(|(text, kind, _frame)| (text, kind))
+    }
+
+    /// [`Self::visible_banner`] plus the frame index the banner is
+    /// displayed at, computed once (audit B-62): the display-window
+    /// check and the phase machine must measure the same instant, or a
+    /// tick straddled between the two leaves one blank frame at expiry.
+    pub fn visible_banner_at(&self, state: &AppState) -> Option<(String, ChyronKind, usize)> {
         let (text, kind) = self.banner(state)?;
         let text_w = crate::ui::text::display_width(&text);
         // The width the renderer actually scrolls the banner against —
@@ -250,18 +277,11 @@ impl ChyronState {
         // as maximally overflowing and stretching its window by the
         // full scroll (audit 2026-11-25 L-state-4).
         let avail_w = state.layout.banner_width.unwrap_or(DEFAULT_BANNER_WIDTH) as usize;
-        let frame = self
-            .current
-            .as_ref()
-            .unwrap()
-            .shown_at
-            .elapsed()
-            .as_millis()
-            / CHYRON_FRAME.as_millis();
-        if (frame as usize) >= display_frames(text_w, avail_w) {
+        let frame = self.frame_index();
+        if frame >= display_frames(text_w, avail_w) {
             return None;
         }
-        Some((text, kind))
+        Some((text, kind, frame))
     }
 
     /// The banner text and its kind, when an unconsumed event exists.

@@ -50,7 +50,15 @@ pub(super) fn status_row(
     let title = truncate_to_width(title_raw, title_budget);
 
     let left_width = fixed_width + display_width(&title);
-    let available_for_elapsed = ctx.inner_width.saturating_sub(left_width);
+    // The elapsed needs a separator column before it when it renders at
+    // all: with the title budget collapsed, the old budget let it sit
+    // flush against the badge (`●  plan12m34s`, audit B-62). Reserving
+    // the column truncates the elapsed one char earlier instead; when
+    // nothing at all fits, the elapsed drops.
+    let available_for_elapsed = ctx
+        .inner_width
+        .saturating_sub(left_width)
+        .saturating_sub(elapsed_gap);
     let elapsed = truncate_to_width(&elapsed, available_for_elapsed);
     let elapsed_width = display_width(&elapsed);
 

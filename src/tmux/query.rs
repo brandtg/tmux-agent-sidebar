@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::process::{ProcessSnapshot, command_basename, strip_exe_suffix};
+use crate::process::{ProcessSnapshot, command_basename, process_matches_agent, strip_exe_suffix};
 
 use super::commands::run_tmux;
 use super::options::{
@@ -240,6 +240,12 @@ fn collect_other_panes(
     process_snapshot: Option<&ProcessSnapshot>,
 ) -> Vec<OtherPane> {
     let mut out = Vec::new();
+    // Grouped sessions (`new-session -t`) list the same pane once per
+    // session in `-a` output — same pane id, same pid. Keep the first
+    // occurrence so the windows section does not duplicate non-agent
+    // rows for them (audit B-53), mirroring the dedup
+    // `build_session_hierarchy` applies to the agent hierarchy.
+    let mut seen_pids: HashSet<u32> = HashSet::new();
     for line in all_panes_output.lines() {
         let parts = split_tmux_fields(line, '|');
         if parts.len() < session_line_field::MIN_FIELDS {
@@ -260,6 +266,12 @@ fn collect_other_panes(
             continue;
         }
         let pane_pid: Option<u32> = pane_fields[pane_line_field::PANE_PID].parse().ok();
+        if let Some(pid) = pane_pid
+            && pid != 0
+            && !seen_pids.insert(pid)
+        {
+            continue;
+        }
         let path = pane_fields[pane_line_field::PANE_CURRENT_PATH].clone();
         let (resolved_command, command_args) = match (pane_pid, process_snapshot) {
             (Some(pid), Some(snapshot)) => snapshot.resolve_pane_command(pid, command, &path),
@@ -621,9 +633,13 @@ fn parse_pane_fields_with_processes(
     };
     let launch_cwd = parts[pane_line_field::LAUNCH_CWD].to_string();
 
-    // Claude: read permission_mode from hook-set tmux variable.
-    // Codex / OpenCode: no permission_mode in hooks, keep the default.
-    let permission_mode = if agent == AgentType::Claude {
+    // Claude and Codex: read permission_mode from the hook-set tmux
+    // variable. Codex's hooks report the active approval mode too (B-26) —
+    // discarding it made every hook-reported `--yolo` / full-auto pane fall
+    // back to the process scan below (which misses npx/node-wrapped panes)
+    // or lose the badge entirely. OpenCode/Hermes/Antigravity: no
+    // permission_mode in hooks, keep the default.
+    let permission_mode = if agent == AgentType::Claude || agent == AgentType::Codex {
         PermissionMode::from_label(&parts[pane_line_field::PERMISSION_MODE])
     } else {
         PermissionMode::Default
@@ -982,12 +998,25 @@ fn apply_codex_permission_modes(
     process_snapshot: &ProcessSnapshot,
 ) {
     for (pane_id, pid) in pids_to_check {
+        // The hook-reported mode (read in `parse_pane_fields_with_processes`)
+        // is authoritative: the process scan is only a fallback for panes
+        // whose hooks never wrote `@pane_permission_mode`.
+        if panes
+            .iter()
+            .find(|pane| &pane.pane_id == pane_id)
+            .is_some_and(|pane| pane.permission_mode != PermissionMode::Default)
+        {
+            continue;
+        }
         let descendants = process_snapshot.descendants(&[*pid]);
         for descendant in descendants {
             let Some(info) = process_snapshot.info_by_pid.get(&descendant) else {
                 continue;
             };
-            if command_basename(&info.comm) != CODEX_AGENT {
+            // Match the agent strictly (comm basename or argv), not by
+            // `comm` basename alone: npx/node-wrapped Codex runs under a
+            // generic runtime name and lost its --yolo badge here.
+            if !process_matches_agent(info, CODEX_AGENT) {
                 continue;
             }
             if let Some(pane) = panes.iter_mut().find(|pane| &pane.pane_id == pane_id) {
@@ -1899,18 +1928,65 @@ mod tests {
     }
 
     #[test]
-    fn parse_pane_line_codex_ignores_permission_mode_field() {
+    fn parse_pane_line_codex_reads_permission_mode_field() {
+        // Codex hooks report the active approval mode in
+        // `@pane_permission_mode` like Claude's do (B-26); discarding it
+        // made every hook-reported --yolo / full-auto pane lose its badge.
         let mut fields = full_fields();
         fields[3] = "codex";
         fields[6] = "node";
-        fields[16] = "auto"; // should be ignored for codex
+        fields[16] = "auto";
         let line = make_pane_line(&fields);
         let pane = parse_pane_line(&line).unwrap();
         assert_eq!(
             pane.permission_mode,
-            PermissionMode::Default,
-            "codex should not read permission_mode from tmux variable"
+            PermissionMode::Auto,
+            "codex should read permission_mode from the tmux variable"
         );
+        // An unset variable still reads Default (the process-scan fallback
+        // fills those in later).
+        fields[16] = "";
+        let line = make_pane_line(&fields);
+        let pane = parse_pane_line(&line).unwrap();
+        assert_eq!(pane.permission_mode, PermissionMode::Default);
+    }
+
+    #[test]
+    fn apply_codex_permission_modes_keeps_hook_reported_mode() {
+        // The hook-reported mode is authoritative: the process-scan
+        // fallback must not override a pane whose
+        // `@pane_permission_mode` already says Auto.
+        let mut fields = full_fields();
+        fields[3] = "codex";
+        fields[6] = "node";
+        fields[16] = "auto";
+        let pane = parse_pane_line(&make_pane_line(&fields)).unwrap();
+        let mut panes = vec![pane];
+        // A process whose argv carries --yolo would override the Auto
+        // badge with BypassPermissions if the scan ran.
+        let snapshot = process_snapshot(
+            " 999  12345 node npx codex --dangerously-bypass-approvals-and-sandbox\n",
+        );
+        apply_codex_permission_modes(&mut panes, &[("%1", 12345)], &snapshot);
+        assert_eq!(panes[0].permission_mode, PermissionMode::Auto);
+    }
+
+    #[test]
+    fn apply_codex_permission_modes_fills_default_panes_from_process_scan() {
+        // A Codex pane whose hooks never wrote the variable (Default) is
+        // still resolved by the process scan, including through
+        // npx/node wrappers (process_matches_agent, not comm basename).
+        let mut fields = full_fields();
+        fields[3] = "codex";
+        fields[6] = "node";
+        fields[16] = "";
+        let pane = parse_pane_line(&make_pane_line(&fields)).unwrap();
+        let mut panes = vec![pane];
+        let snapshot = process_snapshot(
+            " 999  12345 node npx codex --dangerously-bypass-approvals-and-sandbox\n",
+        );
+        apply_codex_permission_modes(&mut panes, &[("%1", 12345)], &snapshot);
+        assert_eq!(panes[0].permission_mode, PermissionMode::BypassPermissions);
     }
 
     #[test]
@@ -2532,6 +2608,26 @@ mod tests {
         assert_eq!(panes[0].command, "zsh");
         assert_eq!(panes[0].path, "/repo/tests");
         assert_eq!(panes[0].pane_pid, Some(12345));
+    }
+
+    #[test]
+    fn collect_other_panes_dedupes_grouped_session_duplicates() {
+        // Audit B-53: grouped sessions (`new-session -t`) list the same
+        // pane once per session in `-a` output — same pane, same pid.
+        // Keep the first occurrence so the windows section does not
+        // duplicate non-agent rows, mirroring the dedup
+        // `build_session_hierarchy` applies to the agent hierarchy.
+        let shell = other_pane_line("@5", "0", "%7", "0", "zsh", "/repo/tests");
+        let twin = format!(
+            "work|{}",
+            shell.strip_prefix("main|").expect("session prefix")
+        );
+        let output = format!("{shell}\n{twin}\n");
+
+        let panes = collect_other_panes(&output, None);
+
+        assert_eq!(panes.len(), 1, "the grouped-session twin dedups away");
+        assert_eq!(panes[0].session_name, "main", "the first occurrence wins");
     }
 
     #[test]

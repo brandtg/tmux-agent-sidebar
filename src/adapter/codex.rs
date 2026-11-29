@@ -23,7 +23,6 @@ impl CodexAdapter {
     /// - `PostToolUse` fires only for Bash (Codex's `PostToolUseToolInput`
     ///   is a typed `{ command: String }` struct); the resulting activity
     ///   log is Bash-only.
-    /// - `PreToolUse` is supported by Codex but not yet wired.
     pub const HOOK_REGISTRATIONS: &'static [HookRegistration] = &[
         // Match every SessionStart source. Codex currently emits
         // `startup` and `resume`, but an unlisted source (e.g. `compact`)
@@ -43,6 +42,11 @@ impl CodexAdapter {
             trigger: "Stop",
             matcher: None,
             kind: AgentEventKind::Stop,
+        },
+        HookRegistration {
+            trigger: "PreToolUse",
+            matcher: None,
+            kind: AgentEventKind::ToolStart,
         },
         HookRegistration {
             trigger: "PostToolUse",
@@ -66,6 +70,7 @@ impl EventAdapter for CodexAdapter {
                 json_str(input, "last_assistant_message").into(),
                 Some("{\"continue\":true}".into()),
             )),
+            "tool-start" => Some(base(input).tool_start(json_str(input, "tool_name").into())),
             // Codex's PostToolUse currently fires only for Bash (tool_input is
             // typed `{ command: String }`). Other tools do not emit the hook,
             // so the resulting activity log is Bash-only.
@@ -211,6 +216,30 @@ mod tests {
     #[test]
     fn subagent_start_not_supported() {
         assert!(CodexAdapter.parse("subagent-start", &json!({})).is_none());
+    }
+
+    #[test]
+    fn tool_start_event() {
+        let adapter = CodexAdapter;
+        let input = json!({
+            "cwd": "/tmp",
+            "permission_mode": "danger-full-access",
+            "tool_name": "Bash",
+            "session_id": "sess-codex-pre",
+        });
+        let event = adapter.parse("tool-start", &input).unwrap();
+        assert_eq!(
+            event,
+            AgentEvent::ToolStart {
+                agent: CODEX_AGENT.into(),
+                cwd: "/tmp".into(),
+                permission_mode: "danger-full-access".into(),
+                tool_name: "Bash".into(),
+                worktree: None,
+                agent_id: None,
+                session_id: Some("sess-codex-pre".into()),
+            }
+        );
     }
 
     #[test]

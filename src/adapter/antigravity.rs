@@ -200,6 +200,16 @@ fn transcript_tail(path: &str) -> String {
     tail
 }
 
+/// Whether a `USER_INPUT` transcript step is an explicit user prompt rather
+/// than a system/model-injected notification (timers, background task
+/// completions, subagent replies). Records without a `source` field are
+/// accepted for minimal fixtures.
+fn is_explicit_user_input(step: &Value) -> bool {
+    step.get("source")
+        .and_then(|v| v.as_str())
+        .is_none_or(|source| source == "USER_EXPLICIT")
+}
+
 /// Content of the last explicit user prompt step in `tail`.
 ///
 /// Lines that fail to parse, name a different step type, come from a
@@ -220,12 +230,7 @@ fn last_user_prompt_content(tail: &str) -> Option<String> {
         if step.get("type").and_then(|v| v.as_str()) != Some("USER_INPUT") {
             continue;
         }
-        // Skip system/model-injected USER_INPUT records (timers, background
-        // task notifications, subagent replies); accept USER_EXPLICIT or
-        // records without a source field (minimal fixtures).
-        if let Some(source) = step.get("source").and_then(|v| v.as_str())
-            && source != "USER_EXPLICIT"
-        {
+        if !is_explicit_user_input(&step) {
             continue;
         }
         let content = step.get("content").and_then(|v| v.as_str()).unwrap_or("");
@@ -238,12 +243,14 @@ fn last_user_prompt_content(tail: &str) -> Option<String> {
 }
 
 /// Content of the last `PLANNER_RESPONSE` step belonging to the current
-/// turn (i.e., after the newest `USER_INPUT` step in `tail`).
+/// turn (i.e., after the newest explicit `USER_INPUT` step in `tail`).
 ///
-/// Bounding at `USER_INPUT` prevents a turn that ends without a text
-/// response (`USER_CANCELED`, `MAX_INVOCATIONS`, tool-only turn, or flush
-/// lag) from leaking the previous turn's assistant message into
-/// `@pane_prompt` and desktop notifications.
+/// Bounding at explicit `USER_INPUT` prevents a turn that ends without a
+/// text response (`USER_CANCELED`, `MAX_INVOCATIONS`, tool-only turn, or
+/// flush lag) from leaking the previous turn's assistant message into
+/// `@pane_prompt` and desktop notifications, while ignoring `SYSTEM`
+/// `USER_INPUT` records (timers, background task notifications) so they do
+/// not erase the current turn's response (B-58).
 fn last_turn_response_content(tail: &str) -> Option<String> {
     let mut found = None;
     for line in tail.lines() {
@@ -255,7 +262,9 @@ fn last_turn_response_content(tail: &str) -> Option<String> {
         };
         match step.get("type").and_then(|v| v.as_str()) {
             Some("USER_INPUT") => {
-                found = None;
+                if is_explicit_user_input(&step) {
+                    found = None;
+                }
             }
             Some("PLANNER_RESPONSE") => {
                 let content = step.get("content").and_then(|v| v.as_str()).unwrap_or("");
@@ -681,9 +690,8 @@ mod tests {
     #[test]
     fn user_prompt_submit_extracts_prompt_from_transcript() {
         // Fixture mirrors the real transcript_full.jsonl record shape.
-        let dir = std::env::temp_dir().join("agy_adapter_prompt");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("transcript_full.jsonl");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript_full.jsonl");
         std::fs::write(
             &path,
             concat!(
@@ -710,14 +718,12 @@ mod tests {
             }
             other => panic!("expected UserPromptSubmit, got {:?}", other),
         }
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn user_prompt_submit_with_unwrapped_input_uses_raw_content() {
-        let dir = std::env::temp_dir().join("agy_adapter_prompt_raw");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("transcript_full.jsonl");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript_full.jsonl");
         std::fs::write(
             &path,
             "{\"type\":\"USER_INPUT\",\"content\":\"plain prompt\"}\n",
@@ -733,16 +739,14 @@ mod tests {
             AgentEvent::UserPromptSubmit { prompt, .. } => assert_eq!(prompt, "plain prompt"),
             other => panic!("expected UserPromptSubmit, got {:?}", other),
         }
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn user_prompt_submit_takes_the_newest_user_input() {
         // A mid-turn PreInvocation must show the latest queued message, not
         // the one that started the turn.
-        let dir = std::env::temp_dir().join("agy_adapter_prompt_newest");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("transcript_full.jsonl");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript_full.jsonl");
         std::fs::write(
             &path,
             concat!(
@@ -762,14 +766,12 @@ mod tests {
             AgentEvent::UserPromptSubmit { prompt, .. } => assert_eq!(prompt, "second"),
             other => panic!("expected UserPromptSubmit, got {:?}", other),
         }
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn stop_extracts_final_response_from_transcript() {
-        let dir = std::env::temp_dir().join("agy_adapter_stop");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("transcript_full.jsonl");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript_full.jsonl");
         std::fs::write(
             &path,
             concat!(
@@ -802,7 +804,6 @@ mod tests {
             }
             other => panic!("expected Stop, got {:?}", other),
         }
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -843,9 +844,8 @@ mod tests {
         // A tail that starts mid-record must not mis-parse the truncated
         // line: it contains the type marker but is not valid JSON, so the
         // parser skips it and the following complete line wins.
-        let dir = std::env::temp_dir().join("agy_adapter_tail");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("transcript_full.jsonl");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript_full.jsonl");
         std::fs::write(
             &path,
             concat!(
@@ -865,7 +865,6 @@ mod tests {
             AgentEvent::UserPromptSubmit { prompt, .. } => assert_eq!(prompt, "third"),
             other => panic!("expected UserPromptSubmit, got {:?}", other),
         }
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1013,9 +1012,8 @@ mod tests {
         // M-agy-2: a turn that stops without emitting a text
         // PLANNER_RESPONSE (USER_CANCELED, MAX_INVOCATIONS, tool-only turn)
         // must not leak Turn 1's response into Turn 2's Stop event.
-        let dir = std::env::temp_dir().join("agy_adapter_stop_turn_bound");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("transcript.jsonl");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
         std::fs::write(
             &path,
             concat!(
@@ -1045,7 +1043,40 @@ mod tests {
             }
             other => panic!("expected Stop, got {:?}", other),
         }
-        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stop_preserves_response_across_system_sourced_user_input() {
+        // B-58: SYSTEM-sourced USER_INPUT steps (background task/timer
+        // notifications) are not new user turns and must not erase the
+        // current turn's PLANNER_RESPONSE.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"content\":\"<USER_REQUEST>\\nreal prompt\\n</USER_REQUEST>\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"All tests pass.\"}\n",
+                "{\"type\":\"USER_INPUT\",\"source\":\"SYSTEM\",\"content\":\"background timer fired\"}\n"
+            ),
+        )
+        .unwrap();
+        let event = AntigravityAdapter
+            .parse(
+                "stop",
+                &json!({
+                    "terminationReason": "NO_TOOL_CALL",
+                    "error": "",
+                    "transcriptPath": path.to_string_lossy()
+                }),
+            )
+            .unwrap();
+        match event {
+            AgentEvent::Stop { last_message, .. } => {
+                assert_eq!(last_message, "All tests pass.");
+            }
+            other => panic!("expected Stop, got {:?}", other),
+        }
     }
 
     #[test]
@@ -1053,9 +1084,8 @@ mod tests {
         // M-agy-2: SYSTEM-sourced USER_INPUT records (timers, background
         // task notifications, subagent messages) must not overwrite the
         // user's explicit prompt.
-        let dir = std::env::temp_dir().join("agy_adapter_prompt_system_source");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("transcript.jsonl");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
         std::fs::write(
             &path,
             concat!(
@@ -1076,7 +1106,6 @@ mod tests {
             }
             other => panic!("expected UserPromptSubmit, got {:?}", other),
         }
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

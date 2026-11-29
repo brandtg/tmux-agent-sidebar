@@ -113,6 +113,13 @@ pub fn worktree_remove(repo: &str, worktree_path: &str) -> Result<(), String> {
     run_git_capture(repo, &["worktree", "remove", "--force", worktree_path]).map(|_| ())
 }
 
+/// `git worktree prune`. Clears stale `.git/worktrees/<name>` metadata whose
+/// checkout directories were deleted outside git, unblocking subsequent
+/// `git branch -D` calls that would otherwise fail with "used by worktree".
+pub fn worktree_prune(repo: &str) -> Result<(), String> {
+    run_git_capture(repo, &["worktree", "prune"]).map(|_| ())
+}
+
 /// `git branch -D <branch>`. Used by the spawn rollback path to drop
 /// the branch ref that `git worktree add -b` just created — removing
 /// only the worktree leaves the branch behind, which later spawns
@@ -127,15 +134,13 @@ mod tests {
 
     /// Init a real repo with one commit and a linked worktree, so
     /// `main_repo_root` is exercised against actual git output.
-    fn repo_with_worktree() -> (std::path::PathBuf, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("sidebar_git_root_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn repo_with_worktree() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
         // Canonicalize up front: on macOS /var/folders is a symlink to
         // /private/var/folders, and `main_repo_root` returns canonicalized
         // paths — comparing them against the raw temp_dir prefix would
         // fail on the /private difference alone.
-        let dir = std::fs::canonicalize(&dir).unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap();
         let run = |args: &[&str], cwd: &std::path::Path| {
             let out = Command::new("git")
                 .args(args)
@@ -161,7 +166,7 @@ mod tests {
         );
         let wt = dir.join("wt");
         run(&["worktree", "add", "-q", "wt", "-b", "feature"], &dir);
-        (dir, wt)
+        (tmp, dir, wt)
     }
 
     #[test]
@@ -169,7 +174,7 @@ mod tests {
         // Audit 2026-11-19 C5: `--show-toplevel` from inside a linked
         // worktree returns the worktree, so a CLI spawn nested the new
         // worktree under it. The common-dir parent must be the repo root.
-        let (repo, wt) = repo_with_worktree();
+        let (_tmp, repo, wt) = repo_with_worktree();
 
         assert_eq!(
             repo_root(wt.to_str().unwrap()),
@@ -185,7 +190,22 @@ mod tests {
             Some(repo.to_string_lossy().to_string()),
             "the main checkout resolves to itself"
         );
+    }
 
-        let _ = std::fs::remove_dir_all(&repo);
+    #[test]
+    fn worktree_prune_unblocks_branch_delete_after_manual_dir_removal() {
+        let (_tmp, repo, wt) = repo_with_worktree();
+        let repo_str = repo.to_str().unwrap();
+
+        std::fs::remove_dir_all(&wt).unwrap();
+        assert!(
+            branch_delete(repo_str, "feature").is_err(),
+            "sanity: unpruned stale worktree metadata blocks branch_delete"
+        );
+
+        worktree_prune(repo_str).expect("worktree_prune should succeed");
+        branch_delete(repo_str, "feature")
+            .expect("branch_delete should succeed after worktree_prune");
+        assert!(!branch_exists(repo_str, "feature"));
     }
 }

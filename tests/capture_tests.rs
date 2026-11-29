@@ -217,7 +217,18 @@ fn capture_frames_sequence_integration() {
     tmux_agent_sidebar::tmux::enable_tmux_ipc();
 
     Command::new("tmux")
-        .args(["new-session", "-d", "-s", "cap-seq", "-x", "40", "-y", "10"])
+        .args([
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "cap-seq",
+            "-x",
+            "40",
+            "-y",
+            "10",
+        ])
         .status()
         .expect("tmux new-session");
     let _cleanup = scopeguard::guard((), |_| {
@@ -278,7 +289,18 @@ fn capture_single_frame_integration() {
     tmux_agent_sidebar::tmux::enable_tmux_ipc();
 
     Command::new("tmux")
-        .args(["new-session", "-d", "-s", "cap-it", "-x", "40", "-y", "10"])
+        .args([
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "cap-it",
+            "-x",
+            "40",
+            "-y",
+            "10",
+        ])
         .status()
         .expect("tmux new-session");
     let _cleanup = scopeguard::guard((), |_| {

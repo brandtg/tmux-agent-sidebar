@@ -11,12 +11,60 @@ use std::time::Duration;
 use crossterm::event::{self};
 use ratatui::{Terminal, backend::CrosstermBackend};
 
-use crate::SPINNER_PULSE;
-
 mod input;
 mod render;
 mod setup;
 mod workers;
+
+/// The distinct grouping anchors (launch cwd when captured, else live
+/// cwd — the same keys `group_panes_by_repo` looks up) over the current
+/// snapshot's panes and window rows. The git-info worker is fed this set
+/// each tick; it refreshes stale entries off-thread and returns only
+/// what it refreshed.
+fn grouping_anchors(state: &crate::state::AppState) -> std::collections::HashSet<String> {
+    let mut anchors: std::collections::HashSet<String> = state
+        .repo_groups
+        .iter()
+        .flat_map(|group| group.panes.iter())
+        .map(|(pane, _)| pane.grouping_anchor().to_string())
+        .collect();
+    anchors.extend(
+        state
+            .other_windows
+            .values()
+            .flatten()
+            .map(|window| window.path.clone())
+            .filter(|path| !path.is_empty()),
+    );
+    anchors
+}
+
+/// Reconcile the fold bookkeeping after a group-by mode change observed
+/// on a shared-option sync — shared by the signal-driven reload and the
+/// inactive-window regain net (audit B-30), which adopt the mode the
+/// same way. Group names are mode-specific (repo names vs session
+/// names), so a collapse set from the previous mode must be cleared: the
+/// mode changer persists the cleared set when it toggles; an observer
+/// only writes when the shared option still carries the previous mode's
+/// names — the changer's clear did not land and the first successful
+/// observer repairs it. When tmux already holds the cleared set the sync
+/// adopted it, and stamping the marker locally keeps the echo guard
+/// honest without one shared write and one broadcast per observing
+/// sidebar per `s` press (audit 2026-11-21 F-3).
+fn reconcile_group_by_change(state: &mut crate::state::AppState) {
+    if state.global.shared_collapsed_still_folded() {
+        state.global.persist_cleared_collapsed_groups();
+    } else {
+        state.global.clear_collapsed_groups_local();
+    }
+    state.collapsed_cursor_group = None;
+    // The fold reshapes the list and re-anchors the cursor; the debounce
+    // flush persists the re-anchored index like the `s` changer path
+    // does. Without the save, the shared cursor keeps an index into the
+    // old list shape until the user navigates (audit 2026-11-25
+    // L-state-2).
+    state.global.queue_cursor_save();
+}
 
 /// Minimum gap between signal-driven refresh requests. Hook events ride
 /// SIGUSR1 from every agent in every window; without a gap a burst of
@@ -76,6 +124,10 @@ pub fn run(
     let mut last_refresh = std::time::Instant::now();
     let mut last_spinner = std::time::Instant::now();
     let mut last_globals_sync = std::time::Instant::now();
+    // Whether something was animating at the previous spinner tick; the
+    // tick after an animation ends paints its settle frame once (see the
+    // spinner block below, audit B-50).
+    let mut last_animating = false;
     let refresh_interval = Duration::from_secs(1);
     let spinner_interval = Duration::from_millis(200);
     let mut needs_redraw = true;
@@ -93,6 +145,18 @@ pub fn run(
     // Same single-in-flight coalescing for the port-scan worker so slow
     // `ps`/`lsof` subprocesses cannot build an unbounded backlog.
     let mut port_scan_in_flight = false;
+
+    // Seed the git-info worker immediately with the startup anchors:
+    // `init_state` grouped the panes with an empty `git_info_cache`, and
+    // waiting for the first worker-fed snapshot tick to make the request
+    // delayed branch/dirty/worktree display and the repo-root re-keying
+    // by ~2s after open (audit B-15).
+    {
+        let anchors = grouping_anchors(&state);
+        if !anchors.is_empty() && git_info_tx.send(anchors.into_iter().collect()).is_ok() {
+            git_info_in_flight = true;
+        }
+    }
 
     loop {
         if needs_redraw {
@@ -143,6 +207,11 @@ pub fn run(
             state.sync_todo_visibility();
             let request = workers::SnapshotRequest {
                 include_globals: signal_pending || globals_due,
+                // Arm the bg-shell sweep's `ps` in the worker when the
+                // sweep is due: Claude-only sessions get no parse-armed
+                // snapshot, and the fold's inline fallback used to
+                // ps-scan on the render thread every 5s (audit B-22).
+                include_bg_scan: state.bg_shell_sweep_due() && state.has_bg_shell_work(),
             };
             // Re-latch the signal whenever this iteration did not hand a
             // request to the worker (send failure). Silently consuming it
@@ -167,9 +236,30 @@ pub fn run(
 
         let refresh_timeout = refresh_interval.saturating_sub(last_refresh.elapsed());
         let spinner_timeout = spinner_interval.saturating_sub(last_spinner.elapsed());
-        let timeout = refresh_timeout
-            .min(spinner_timeout)
-            .min(Duration::from_millis(16));
+        // The 16ms clamp exists so in-flight async work — worker replies,
+        // queued scans, debounced shared writes, popup-op results — is
+        // picked up within a frame of landing. With nothing pending,
+        // idling at the timer cadence (≤ the spinner interval) instead of
+        // waking 62.5×/s for empty polls is the point of the gate
+        // (audit B-50).
+        let async_work_pending = needs_refresh.load(Ordering::Relaxed)
+            || snapshot_in_flight
+            || git_info_in_flight
+            || port_scan_in_flight
+            || approval_in_flight.load(Ordering::Acquire)
+            || state.popup_op_active.is_some()
+            || state.pending_port_scan.is_some()
+            || state.pending_approval_scan.is_some()
+            || state.global.has_pending_cursor_save()
+            || state.global.has_pending_collapsed_save()
+            || state.global.has_pending_repo_filter_reset();
+        let timeout = if async_work_pending {
+            refresh_timeout
+                .min(spinner_timeout)
+                .min(Duration::from_millis(16))
+        } else {
+            refresh_timeout.min(spinner_timeout)
+        };
         if event::poll(timeout)? {
             loop {
                 let ev = event::read()?;
@@ -204,9 +294,23 @@ pub fn run(
         }
 
         if last_spinner.elapsed() >= spinner_interval {
-            state.spinner_frame = (state.spinner_frame + 1) % SPINNER_PULSE.len();
+            let animating = state.has_active_animation();
+            if animating {
+                // Wrap at the least common multiple of the pulse tables'
+                // lengths, so every consumer's `% len` cycle is seamless
+                // (wrapping at SPINNER_PULSE.len() double-blinked the
+                // 6-step done pulse — audit B-49).
+                state.spinner_frame = (state.spinner_frame + 1) % crate::SPINNER_FRAME_PERIOD;
+                needs_redraw = true;
+            } else if last_animating {
+                // An animation (spinner, chyron, flash, working modal)
+                // just ended: paint its settle frame once — the state it
+                // came to rest in. Without this the last animated frame
+                // lingered for up to a full refresh tick (audit B-50).
+                needs_redraw = true;
+            }
             last_spinner = std::time::Instant::now();
-            needs_redraw = true;
+            last_animating = animating;
         }
 
         // Snapshot apply: the worker's raw listing landed — fold it into
@@ -220,11 +324,9 @@ pub fn run(
             // tick was signal-driven or on the periodic resync — the
             // request asked the worker to fetch them, because a broadcast
             // from another sidebar has to land on *inactive* instances
-            // too (those are exactly the stale ones) — and when an
-            // inactive window regains visibility (≥2 inactive ticks) as
-            // the missed-signal safety net. When globals rode a failed
-            // `show -g` (`globals_requested` without a map) the reload
-            // runs directly instead of being silently skipped: the
+            // too (those are exactly the stale ones). When globals rode a
+            // failed `show -g` (`globals_requested` without a map) the
+            // reload runs directly instead of being silently skipped: the
             // signal that asked for this sync must not die here.
             // The shared cursor is deliberately NOT adopted here: an index
             // written against another window's list is meaningless in this
@@ -234,26 +336,35 @@ pub fn run(
             // 2026-11-21 F-6): adopting afterwards meant the fold's
             // `rebuild_row_targets` grouped and filtered with last-tick's
             // options and a second rebuild on the same tick existed
-            // purely to undo it. With the values in place first, the
-            // fold's single pass is correct. The window-active trigger
-            // reads the last applied value — the fold updates it below —
-            // so that net fires at worst one tick late.
-            let reloaded = raw.globals_requested
-                || raw.global_options.is_some()
-                || (state.focus_state.window_active && window_inactive_count >= 2);
+            // purely to undo it. (The inactive-window regain net lives
+            // below, after the fold reports the transition — audit B-30.)
+            let reloaded = raw.globals_requested || raw.global_options.is_some();
             if reloaded {
                 let previous_group_by = state.global.group_by;
                 match &raw.global_options {
                     Some(opts) => {
-                        state.global.apply_shared_options_without_cursor(opts);
-                        // The clock restarts only on a sync that actually
-                        // delivered a map. The None arm below is the
-                        // failed-`show -g` path: restarting the 5 s floor
-                        // there means the very event that proves the
-                        // fetch is broken buys itself the full silence,
-                        // so leave it running and let the next tick retry
-                        // immediately (audit 2026-11-21 F-7).
-                        last_globals_sync = std::time::Instant::now();
+                        // Audit B-21: a snapshot whose fetch predates this
+                        // sidebar's own shared write carries the
+                        // pre-toggle values — adopting it would visibly
+                        // revert a just-pressed `c`/`w`/`t`/`H`/`s` until
+                        // the next resync. Skip the stale map; the local
+                        // value is newer, and the resync floor keeps
+                        // running so the next sync converges.
+                        let stale = state
+                            .global
+                            .globals_written_at
+                            .is_some_and(|written_at| raw.fetched_at < written_at);
+                        if !stale {
+                            state.global.apply_shared_options_without_cursor(opts);
+                            // The clock restarts only on a sync that actually
+                            // delivered (and adopted) a map. The None arm below is the
+                            // failed-`show -g` path: restarting the 5 s floor
+                            // there means the very event that proves the
+                            // fetch is broken buys itself the full silence,
+                            // so leave it running and let the next tick retry
+                            // immediately (audit 2026-11-21 F-7).
+                            last_globals_sync = std::time::Instant::now();
+                        }
                     }
                     // The direct read gets the honest failure signal
                     // from `try_get_all_global_options`: only a tmux that
@@ -278,19 +389,7 @@ pub fn run(
                 // broadcast per observing sidebar per `s` press (audit
                 // 2026-11-21 F-3).
                 if state.global.group_by != previous_group_by {
-                    if state.global.shared_collapsed_still_folded() {
-                        state.global.persist_cleared_collapsed_groups();
-                    } else {
-                        state.global.clear_collapsed_groups_local();
-                    }
-                    state.collapsed_cursor_group = None;
-                    // The fold below reshapes the list and re-anchors the
-                    // cursor; the debounce flush persists the re-anchored
-                    // index like the `s` changer path does. Without the
-                    // save, the shared cursor keeps an index into the old
-                    // list shape until the user navigates (audit
-                    // 2026-11-25 L-state-2).
-                    state.global.queue_cursor_save();
+                    reconcile_group_by_change(&mut state);
                 }
             }
             // Whether this tick's snapshot was applied (the fold ran and
@@ -365,20 +464,7 @@ pub fn run(
             // the same anchor set the worker retains with — with
             // merge-only replies, a dropped anchor would otherwise live
             // here forever (audit 2026-11-25 M-state-3).
-            let mut anchors: std::collections::HashSet<String> = state
-                .repo_groups
-                .iter()
-                .flat_map(|group| group.panes.iter())
-                .map(|(pane, _)| pane.grouping_anchor().to_string())
-                .collect();
-            anchors.extend(
-                state
-                    .other_windows
-                    .values()
-                    .flatten()
-                    .map(|window| window.path.clone())
-                    .filter(|path| !path.is_empty()),
-            );
+            let anchors = grouping_anchors(&state);
             state
                 .git_info_cache
                 .retain(|path, _| anchors.contains(path));
@@ -444,6 +530,41 @@ pub fn run(
                 // never reset to row 0, never scrolled.
                 state.select_focused_context_row();
             }
+            if is_window_active && window_inactive_count >= 2 {
+                // The sidebar's window just regained visibility after ≥2
+                // inactive ticks (audit B-30): shared options may have
+                // changed while nobody was watching, and any broadcast
+                // signal from that stretch was this instance's only
+                // reload trigger. Reload directly — the in-flight
+                // snapshot did not carry globals — and re-fold the
+                // targets with the adopted values; this runs after the
+                // fold by construction (the transition is only knowable
+                // once `apply_session_refresh` has reported the active
+                // window), so the one-tick-late adoption is the safety
+                // net's accepted cost.
+                let previous_group_by = state.global.group_by;
+                if state.global.reload_shared_options_without_cursor() {
+                    last_globals_sync = std::time::Instant::now();
+                    if state.global.group_by != previous_group_by {
+                        reconcile_group_by_change(&mut state);
+                        // `rebuild_row_targets` below only re-plans rows
+                        // over the previous mode's `repo_groups` /
+                        // `other_windows` buckets — regrouping is the
+                        // fold's job (see the `s` handler). Latch a
+                        // forced snapshot so the next fold re-buckets
+                        // with the adopted mode instead of leaving
+                        // mixed-mode group headers and dropped window
+                        // rows on screen for up to a refresh tick.
+                        state.snapshot_now = true;
+                    }
+                    state.rebuild_row_targets();
+                    state.global.flush_pending_repo_filter_reset();
+                    state.sync_todo_visibility();
+                    state
+                        .todos
+                        .clamp_selection(state.global.todo_hide_completed);
+                }
+            }
             if is_window_active {
                 window_inactive_count = 0;
             } else {
@@ -467,8 +588,24 @@ pub fn run(
             // Merge-only: the worker sends just the entries it refreshed
             // this pass (audit 2026-11-25 M-state-3) — a wholesale
             // overwrite used to clone the full cache twice per tick.
+            // A path's FIRST resolve re-keys the repo groups (it grouped
+            // under its raw anchor basename until then): request a
+            // snapshot immediately so the fold re-groups with the warm
+            // cache — the startup re-key used to land ~2s after open
+            // (audit B-15). Warm TTL refreshes ride the next periodic
+            // fold like they always have.
+            let mut cold_resolve = false;
             for (path, info) in git_info {
-                state.git_info_cache.insert(path, info);
+                if state.git_info_cache.insert(path, info).is_none() {
+                    cold_resolve = true;
+                }
+            }
+            if cold_resolve {
+                // The groups are keyed to real repo roots now: the
+                // startup hold on the stale-filter reset is done (a
+                // filter that still matches nothing is genuinely stale).
+                state.global.release_repo_filter_reset_hold();
+                state.snapshot_now = true;
             }
             needs_redraw = true;
         }

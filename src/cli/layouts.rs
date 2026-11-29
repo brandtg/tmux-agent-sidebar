@@ -37,7 +37,7 @@
 //! hook firing that does not resize, and is never more than one event
 //! behind the last split, kill, or manual resize.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::tmux;
 
@@ -244,7 +244,7 @@ fn main_tree(
         // and other.
         let sx = win.0.checked_sub(1)?;
         let mainw = clamp_main(resolve_main_width(&opts.main_pane_width, sx), sx);
-        let otherw = resolve_other(mainw, sx, &opts.other_pane_width);
+        let (mainw, otherw) = resolve_main_and_other(mainw, sx, &opts.other_pane_width);
         // Minimum height for the other strip, growing to the window.
         let sy = (others as u32 * (PANE_MINIMUM + 1))
             .saturating_sub(1)
@@ -278,7 +278,7 @@ fn main_tree(
     } else {
         let sy = win.1.checked_sub(1)?;
         let mainh = clamp_main(resolve_main_height(&opts.main_pane_height, sy), sy);
-        let otherh = resolve_other(mainh, sy, &opts.other_pane_height);
+        let (mainh, otherh) = resolve_main_and_other(mainh, sy, &opts.other_pane_height);
         let sx = (others as u32 * (PANE_MINIMUM + 1))
             .saturating_sub(1)
             .max(win.0);
@@ -327,19 +327,21 @@ fn clamp_main(mainh: u32, sy: u32) -> u32 {
     }
 }
 
-/// `other-pane-*` resolution from `layout_set_main_*`: unset or zero
-/// derives the other size from main; an oversize other (or one that
-/// would shrink main below its resolved size) is clamped back to
-/// `base - main`.
-fn resolve_other(main: u32, base: u32, raw: &str) -> u32 {
+/// Resolve `(main, other)` from `layout_set_main_*`: unset or zero
+/// derives `other` as `base - main`; a valid non-zero `other-pane-*`
+/// gives `other` its requested size and expands `main` to `base - other`
+/// so `main + other + 1 == win`. An oversize `other` (or one that would
+/// shrink `main` below its resolved size) falls back to
+/// `(main, base - main)`.
+fn resolve_main_and_other(main: u32, base: u32, raw: &str) -> (u32, u32) {
+    let fallback = (main, base.saturating_sub(main));
     match parse_size_or_pct(raw, base) {
-        None => base - main,
-        Some(0) => base - main,
+        None | Some(0) => fallback,
         Some(other) => {
             if other > base || base - other < main {
-                base - main
+                fallback
             } else {
-                base - other
+                (base - other, other)
             }
         }
     }
@@ -369,8 +371,13 @@ fn tiled_tree(ids: &[String], win: (u32, u32), opts: &LayoutOptions) -> Option<C
         }
     }
 
-    let width = ((win.0 - (columns - 1)) / columns).max(PANE_MINIMUM);
-    let height = ((win.1 - (rows - 1)) / rows).max(PANE_MINIMUM);
+    let avail_w = win.0.checked_sub(columns - 1)?;
+    let avail_h = win.1.checked_sub(rows - 1)?;
+    let width = avail_w / columns;
+    let height = avail_h / rows;
+    if width < PANE_MINIMUM || height < PANE_MINIMUM {
+        return None;
+    }
 
     let sx = ((width + 1) * columns - 1).max(win.0);
     let sy = ((height + 1) * rows - 1).max(win.1);
@@ -517,7 +524,13 @@ fn spread_node(
     if each == 0 {
         return None;
     }
-    let remainder = size - n_u32 * (each + 1) + 1;
+    // Total used = n cells + (n - 1) border cells; `each` floors to keep
+    // `used <= size`, so the subtraction cannot underflow. Written as
+    // `size - n*(each+1) + 1` this used to underflow in u32 whenever
+    // `n*(each+1) > size` (e.g. `main-horizontal` with 2 stacked others
+    // at 15 rows: 15 - 2*8 + 1), panicking in debug before the +1.
+    let used = n_u32 * each + (n_u32 - 1);
+    let remainder = size - used;
 
     if let Cell::Node { dir, children, .. } = node {
         let node_dir = *dir;
@@ -576,47 +589,24 @@ fn with_sidebar(
 
 /// Stamp each leaf with the `i` (pane index) tmux's parser maps back to
 /// the pane in window listing order: cells are sorted by `i` and filled
-/// with panes in listing order, so a leaf's `i` must be the listing
-/// position of the pane meant to occupy it. Sidebar leaves keep their
-/// own listing position (the sidebar is spatially at the edge but its
-/// pane may sit anywhere in the creation order); the remaining leaves
-/// consume the remaining positions in tree order.
-fn stamp_indices(
-    root: &mut Cell,
-    pane_order: &[String],
-    sidebar_ids: &HashSet<String>,
-) -> Option<HashMap<String, u32>> {
+/// with panes in listing order, so every leaf's `i` must be the listing
+/// position of the pane meant to occupy it. Looking up each leaf's own
+/// pane id preserves pane identity even when spatial DFS order differs
+/// from window listing order (both for edge-pinned sidebar leaves and
+/// for non-sidebar panes created via non-DFS split sequences).
+fn stamp_indices(root: &Cell, pane_order: &[String]) -> Option<HashMap<String, u32>> {
     let position: HashMap<&str, u32> = pane_order
         .iter()
         .enumerate()
         .map(|(i, id)| (id.as_str(), i as u32))
         .collect();
-    let mut next_regular = 0usize;
     let mut indices = HashMap::new();
-    let complete = walk_leaves_mut(root, &mut |leaf| {
+    let complete = walk_leaves(root, &mut |leaf| {
         let Cell::Leaf { id, .. } = leaf else {
             return false;
         };
-        let idx = if sidebar_ids.contains(id) {
-            match position.get(id.as_str()) {
-                Some(idx) => *idx,
-                None => return false,
-            }
-        } else {
-            // Skip over sidebar positions in the listing order.
-            while next_regular < pane_order.len() && sidebar_ids.contains(&pane_order[next_regular])
-            {
-                next_regular += 1;
-            }
-            match pane_order.get(next_regular) {
-                // The stamped index is the pane's listing position.
-                Some(_) => {
-                    let idx = next_regular as u32;
-                    next_regular += 1;
-                    idx
-                }
-                None => return false,
-            }
+        let Some(&idx) = position.get(id.as_str()) else {
+            return false;
         };
         // A duplicate leaf id (the same pane appearing twice) is a
         // construction bug: abort the stamp rather than emit a
@@ -630,12 +620,12 @@ fn stamp_indices(
     Some(indices)
 }
 
-/// Visit every leaf mutable, depth-first in tree order. The callback
-/// returning `false` aborts the walk (reported as `false` overall).
-fn walk_leaves_mut(cell: &mut Cell, f: &mut dyn FnMut(&mut Cell) -> bool) -> bool {
+/// Visit every leaf depth-first in tree order. The callback returning
+/// `false` aborts the walk (reported as `false` overall).
+fn walk_leaves(cell: &Cell, f: &mut dyn FnMut(&Cell) -> bool) -> bool {
     match cell {
         Cell::Leaf { .. } => f(cell),
-        Cell::Node { children, .. } => children.iter_mut().all(|child| walk_leaves_mut(child, f)),
+        Cell::Node { children, .. } => children.iter().all(|child| walk_leaves(child, f)),
     }
 }
 
@@ -724,7 +714,10 @@ fn write_cell(out: &mut String, cell: &Cell, x: u32, y: u32, indices: &HashMap<S
                 "{{\"t\":\"{}\",\"w\":{w},\"h\":{h},\"x\":{x},\"y\":{y},\"c\":[",
                 dir.json_tag()
             ));
-            let mut offset = 0u32;
+            let mut offset = match dir {
+                Dir::Row => x,
+                Dir::Col => y,
+            };
             for (i, child) in children.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
@@ -958,7 +951,6 @@ fn cmd_apply(name: &str, window_id: Option<&str>) -> i32 {
         &probe,
         name,
         &base_ids,
-        &sidebar_ids,
         sidebar_ids.first().map(String::as_str),
     ) {
         Some(json) => {
@@ -990,6 +982,10 @@ pub(crate) fn restore_base_builtin(window_id: &str) -> bool {
     let Some(probe) = probe_window(window_id) else {
         return false;
     };
+    if probe.panes.iter().any(|pane| pane.floating) {
+        crate::debug::log("layouts: floating panes are not supported yet; skipping restore");
+        return false;
+    }
     let base = probe.base.trim();
     if base.is_empty() {
         return false;
@@ -1003,14 +999,13 @@ pub(crate) fn restore_base_builtin(window_id: &str) -> bool {
     if ids.is_empty() {
         return false;
     }
-    let Some(mut tree) = builtin_tree(base, &ids, (probe.width, probe.height), &probe.opts) else {
+    let Some(tree) = builtin_tree(base, &ids, (probe.width, probe.height), &probe.opts) else {
         return false;
     };
     if validate_tree(&tree).is_err() {
         return false;
     }
-    let empty = HashSet::new();
-    let Some(indices) = stamp_indices(&mut tree, &ids, &empty) else {
+    let Some(indices) = stamp_indices(&tree, &ids) else {
         return false;
     };
     let json = serialize_tree(&tree, &indices);
@@ -1024,10 +1019,8 @@ fn build_window_layout(
     probe: &WindowProbe,
     name: &str,
     base_ids: &[String],
-    sidebar_ids: &[String],
     sidebar_pane: Option<&str>,
 ) -> Option<String> {
-    let sidebar_ids_set: HashSet<String> = sidebar_ids.iter().cloned().collect();
     let (base_width, sidebar_target) = match sidebar_pane {
         Some(_) => {
             let target = resolve_sidebar_target(probe)?;
@@ -1052,7 +1045,7 @@ fn build_window_layout(
     }
     validate_tree(&tree).ok()?;
     let pane_order: Vec<String> = probe.panes.iter().map(|pane| pane.id.clone()).collect();
-    let indices = stamp_indices(&mut tree, &pane_order, &sidebar_ids_set)?;
+    let indices = stamp_indices(&tree, &pane_order)?;
     Some(serialize_tree(&tree, &indices))
 }
 
@@ -1081,15 +1074,12 @@ fn resolve_sidebar_target(probe: &WindowProbe) -> Option<u32> {
 /// seeded `on` by the conf — unset means on inside the binary).
 pub(crate) const SIDEBAR_LAYOUT_SNAPSHOT: &str = "@sidebar_layout_snapshot";
 
-/// Whether the replay may act on `window_id`: the feature switch is on
-/// and this tmux parses JSON layout trees (the snapshot grammar). The
-/// version probe mirrors `cmd_apply`'s gate; on older tmux the
-/// maintain-width caller keeps its plain width re-clamp fallback.
-fn replay_allowed(switch: &str) -> bool {
-    if !switch.trim().is_empty() && !switch.trim().eq_ignore_ascii_case("on") {
-        return false;
-    }
-    json_layouts_supported()
+/// Whether the `@sidebar_layout_replay` switch enables replay (unset or
+/// case-insensitive `"on"`). Pure so the Regime 1 fast path can run
+/// before spawning `tmux -V`.
+fn replay_enabled(switch: &str) -> bool {
+    let switch = switch.trim();
+    switch.is_empty() || switch.eq_ignore_ascii_case("on")
 }
 
 /// One batched probe of everything the replay decides on. `layout` is
@@ -1159,36 +1149,40 @@ fn probe_replay(window_id: &str) -> Option<ReplayProbe> {
 /// Every failure path degrades to regime 2 (refresh the snapshot), so
 /// the worst case is "no correction this firing", never a wrong layout.
 ///
-/// After a replay the authored layout is stored as the new snapshot:
-/// hook re-fires then see regime 1 and stay silent. The replay is
-/// therefore idempotent under the multi-hook double fires
-/// `run-shell -b` produces.
-pub(crate) fn maintain_window_layout(window_id: &str, sidebar_pane: &str) {
+/// After a replay tmux's live `#{window_layout}` is re-read and stored
+/// as the new snapshot (capturing tmux's `"I"`/`"a"` fields): hook
+/// re-fires then see regime 1 and stay silent. The replay is therefore
+/// idempotent under the multi-hook double fires `run-shell -b` produces.
+///
+/// Returns `true` when replay applied a layout that pinned the sidebar
+/// to its configured width, so `cmd_maintain_width` can skip the
+/// redundant fallback `reclamp_sidebar_width`.
+pub(crate) fn maintain_window_layout(window_id: &str, sidebar_pane: &str) -> bool {
     let Some(probe) = probe_replay(window_id) else {
-        return;
+        return false;
     };
     if probe.width == 0 || probe.height == 0 || probe.zoomed || probe.layout.is_empty() {
-        return;
+        return false;
     }
-    if !replay_allowed(&probe.replay_switch) {
-        return;
+    if !replay_enabled(&probe.replay_switch) {
+        return false;
     }
 
     // Regime 1: the live layout is exactly what was last observed —
     // the overwhelmingly common firing (our own writes, hook re-fires,
-    // state-only churn). Return before any further probing: the one
-    // batched display-message above is the whole cost. (The layout
-    // string carries the window size in its root, so equality also
-    // proves the size is unchanged.)
+    // state-only churn). Return before any further probing (including
+    // `tmux -V`): the one batched display-message above is the whole
+    // cost. (The layout string carries the window size in its root, so
+    // equality also proves the size is unchanged.)
     if probe.snapshot == probe.layout {
-        return;
+        return false;
     }
 
     // Something changed. The replay needs JSON layout trees (the
     // snapshot grammar); on older tmux nothing is ever snapshotted and
     // the caller's width re-clamp remains the only maintenance.
     if !json_layouts_supported() {
-        return;
+        return false;
     }
 
     // Current pane identity: listing order (for index stamping) and the
@@ -1213,12 +1207,12 @@ pub(crate) fn maintain_window_layout(window_id: &str, sidebar_pane: &str) {
         if parts.next().unwrap_or("") == "1" {
             // A floating pane in the window: the tree model does not
             // cover it. Leave both geometry and snapshot alone.
-            return;
+            return false;
         }
         pane_order.push(id.to_string());
     }
     if pane_order.is_empty() {
-        return;
+        return false;
     }
 
     // The live layout differs from the snapshot. Either the arrangement
@@ -1228,13 +1222,13 @@ pub(crate) fn maintain_window_layout(window_id: &str, sidebar_pane: &str) {
         // Missing, foreign-grammar (tmux < 3.8 classic), or unresolvable
         // snapshot: nothing to replay from. Baseline what is on screen.
         store_layout_snapshot(window_id, &probe.layout);
-        return;
+        return false;
     };
     let same_size = tree.w() == probe.width && tree.h() == probe.height;
     if same_size {
         // Regime 2 — constant-size layout change. Refresh only.
         store_layout_snapshot(window_id, &probe.layout);
-        return;
+        return false;
     }
 
     // Regime 3 — the window changed size. The snapshot must describe
@@ -1249,42 +1243,58 @@ pub(crate) fn maintain_window_layout(window_id: &str, sidebar_pane: &str) {
     current_ids.sort();
     if snapshot_leaf_ids != current_ids {
         store_layout_snapshot(window_id, &probe.layout);
-        return;
+        return false;
     }
 
     if rescale_cell(&mut tree, probe.width, probe.height).is_none() {
         store_layout_snapshot(window_id, &probe.layout);
-        return;
+        return false;
     }
-    // Pin the sidebar to its configured share. The target resolution can
-    // fail for a raw-setting width (a unit tmux accepts for split-window
-    // -l but cells math does not) — keep the proportional result then.
+    // Pin the sidebar to its configured share. Clone before pinning so
+    // a failed pin keeps the unmutated valid proportional tree; target
+    // resolution can also fail for a raw-setting width (a unit tmux
+    // accepts for split-window -l but cells math does not).
     let target = crate::cli::toggle::sidebar_width_cells_with(
         window_id,
         &probe.width_setting,
         &probe.width_max,
         probe.width,
     );
+    let mut pinned = false;
     if let Ok(target) = target.trim().parse::<u32>() {
-        pin_sidebar_leaf(&mut tree, sidebar_pane, target, probe.width, probe.height);
+        let mut candidate = tree.clone();
+        if pin_sidebar_leaf(
+            &mut candidate,
+            sidebar_pane,
+            target,
+            probe.width,
+            probe.height,
+        ) {
+            tree = candidate;
+            pinned = true;
+        }
     }
     if validate_tree(&tree).is_err() {
         store_layout_snapshot(window_id, &probe.layout);
-        return;
+        return false;
     }
-    let sidebar_ids: HashSet<String> = [sidebar_pane.to_string()].into_iter().collect();
-    let Some(indices) = stamp_indices(&mut tree, &pane_order, &sidebar_ids) else {
+    let Some(indices) = stamp_indices(&tree, &pane_order) else {
         store_layout_snapshot(window_id, &probe.layout);
-        return;
+        return false;
     };
     let json = serialize_tree(&tree, &indices);
     if tmux::run_tmux(&["select-layout", "-t", window_id, &json]).is_some() {
-        // The authored tree is what tmux now reports: store it so the
-        // hook re-fire lands in regime 1.
-        store_layout_snapshot(window_id, &json);
+        // Re-read tmux's canonical live `#{window_layout}` (which carries
+        // `"I"`/`"a"` fields that `serialize_tree` omits) so the hook
+        // re-fire matches exactly and takes the Regime 1 fast path.
+        let live = tmux::display_message(window_id, "#{window_layout}");
+        let snapshot = if live.is_empty() { &json } else { &live };
+        store_layout_snapshot(window_id, snapshot);
+        return pinned;
     } else {
         store_layout_snapshot(window_id, &probe.layout);
     }
+    false
 }
 
 fn store_layout_snapshot(window_id: &str, layout: &str) {
@@ -1376,33 +1386,62 @@ fn spread_proportional(old_sizes: &[u32], size: u32) -> Option<Vec<u32>> {
     if total == 0 {
         return None;
     }
-    let avail64 = u64::from(avail);
-    let mut floors: Vec<u32> = Vec::with_capacity(n);
-    let mut fracs: Vec<u64> = Vec::with_capacity(n);
-    for old in old_sizes {
-        let scaled = avail64 * u64::from(*old);
-        floors.push(u32::try_from(scaled / total).ok()?);
-        fracs.push(scaled % total);
-    }
-    // A heavy shrink can floor a child below the one-cell minimum.
-    // (avail >= n is guaranteed by the bail above, so the clamp fits.)
-    for floor in &mut floors {
-        if *floor == 0 {
-            *floor = 1;
+    let mut result = vec![0u32; n];
+    let mut pinned = vec![false; n];
+    let mut remaining_avail = u64::from(avail);
+
+    loop {
+        let active_total: u64 = old_sizes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !pinned[*i])
+            .map(|(_, s)| u64::from(*s))
+            .sum();
+        if active_total == 0 {
+            return None;
         }
-    }
-    let assigned: u64 = floors.iter().map(|s| u64::from(*s)).sum();
-    let mut remainder = avail64 - assigned;
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|a, b| fracs[*b].cmp(&fracs[*a]).then(a.cmp(b)));
-    for index in order {
-        if remainder == 0 {
-            break;
+
+        let mut pinned_this_pass: u64 = 0;
+        let mut assigned: u64 = 0;
+        let mut fracs: Vec<(usize, u64)> = Vec::new();
+
+        for (i, &old) in old_sizes.iter().enumerate() {
+            if pinned[i] {
+                continue;
+            }
+            let scaled = remaining_avail * u64::from(old);
+            let floor = u32::try_from(scaled / active_total).ok()?;
+            if floor == 0 {
+                // Heavy shrink floored this child below the one-cell
+                // minimum: pin it to 1 and re-spread the remaining
+                // budget across the unpinned siblings so the sum never
+                // exceeds `avail`.
+                result[i] = 1;
+                pinned[i] = true;
+                pinned_this_pass += 1;
+            } else {
+                result[i] = floor;
+                assigned += u64::from(floor);
+                fracs.push((i, scaled % active_total));
+            }
         }
-        floors[index] += 1;
-        remainder -= 1;
+
+        if pinned_this_pass > 0 {
+            remaining_avail -= pinned_this_pass;
+            continue;
+        }
+
+        let mut remainder = remaining_avail - assigned;
+        fracs.sort_by(|(a_idx, a_frac), (b_idx, b_frac)| b_frac.cmp(a_frac).then(a_idx.cmp(b_idx)));
+        for (index, _) in fracs {
+            if remainder == 0 {
+                break;
+            }
+            result[index] += 1;
+            remainder -= 1;
+        }
+        return Some(result);
     }
-    Some(floors)
 }
 
 /// Rescale `cell` to `(w, h)`: a leaf takes the sizes outright; a node
@@ -1466,6 +1505,9 @@ fn pin_sidebar_leaf(
     window_w: u32,
     window_h: u32,
 ) -> bool {
+    if target < PANE_MINIMUM {
+        return false;
+    }
     let Cell::Node { dir, children, .. } = root else {
         return false;
     };
@@ -1491,8 +1533,9 @@ fn pin_sidebar_leaf(
     let Some(sizes) = spread_proportional(&old, spread_size) else {
         return false;
     };
+    let mut updated = children.clone();
     let mut sizes = sizes.into_iter();
-    for (index, child) in children.iter_mut().enumerate() {
+    for (index, child) in updated.iter_mut().enumerate() {
         if index == side_index {
             let Cell::Leaf { w, h, .. } = child else {
                 return false;
@@ -1506,6 +1549,7 @@ fn pin_sidebar_leaf(
             }
         }
     }
+    *children = updated;
     true
 }
 
@@ -1753,6 +1797,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tiled_tree_returns_none_when_panes_cannot_fit_in_small_window() {
+        // Too many panes for the window dimensions: checked_sub prevents
+        // underflow when borders alone exceed window width/height, and
+        // sub-minimum cells return None so callers fall back cleanly.
+        assert!(tiled_tree(&ids(16), (2, 2), &no_opts()).is_none());
+        assert!(tiled_tree(&ids(9), (4, 4), &no_opts()).is_none());
+        assert!(tiled_tree(&ids(4), (2, 10), &no_opts()).is_none());
+        assert!(tiled_tree(&ids(4), (10, 2), &no_opts()).is_none());
+        // Exact minimum fit for a 2x2 grid: 2 panes + 1 border = 3 in each axis.
+        let fit = tiled_tree(&ids(4), (3, 3), &no_opts()).unwrap();
+        assert!(validate_tree(&fit).is_ok());
+    }
+
     // ─── sidebar wrap + index stamping ──────────────────────────────
 
     #[test]
@@ -1792,12 +1850,9 @@ mod tests {
     fn stamp_indices_maps_leaves_to_their_panes_listing_position() {
         // Listing order: %0 (regular), %1 (sidebar), %2 (regular). The
         // sidebar leaf sits spatially first but must carry %1's listing
-        // index; the regular leaves take the remaining positions in tree
-        // order.
+        // index; every leaf resolves by its own pane id.
         let pane_order = vec!["%0".to_string(), "%1".to_string(), "%2".to_string()];
-        let mut sidebar = HashSet::new();
-        sidebar.insert("%1".to_string());
-        let mut tree = Cell::Node {
+        let tree = Cell::Node {
             dir: Dir::Row,
             w: 160,
             h: 40,
@@ -1807,21 +1862,53 @@ mod tests {
                 Cell::leaf("%2", 79, 40),
             ],
         };
-        let indices = stamp_indices(&mut tree, &pane_order, &sidebar).unwrap();
+        let indices = stamp_indices(&tree, &pane_order).unwrap();
         assert_eq!(indices["%1"], 1);
         assert_eq!(indices["%0"], 0);
         assert_eq!(indices["%2"], 2);
     }
 
     #[test]
-    fn stamp_indices_fails_on_a_sidebar_pane_missing_from_the_listing() {
-        // A sidebar leaf whose pane is not in the listing order has no
+    fn stamp_indices_preserves_listing_order_when_dfs_order_differs() {
+        // Create %0, split right %1, then split %0 vertically %2:
+        // listing order is [%0, %1, %2] while DFS order is [%0, %2, %1].
+        // Each leaf must carry its own listing index so resize replay
+        // never swaps %1 and %2.
+        let pane_order = vec!["%0".to_string(), "%1".to_string(), "%2".to_string()];
+        let tree = Cell::Node {
+            dir: Dir::Row,
+            w: 160,
+            h: 40,
+            children: vec![
+                Cell::Node {
+                    dir: Dir::Col,
+                    w: 80,
+                    h: 40,
+                    children: vec![Cell::leaf("%0", 80, 20), Cell::leaf("%2", 80, 19)],
+                },
+                Cell::leaf("%1", 79, 40),
+            ],
+        };
+        let indices = stamp_indices(&tree, &pane_order).unwrap();
+        assert_eq!(indices["%0"], 0);
+        assert_eq!(indices["%1"], 1);
+        assert_eq!(indices["%2"], 2);
+
+        let json = serialize_tree(&tree, &indices);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let left_col = value["L"]["c"][0]["c"].as_array().unwrap();
+        assert_eq!(left_col[0]["i"], 0);
+        assert_eq!(left_col[1]["i"], 2);
+        assert_eq!(value["L"]["c"][1]["i"], 1);
+    }
+
+    #[test]
+    fn stamp_indices_fails_on_a_pane_missing_from_the_listing() {
+        // Any leaf whose pane is not in the listing order has no
         // position to carry: the stamp must fail rather than guess.
         let pane_order = vec!["%0".to_string()];
-        let mut sidebar = HashSet::new();
-        sidebar.insert("%9".to_string());
-        let mut tree = Cell::leaf("%9", 10, 10);
-        assert!(stamp_indices(&mut tree, &pane_order, &sidebar).is_none());
+        let tree = Cell::leaf("%9", 10, 10);
+        assert!(stamp_indices(&tree, &pane_order).is_none());
     }
 
     // ─── validation ─────────────────────────────────────────────────
@@ -1864,7 +1951,7 @@ mod tests {
 
     #[test]
     fn serialize_emits_valid_json_tmux_parses() {
-        let mut tree = Cell::Node {
+        let tree = Cell::Node {
             dir: Dir::Row,
             w: 160,
             h: 40,
@@ -1879,9 +1966,7 @@ mod tests {
             ],
         };
         let pane_order = vec!["%0".to_string(), "%1".to_string(), "%2".to_string()];
-        let mut sidebar = HashSet::new();
-        sidebar.insert("%1".to_string());
-        let indices = stamp_indices(&mut tree, &pane_order, &sidebar).unwrap();
+        let indices = stamp_indices(&tree, &pane_order).unwrap();
         let json = serialize_tree(&tree, &indices);
         // Must be valid JSON with the expected shape.
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -1902,6 +1987,142 @@ mod tests {
         assert_eq!(stacked[0]["y"], 0);
         // Second stacked leaf sits one border row below the first.
         assert_eq!(stacked[1]["y"], 21);
+    }
+
+    fn json_leaves(node: &serde_json::Value, out: &mut Vec<(u64, u64, u64, u64, u64)>) {
+        if node["t"] == "p" {
+            out.push((
+                node["x"].as_u64().unwrap(),
+                node["y"].as_u64().unwrap(),
+                node["w"].as_u64().unwrap(),
+                node["h"].as_u64().unwrap(),
+                node["i"].as_u64().unwrap(),
+            ));
+        } else if let Some(children) = node["c"].as_array() {
+            for child in children {
+                json_leaves(child, out);
+            }
+        }
+    }
+
+    #[test]
+    fn serialize_depth_three_main_horizontal_with_left_sidebar_has_non_overlapping_coords() {
+        // Depth-3 tree: Row [sidebar(30), Col [main(129x24), Row [other1(64x15), other2(64x15)]]].
+        // The nested Row sits at x=31, y=25; its children must start at x=31 and x=96.
+        let base_ids = vec!["%0".to_string(), "%2".to_string(), "%3".to_string()];
+        let pane_order = vec![
+            "%0".to_string(),
+            "%1".to_string(),
+            "%2".to_string(),
+            "%3".to_string(),
+        ];
+        let base = builtin_tree("main-horizontal", &base_ids, (129, 40), &no_opts()).unwrap();
+        let tree = with_sidebar(
+            base,
+            "%1",
+            30,
+            (160, 40),
+            crate::cli::toggle::SidebarPosition::Left,
+        );
+        assert!(validate_tree(&tree).is_ok());
+        let indices = stamp_indices(&tree, &pane_order).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&serialize_tree(&tree, &indices)).unwrap();
+        let mut leaves = Vec::new();
+        json_leaves(&value["L"], &mut leaves);
+        assert_eq!(
+            leaves,
+            vec![
+                (0, 0, 30, 40, 1),
+                (31, 0, 129, 24, 0),
+                (31, 25, 64, 15, 2),
+                (96, 25, 64, 15, 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn serialize_depth_three_tiled_with_left_sidebar_has_non_overlapping_coords() {
+        // Depth-3 tiled grid (4 base panes -> 2x2) to the right of a 30-col left sidebar.
+        let base_ids = vec![
+            "%0".to_string(),
+            "%1".to_string(),
+            "%2".to_string(),
+            "%3".to_string(),
+        ];
+        let pane_order = vec![
+            "%0".to_string(),
+            "%1".to_string(),
+            "%2".to_string(),
+            "%3".to_string(),
+            "%4".to_string(),
+        ];
+        let base = builtin_tree("tiled", &base_ids, (129, 40), &no_opts()).unwrap();
+        let tree = with_sidebar(
+            base,
+            "%4",
+            30,
+            (160, 40),
+            crate::cli::toggle::SidebarPosition::Left,
+        );
+        assert!(validate_tree(&tree).is_ok());
+        let indices = stamp_indices(&tree, &pane_order).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&serialize_tree(&tree, &indices)).unwrap();
+        let mut leaves = Vec::new();
+        json_leaves(&value["L"], &mut leaves);
+        assert_eq!(
+            leaves,
+            vec![
+                (0, 0, 30, 40, 4),
+                (31, 0, 64, 19, 0),
+                (96, 0, 64, 19, 1),
+                (31, 20, 64, 20, 2),
+                (96, 20, 64, 20, 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn serialize_nested_column_at_nonzero_y_preserves_y_offset() {
+        // Depth-3 tree with a nested Col starting at y=20 (inside a Row inside a Col).
+        let tree = Cell::Node {
+            dir: Dir::Col,
+            w: 160,
+            h: 40,
+            children: vec![
+                Cell::leaf("%0", 160, 19),
+                Cell::Node {
+                    dir: Dir::Row,
+                    w: 160,
+                    h: 20,
+                    children: vec![
+                        Cell::leaf("%1", 80, 20),
+                        Cell::Node {
+                            dir: Dir::Col,
+                            w: 79,
+                            h: 20,
+                            children: vec![Cell::leaf("%2", 79, 10), Cell::leaf("%3", 79, 9)],
+                        },
+                    ],
+                },
+            ],
+        };
+        assert!(validate_tree(&tree).is_ok());
+        let indices = stamp_indices(&tree, &ids(4)).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&serialize_tree(&tree, &indices)).unwrap();
+        let mut leaves = Vec::new();
+        json_leaves(&value["L"], &mut leaves);
+        assert_eq!(
+            leaves,
+            vec![
+                (0, 0, 160, 19, 0),
+                (0, 20, 80, 20, 1),
+                (81, 20, 79, 10, 2),
+                (81, 31, 79, 9, 3),
+            ]
+        );
     }
 
     #[test]
@@ -1943,17 +2164,56 @@ mod tests {
     }
 
     #[test]
-    fn resolve_other_derives_or_clamps() {
+    fn resolve_main_and_other_derives_or_clamps() {
         // Unset → derive.
-        assert_eq!(resolve_other(24, 39, ""), 15);
+        assert_eq!(resolve_main_and_other(24, 39, ""), (24, 15));
         // Explicit zero → derive.
-        assert_eq!(resolve_other(24, 39, "0"), 15);
-        // Oversize other → clamped back to base - main.
-        assert_eq!(resolve_other(24, 39, "38"), 15);
+        assert_eq!(resolve_main_and_other(24, 39, "0"), (24, 15));
+        // Oversize other → clamped back to (main, base - main).
+        assert_eq!(resolve_main_and_other(24, 39, "38"), (24, 15));
         // Other that would shrink main below its resolved size → derive.
-        assert_eq!(resolve_other(24, 39, "30"), 15);
-        // Valid explicit other: main takes the rest.
-        assert_eq!(resolve_other(24, 39, "10"), 29);
+        assert_eq!(resolve_main_and_other(24, 39, "30"), (24, 15));
+        // Valid explicit other: other gets its requested size, main takes the rest.
+        assert_eq!(resolve_main_and_other(24, 39, "10"), (29, 10));
+    }
+
+    #[test]
+    fn main_horizontal_and_vertical_honor_explicit_other_pane_size() {
+        // main-horizontal with explicit other-pane-height = 10 in 160x40:
+        // sy = 39, main expands to 29, other gets 10 (29 + 10 + 1 = 40).
+        let opts = LayoutOptions {
+            other_pane_height: "10".into(),
+            ..no_opts()
+        };
+        let tree = main_tree(false, &ids(3), (160, 40), &opts).unwrap();
+        assert_eq!((tree.w(), tree.h()), (160, 40));
+        assert!(validate_tree(&tree).is_ok());
+        assert_eq!(
+            leaves_of(&tree),
+            vec![
+                ("%0".into(), 160, 29),
+                ("%1".into(), 80, 10),
+                ("%2".into(), 79, 10),
+            ]
+        );
+
+        // main-vertical with explicit other-pane-width = 40 in 160x40:
+        // sx = 159, main expands to 119, other gets 40 (119 + 40 + 1 = 160).
+        let opts = LayoutOptions {
+            other_pane_width: "40".into(),
+            ..no_opts()
+        };
+        let tree = main_tree(true, &ids(3), (160, 40), &opts).unwrap();
+        assert_eq!((tree.w(), tree.h()), (160, 40));
+        assert!(validate_tree(&tree).is_ok());
+        assert_eq!(
+            leaves_of(&tree),
+            vec![
+                ("%0".into(), 119, 40),
+                ("%1".into(), 40, 20),
+                ("%2".into(), 40, 19),
+            ]
+        );
     }
 
     // ─── version gate ───────────────────────────────────────────────
@@ -2100,6 +2360,29 @@ mod tests {
         // 0; the zero is clamped to the one-cell minimum before the
         // (already zero) remainder is handed out.
         assert_eq!(spread_proportional(&[10, 1], 4), Some(vec![2, 1]));
+    }
+
+    #[test]
+    fn spread_proportional_handles_multiple_children_clamped_to_one() {
+        // Multiple narrow siblings clamping from 0 to 1 must never
+        // underflow `avail - assigned`: pinned children reserve 1 cell
+        // each and the remaining budget re-spreads across unpinned siblings.
+        assert_eq!(spread_proportional(&[100, 1, 1], 52), Some(vec![48, 1, 1]));
+        assert_eq!(
+            spread_proportional(&[100, 1, 1, 1], 53),
+            Some(vec![47, 1, 1, 1])
+        );
+        // Multiple wide siblings alongside multiple clamped narrow ones.
+        assert_eq!(
+            spread_proportional(&[100, 50, 1, 1, 1], 14),
+            Some(vec![5, 2, 1, 1, 1])
+        );
+        // Cascading clamp: a second sibling falls below 1 after the
+        // first pass reserves cells for five tiny siblings.
+        assert_eq!(
+            spread_proportional(&[100, 12, 1, 1, 1, 1, 1], 17),
+            Some(vec![5, 1, 1, 1, 1, 1, 1])
+        );
     }
 
     #[test]
@@ -2253,6 +2536,47 @@ mod tests {
         assert!(!pin_sidebar_leaf(&mut tree, "%1", 30, 253, 40));
     }
 
+    #[test]
+    fn pin_sidebar_leaf_leaves_tree_unmutated_when_nested_sibling_cannot_fit() {
+        // Root row (w=40): sidebar(10), plain leaf(20), nested 3-pane row(8).
+        // Pinning the sidebar to 30 leaves 9 cols for the two siblings
+        // (6 and 2), so the nested 3-pane row cannot fit (needs >= 5).
+        // The failed pin must leave the tree untouched and valid.
+        let original = Cell::Node {
+            dir: Dir::Row,
+            w: 40,
+            h: 40,
+            children: vec![
+                Cell::leaf("%1", 10, 40),
+                Cell::leaf("%0", 20, 40),
+                Cell::Node {
+                    dir: Dir::Row,
+                    w: 8,
+                    h: 40,
+                    children: vec![
+                        Cell::leaf("%2", 2, 40),
+                        Cell::leaf("%3", 2, 40),
+                        Cell::leaf("%4", 2, 40),
+                    ],
+                },
+            ],
+        };
+        assert!(validate_tree(&original).is_ok());
+        let mut tree = original.clone();
+        assert!(!pin_sidebar_leaf(&mut tree, "%1", 30, 40, 40));
+        assert_eq!(tree, original);
+        assert!(validate_tree(&tree).is_ok());
+    }
+
+    #[test]
+    fn replay_enabled_defaults_on_and_rejects_non_on() {
+        assert!(replay_enabled(""));
+        assert!(replay_enabled("on"));
+        assert!(replay_enabled(" ON "));
+        assert!(!replay_enabled("off"));
+        assert!(!replay_enabled("0"));
+    }
+
     // ─── end-to-end replay round trip ───────────────────────────────
 
     #[test]
@@ -2274,8 +2598,7 @@ mod tests {
         // pin then re-splits: sidebar 29, base subtree 119 wide with
         // its stacked heights (exact 20/19) untouched.
         pin_sidebar_leaf(&mut tree, "%724", 29, 149, 40);
-        let sidebar_ids: HashSet<String> = ["%724".to_string()].into_iter().collect();
-        let indices = stamp_indices(&mut tree, &order, &sidebar_ids).unwrap();
+        let indices = stamp_indices(&tree, &order).unwrap();
         assert!(validate_tree(&tree).is_ok());
         let out = serialize_tree(&tree, &indices);
         let value: serde_json::Value = serde_json::from_str(&out).unwrap();

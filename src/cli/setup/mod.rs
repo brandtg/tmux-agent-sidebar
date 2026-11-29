@@ -611,7 +611,22 @@ pub(crate) fn config_path_for_agent(agent: &str) -> Option<PathBuf> {
         "claude" => Some(home.join(".claude/settings.json")),
         "codex" => Some(home.join(".codex/hooks.json")),
         "hermes" => Some(home.join(".hermes/config.yaml")),
-        "antigravity" => Some(home.join(".gemini/config/hooks.json")),
+        "antigravity" => {
+            // The plugin entry script auto-installs a bundled hooks.json
+            // (generated into the cache dir, symlinked under
+            // `~/.gemini/config/plugins/tmux-agent-sidebar`) and agy only
+            // fires hooks from that bundle — the manual
+            // `~/.gemini/config/hooks.json` the user may never have
+            // touched is irrelevant once the bundle exists (audit B-25).
+            // Prefer the bundle so the missing-hooks check inspects what
+            // actually runs.
+            let bundle = home.join(".gemini/config/plugins/tmux-agent-sidebar/hooks.json");
+            if bundle.is_file() {
+                Some(bundle)
+            } else {
+                Some(home.join(".gemini/config/hooks.json"))
+            }
+        }
         _ => None,
     }
 }

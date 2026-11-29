@@ -241,6 +241,17 @@ impl ColorTheme {
         Color::Indexed(idx)
     }
 
+    /// Shared ramp lookup for the chyron phase colors — the ramps are
+    /// static constants in [`crate`] (see `CHYRON_DONE`), so the phases
+    /// read the same table the flash/linger/fade docs describe.
+    fn chyron_ramp(kind: crate::state::ChyronKind) -> &'static [u8] {
+        match kind {
+            crate::state::ChyronKind::Done => crate::CHYRON_DONE,
+            crate::state::ChyronKind::Waiting => crate::CHYRON_WAITING,
+            crate::state::ChyronKind::Failed => crate::CHYRON_FAILED,
+        }
+    }
+
     /// Chyron foreground for a fade frame: the event's hue walking from
     /// its linger step down toward the muted rest color. `frame` is the
     /// zero-based fade frame (see `state::chyron::ChyronPhase`).
@@ -250,30 +261,23 @@ impl ColorTheme {
     /// the flash foreground and step 1 the linger foreground, so the
     /// fade starts at step 2.
     pub fn chyron_color(&self, kind: crate::state::ChyronKind, frame: usize) -> Color {
-        let ramp = match kind {
-            crate::state::ChyronKind::Done => crate::CHYRON_DONE,
-            crate::state::ChyronKind::Waiting => crate::CHYRON_WAITING,
-            crate::state::ChyronKind::Failed => crate::CHYRON_FAILED,
-        };
+        let ramp = Self::chyron_ramp(kind);
         let idx = (2 + frame).min(ramp.len() - 1);
-        Color::Indexed(idx as u8)
+        Color::Indexed(ramp[idx])
     }
 
     /// Chyron foreground for the linger phase: the event hue one step
     /// below the flash — the same family the row status icons read in,
     /// plain text on the default background.
     pub fn chyron_linger_fg(&self, kind: crate::state::ChyronKind) -> Color {
-        let ramp = match kind {
-            crate::state::ChyronKind::Done => crate::CHYRON_DONE,
-            crate::state::ChyronKind::Waiting => crate::CHYRON_WAITING,
-            crate::state::ChyronKind::Failed => crate::CHYRON_FAILED,
-        };
-        Color::Indexed(ramp[1])
+        Color::Indexed(Self::chyron_ramp(kind)[1])
     }
 
-    /// The event hue at full strength (flash-frame foreground).
+    /// The event hue at full strength (flash-frame foreground): ramp
+    /// step 0 directly — routing through [`Self::chyron_color`] used to
+    /// land on the first fade step instead (audit B-04).
     pub fn chyron_flash_fg(&self, kind: crate::state::ChyronKind) -> Color {
-        self.chyron_color(kind, 0)
+        Color::Indexed(Self::chyron_ramp(kind)[0])
     }
 
     pub fn agent_color(&self, agent: &AgentType) -> Color {
@@ -428,6 +432,67 @@ mod tests {
         assert_eq!(peak, Color::Indexed(219), "pulse peaks at pale pink");
         // The cycle repeats once past the end of the table.
         assert_eq!(theme.process_pulse_color(8), first);
+    }
+
+    #[test]
+    fn chyron_phases_read_exact_ramp_indices_per_kind() {
+        // Audit B-04: chyron_color indexed the raw frame number into
+        // Color::Indexed — ANSI greens and a rainbow fade — instead of
+        // the event's ramp, and the flash routed through the fade's
+        // `2 + frame` step and landed on ramp[2]. Lock every phase to
+        // its exact 256-color entry per ChyronKind.
+        let theme = ColorTheme::default();
+        let cases = [
+            (crate::state::ChyronKind::Done, crate::CHYRON_DONE),
+            (crate::state::ChyronKind::Waiting, crate::CHYRON_WAITING),
+            (crate::state::ChyronKind::Failed, crate::CHYRON_FAILED),
+        ];
+        for (kind, ramp) in cases {
+            // Flash and linger: ramp steps 0 and 1, never the fade.
+            assert_eq!(theme.chyron_flash_fg(kind), Color::Indexed(ramp[0]));
+            assert_eq!(theme.chyron_linger_fg(kind), Color::Indexed(ramp[1]));
+            // The fade walks the remaining steps and clamps to the last
+            // one (the muted rest color) instead of cycling into ANSI
+            // colors.
+            for frame in 0..ramp.len() {
+                let expected = ramp.get(2 + frame).copied().unwrap_or(ramp[ramp.len() - 1]);
+                assert_eq!(
+                    theme.chyron_color(kind, frame),
+                    Color::Indexed(expected),
+                    "{kind:?} fade frame {frame}"
+                );
+            }
+            // Deep past the ramp: still the last step.
+            assert_eq!(
+                theme.chyron_color(kind, 100),
+                Color::Indexed(ramp[ramp.len() - 1])
+            );
+        }
+        // The fade's first step is one step below the linger color.
+        assert_ne!(
+            theme.chyron_color(crate::state::ChyronKind::Done, 0),
+            theme.chyron_linger_fg(crate::state::ChyronKind::Done)
+        );
+    }
+
+    #[test]
+    fn spinner_frame_period_is_a_multiple_of_every_pulse_cycle() {
+        // Audit B-49: the frame counter wrapped at SPINNER_PULSE.len()
+        // (8), making the 6-step done pulse double-blink every 1.6s.
+        // It now wraps at the least common multiple of the pulse
+        // tables, so every consumer's `% len` cycle is seamless.
+        assert_eq!(crate::SPINNER_FRAME_PERIOD, 24);
+        for table in [
+            crate::SPINNER_PULSE,
+            crate::DONE_PULSE,
+            crate::PROCESS_PULSE,
+        ] {
+            assert_eq!(
+                crate::SPINNER_FRAME_PERIOD % table.len(),
+                0,
+                "the counter's wrap must not interrupt this pulse"
+            );
+        }
     }
 
     #[test]

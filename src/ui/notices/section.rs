@@ -22,7 +22,7 @@ const PROMPT_LABEL: &str = "[prompt]";
 
 /// How long the `[copied]` label remains after a successful copy before
 /// reverting to `[copy]`.
-const COPIED_FEEDBACK_DURATION: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const COPIED_FEEDBACK_DURATION: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Maximum display width of any clickable label
 /// (`[copy]` / `[copied]` / `[prompt]`). Used to reserve constant space
@@ -234,7 +234,14 @@ pub(in crate::ui) fn section_lines(
     );
 
     for group in groups {
-        let agent_text = truncate_to_width(&group.agent, inner_width.saturating_sub(1));
+        // The agent name renders under the `ITEM_INDENT` (5 columns), so
+        // it truncates against the full indent — budgeting only 1 column
+        // let a wide name clip against the right popup border (audit
+        // B-62).
+        let agent_text = truncate_to_width(
+            &group.agent,
+            inner_width.saturating_sub(display_width(ITEM_INDENT)),
+        );
         let agent_width = display_width(&agent_text);
         let has_prompt = missing_hooks_has_copy_button(&group.agent);
 
@@ -284,7 +291,13 @@ pub(in crate::ui) fn section_lines(
         }
 
         for hook in &group.hooks {
-            let truncated = truncate_to_width(hook, inner_width.saturating_sub(3));
+            // The sub-item renders `SUBITEM_INDENT + "- "` (7 columns)
+            // before the hook text — truncate against all of it (audit
+            // B-62).
+            let truncated = truncate_to_width(
+                hook,
+                inner_width.saturating_sub(display_width(SUBITEM_INDENT) + 2),
+            );
             push_padded(
                 &mut lines,
                 format!("{}- {}", SUBITEM_INDENT, truncated),
@@ -293,7 +306,11 @@ pub(in crate::ui) fn section_lines(
         }
     }
     if groups.is_empty() {
-        let empty = truncate_to_width("No missing hooks", inner_width.saturating_sub(1));
+        // Same full-indent budget as the agent rows above (audit B-62).
+        let empty = truncate_to_width(
+            "No missing hooks",
+            inner_width.saturating_sub(display_width(ITEM_INDENT)),
+        );
         push_padded(
             &mut lines,
             format!("{}{}", ITEM_INDENT, empty),

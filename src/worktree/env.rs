@@ -27,6 +27,7 @@ pub(crate) trait SpawnEnv {
     fn worktree_path_exists(&self, path: &str) -> bool;
     fn worktree_add(&self, repo: &str, worktree_path: &str, branch: &str) -> Result<(), String>;
     fn worktree_remove(&self, repo: &str, worktree_path: &str) -> Result<(), String>;
+    fn worktree_prune(&self, repo: &str) -> Result<(), String>;
     fn branch_delete(&self, repo: &str, branch: &str) -> Result<(), String>;
     fn new_window(&self, session: &str, cwd: &str, name: &str) -> Result<(String, String), String>;
     /// Split `target_pane` so the new pane sits to its left at `percent`
@@ -86,6 +87,9 @@ impl SpawnEnv for RealEnv {
     }
     fn worktree_remove(&self, repo: &str, path: &str) -> Result<(), String> {
         git::worktree_remove(repo, path)
+    }
+    fn worktree_prune(&self, repo: &str) -> Result<(), String> {
+        git::worktree_prune(repo)
     }
     fn branch_delete(&self, repo: &str, branch: &str) -> Result<(), String> {
         git::branch_delete(repo, branch)

@@ -1,5 +1,8 @@
 use super::{AppState, Focus, RepoFilter};
 use crate::tmux::PaneAttention;
+// Shared with the render side so the animation gate and the `[copied]`
+// render window can never drift apart.
+use crate::ui::notices::COPIED_FEEDBACK_DURATION;
 
 /// Columns reserved at the header row's left edge for the `☰`
 /// overview-grid button: the glyph itself is East-Asian-Wide (two cells
@@ -155,6 +158,50 @@ pub(super) fn point_in_rect(row: u16, col: u16, rect: ratatui::layout::Rect) -> 
 }
 
 impl AppState {
+    /// Whether anything on screen is mid-animation and needs the 200ms
+    /// spinner tick to keep repainting (audit B-50): a running agent's
+    /// spinner pulse, a done-but-unseen attention pulse, a non-agent
+    /// task/process pulse, a chyron banner inside its display window,
+    /// the feedback flash banner, the notices `[copied]` label, and the
+    /// spawn/remove modals' working indicator. When none of these hold,
+    /// the event loop skips the timer-driven redraw and idles at the
+    /// refresh cadence instead of repainting a static frame at 5 Hz.
+    pub(crate) fn has_active_animation(&self) -> bool {
+        // Agent rows: the running spinner pulses via SPINNER_PULSE, and
+        // a done-but-unseen flag pulses via DONE_PULSE (both fed by
+        // `spinner_frame`).
+        let agent_animating = self.repo_groups.iter().any(|group| {
+            group.panes.iter().any(|(pane, _)| {
+                pane.status == crate::tmux::PaneStatus::Running
+                    || pane.attention == PaneAttention::Done
+            })
+        });
+        // Non-agent window rows: a Task-classified foreground command
+        // and a pending finished flash both pulse via PROCESS_PULSE.
+        let window_animating = self.other_windows.values().flatten().any(|window| {
+            window.status == crate::tmux::WindowStatus::Task
+                || window.attention == PaneAttention::Done
+                || self
+                    .pane_states
+                    .get(&window.pane_id)
+                    .is_some_and(|runtime| runtime.window_finished.is_some())
+        });
+        let chyron_showing = self.chyron.is_showing(self);
+        let banner_showing = self.flash_showing();
+        let copied_showing = self
+            .notices
+            .copied_at
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() < COPIED_FEEDBACK_DURATION);
+        let modal_working = self.is_spawn_input_working() || self.is_remove_confirm_working();
+        agent_animating
+            || window_animating
+            || chyron_showing
+            || banner_showing
+            || copied_showing
+            || modal_working
+    }
+
     pub fn rebuild_row_targets(&mut self) {
         // Reset stale repo filter if the repo no longer exists. The local
         // reset must happen here — the list this frame renders is wrong
@@ -172,7 +219,16 @@ impl AppState {
                 .repo_groups
                 .iter()
                 .any(|g| self.global.repo_filter.matches_group(&g.name));
-        if stale {
+        // The startup git-info cold window holds the reset off (audit
+        // B-15): with no resolved git metadata yet, worktree and subdir
+        // panes group under their raw cwd basenames, which cannot match
+        // a filter naming the repo — treating that as stale made every
+        // freshly opened sidebar wipe the shared `@sidebar_repo_filter`
+        // to All and broadcast the wipe to every open one. The hold
+        // releases when the git-info worker's first reply merges; a
+        // filter that genuinely names a dead repo resets on the first
+        // fold after that.
+        if stale && !self.global.repo_filter_reset_held() {
             self.global.repo_filter = RepoFilter::All;
             self.global.mark_repo_filter_reset_pending();
         }
@@ -215,15 +271,8 @@ impl AppState {
         };
         // The two exits must agree on `collapsed_cursor_group` (audit
         // 2026-11-21 F-13). The park exists so `z` can resolve a fold
-        // when every row is hidden *behind folds* — it earns survival
-        // only from that. Track why groups dropped out this pass:
-        // folded away (park-worthy) versus filtered away by the repo
-        // filter or a search that emptied them (not park-worthy — a
-        // parked name behind a filter points into a hidden list, and the
-        // filter-empties-then-refills cycle cleared it silently a tick
-        // later anyway).
-        let mut folded_away = false;
-        let mut filtered_away = false;
+        // when every row is hidden *behind folds* — see the empty-list
+        // exit below for when it survives.
         for group in &self.repo_groups {
             // The per-row matchers are the same `search_matches_*` the
             // renderer passes, over the same lowered query.
@@ -235,14 +284,12 @@ impl AppState {
                 |window| self.search_matches_window(&query_lower, window),
             );
             if !plan.passes_repo_filter {
-                filtered_away = true;
                 continue;
             }
             // Collapsed groups render their header but no rows. They are
             // not selectable and contribute nothing to the target list or
             // the header counts.
             if plan.collapsed {
-                folded_away = true;
                 continue;
             }
             // The agreed row order — `ordered_group_rows` over the
@@ -251,7 +298,6 @@ impl AppState {
             // index and the rendered `row_index` cannot drift.
             let rows = plan.rows;
             if rows.is_empty() {
-                filtered_away = true;
                 continue;
             }
             self.layout.group_starts.push(GroupStart {
@@ -277,16 +323,21 @@ impl AppState {
         if len == 0 {
             // No rows to select — reset the cursor so a later, larger view
             // cannot inherit a stale index and auto-scroll down to it. The
-            // parked group survives only while the emptiness is fold-made:
-            // with everything behind folds the park is the only way `z`
-            // can still resolve a fold; when a filter or a search emptied
-            // the list (or there are no groups at all), the parked name
-            // belongs to a view that is not coming back on this list, and
-            // keeping it alive only set up the silent clear on the next
-            // refill (audit 2026-11-21 F-13).
+            // parked group survives only while it still names a group this
+            // view can reopen: it must be folded and still pass the repo
+            // filter. Requiring the filter pass keeps both ends honest —
+            // collapsing the filtered-in group with `z` used to have its
+            // park wiped by the *other* repos' filter misses, killing `z`
+            // (audit B-36); a park naming a group the filter hides points
+            // into a list that is not coming back on this view (audit
+            // 2026-11-21 F-13), and a search that emptied every passing
+            // group is not fold-made either.
             self.global.selected_pane_row = 0;
-            let fold_made = folded_away && !filtered_away;
-            if !fold_made {
+            let park_reopenable = self.collapsed_cursor_group.as_ref().is_some_and(|name| {
+                self.global.collapsed_groups.contains(name)
+                    && self.global.repo_filter.matches_group(name)
+            });
+            if !park_reopenable {
                 self.collapsed_cursor_group = None;
             }
             return;
@@ -374,6 +425,7 @@ impl AppState {
             return false;
         }
         self.global.selected_pane_row = 0;
+        self.selection_moved_by_user();
         true
     }
 
@@ -386,6 +438,7 @@ impl AppState {
             return false;
         }
         self.global.selected_pane_row = last;
+        self.selection_moved_by_user();
         true
     }
 
@@ -402,6 +455,7 @@ impl AppState {
             return false;
         }
         self.global.selected_pane_row = next.row_start;
+        self.selection_moved_by_user();
         true
     }
 
@@ -420,6 +474,7 @@ impl AppState {
             return false;
         }
         self.global.selected_pane_row = previous.row_start;
+        self.selection_moved_by_user();
         true
     }
 
@@ -468,10 +523,21 @@ impl AppState {
             };
             if attention != PaneAttention::None {
                 self.global.selected_pane_row = index;
+                self.selection_moved_by_user();
                 return true;
             }
         }
         false
+    }
+
+    /// Bookkeeping every user-driven selection move shares: the render's
+    /// auto-scroll follows the selection again, and (while a search is
+    /// not being navigated) the pre-search restore point is superseded —
+    /// `g`/`G`/`[`/`]`/`a` used to skip it, letting a later Esc teleport
+    /// back to a row the user had long walked away from (audit B-58).
+    fn selection_moved_by_user(&mut self) {
+        self.scrolls.panes.follow_selection = true;
+        self.supersede_pre_search_cursor();
     }
 
     /// Fold or unfold every group from one key: with every visible group
@@ -590,6 +656,11 @@ impl AppState {
         }
         if self.todos.visible && point_in_rect(row, self.layout.todo_area.x, self.layout.todo_area)
         {
+            // A wheel scroll is the user's viewport, not a selection
+            // move: stop the render's auto-scroll from snapping the
+            // viewport back to the selection until a selection move
+            // re-arms it (audit B-17).
+            self.scrolls.todos.follow_selection = false;
             self.scrolls.todos.scroll(delta);
             return;
         }
@@ -598,6 +669,8 @@ impl AppState {
         } else {
             delta
         };
+        // Same for the agent list (audit B-17).
+        self.scrolls.panes.follow_selection = false;
         self.scrolls.panes.scroll(lines);
     }
 
@@ -616,7 +689,14 @@ impl AppState {
             .iter()
             .position(|target| target.pane_id == event.pane_id)
         {
+            // The click hands the keyboard to the agents panel: close
+            // the TODO edit / add line the way every other focus change
+            // does, or the editor stays visibly open and blocks `u` /
+            // Ctrl-z while its keys went elsewhere (audit B-38).
+            self.todos.editing = None;
+            self.todos.adding = None;
             self.global.selected_pane_row = row_index;
+            self.selection_moved_by_user();
             self.focus_state.focus = Focus::Panes;
             self.global.queue_cursor_save();
         }
@@ -671,13 +751,15 @@ impl AppState {
                         // Rows the renderer reserved for the `N more ↓`
                         // scroll indicator are not repo rows (audit
                         // 2026-11-25 M-UI-3); the mapping must mirror
-                        // the render geometry exactly.
+                        // the render geometry exactly — including the
+                        // one-row window where the list keeps its only
+                        // row and the indicator stands down (B-62).
                         let visible_rows = (area.height as usize)
                             .saturating_sub(2)
                             .saturating_sub(repo_start);
                         let overflowing = self.repo_names().len() > visible_rows;
-                        let repo_rows = if overflowing {
-                            visible_rows.saturating_sub(1)
+                        let repo_rows = if overflowing && visible_rows > 1 {
+                            visible_rows - 1
                         } else {
                             visible_rows
                         };
@@ -868,8 +950,10 @@ impl AppState {
                 return;
             }
             // An edit owns the keyboard; clicks elsewhere in the panel
-            // must not toggle a different item underneath it.
-            if self.todos.editing.is_some() {
+            // must not toggle a different item underneath it. The add
+            // draft is the same: `begin_todo_edit` would silently
+            // discard it (audit B-38).
+            if self.todos.editing.is_some() || self.todos.adding.is_some() {
                 return;
             }
             if let Some(target) = self
@@ -889,6 +973,9 @@ impl AppState {
                 let already_selected = self.todos.selected == target.index;
                 self.todos.selected = target.index;
                 self.focus_state.focus = Focus::Todos;
+                // A click is a selection move: the render's auto-scroll
+                // follows it again (audit B-17).
+                self.scrolls.todos.follow_selection = true;
                 if on_checkbox {
                     self.toggle_todo_selected();
                 } else if already_selected {
@@ -909,6 +996,16 @@ impl AppState {
         if let Some(Some(agent_row)) = self.layout.line_to_row.get(line_index) {
             self.global.selected_pane_row = *agent_row;
             self.global.queue_cursor_save();
+            // The click acted inside the agents panel, so it takes the
+            // focus like the header paths do — unless the TODO edit /
+            // add line owns the keyboard, which a click must not
+            // silently abandon (same guard as the group-header path).
+            if self.todos.editing.is_none() && self.todos.adding.is_none() {
+                self.focus_state.focus = Focus::Panes;
+            }
+            // A click is a selection move: the render's auto-scroll
+            // follows it again (audit B-17).
+            self.scrolls.panes.follow_selection = true;
             self.activate_selected_pane();
         }
     }
@@ -1063,6 +1160,34 @@ mod tests {
     }
 
     #[test]
+    fn the_startup_git_info_hold_defers_the_stale_filter_reset() {
+        // Audit B-15: during the startup git-info cold window, worktree
+        // and subdir panes group under raw cwd basenames that cannot
+        // match a filter naming the repo — treating that as stale wiped
+        // the shared `@sidebar_repo_filter` on every newly opened
+        // sidebar. While the hold is on, the reset waits.
+        let mut state = two_group_state();
+        state.global.hold_repo_filter_reset();
+        state.global.repo_filter = RepoFilter::Repo("worktree-repo".into());
+
+        state.rebuild_row_targets();
+
+        assert_eq!(
+            state.global.repo_filter,
+            RepoFilter::Repo("worktree-repo".into()),
+            "the held reset must not wipe the filter"
+        );
+        assert!(!state.global.has_pending_repo_filter_reset());
+
+        // The hold releases when the first git-info reply merges: the
+        // same stale filter resets on the next rebuild.
+        state.global.release_repo_filter_reset_hold();
+        state.rebuild_row_targets();
+        assert_eq!(state.global.repo_filter, RepoFilter::All);
+        assert!(state.global.has_pending_repo_filter_reset());
+    }
+
+    #[test]
     fn a_matching_repo_filter_is_left_alone_by_the_rebuild() {
         let mut state = two_group_state();
         state.global.repo_filter = RepoFilter::Repo("backend".into());
@@ -1107,12 +1232,39 @@ mod tests {
     }
 
     #[test]
-    fn park_does_not_survive_a_filter_emptied_group_alongside_the_folds() {
+    fn park_survives_when_its_group_folds_and_still_passes_the_filter() {
         let mut state = two_group_state();
         state.collapsed_cursor_group = Some("backend".into());
         state.global.collapsed_groups.insert("backend".into());
-        // frontend is filtered out while backend sits folded: the list
-        // is empty partly by filter, so the park is not fold-protected.
+        // frontend is filtered out while backend sits folded: backend
+        // itself still passes the filter and folding it is what emptied
+        // the list, so the park stays alive — `z` reopens it. The other
+        // repos' filter misses used to poison the emptiness check and
+        // clear the park, killing `z` (audit B-36).
+        state.global.repo_filter = RepoFilter::Repo("backend".into());
+
+        state.rebuild_row_targets();
+
+        assert!(state.layout.pane_row_targets.is_empty());
+        assert_eq!(state.collapsed_cursor_group.as_deref(), Some("backend"));
+
+        // And the park still resolves: `z` reopens the folded group.
+        assert!(state.toggle_selected_group_collapse());
+        assert!(!state.layout.pane_row_targets.is_empty());
+        assert!(!state.is_group_collapsed("backend"));
+    }
+
+    #[test]
+    fn park_behind_the_filter_is_cleared() {
+        let mut state = two_group_state();
+        state.collapsed_cursor_group = Some("frontend".into());
+        state.global.collapsed_groups.insert("backend".into());
+        state.global.collapsed_groups.insert("frontend".into());
+        // frontend is folded but the filter hides it (backend passes and
+        // is what keeps the filter live — a filter naming a dead repo
+        // would reset here): the parked name points into a list this
+        // view will not show, so it is stale (audit 2026-11-21 F-13)
+        // and must not survive.
         state.global.repo_filter = RepoFilter::Repo("backend".into());
 
         state.rebuild_row_targets();
@@ -1133,6 +1285,104 @@ mod tests {
             state.collapsed_cursor_group, None,
             "with no groups there is no fold for the park to resolve"
         );
+    }
+
+    #[test]
+    fn a_pane_row_click_takes_panes_focus() {
+        // Audit B-38: the click selected the row and activated the pane
+        // but left the focus where it was.
+        let mut state = two_group_state();
+        state.layout.toolbar_row = 0;
+        state.layout.line_to_row = vec![Some(0), Some(1)];
+        state.focus_state.focus = Focus::Todos;
+
+        state.handle_mouse_click(1, 5);
+
+        assert_eq!(state.global.selected_pane_row, 0);
+        assert_eq!(state.focus_state.focus, Focus::Panes);
+    }
+
+    #[test]
+    fn a_pane_row_click_keeps_a_todo_edit_open() {
+        // Same guard as the group-header path: the edit/add line owns
+        // the keyboard — the click must not silently abandon it.
+        let mut state = two_group_state();
+        state.layout.toolbar_row = 0;
+        state.layout.line_to_row = vec![Some(0), Some(1)];
+        state.todos.items = vec![TodoItem {
+            text: "task".into(),
+            done: false,
+        }];
+        state.todos.selected = 0;
+        state.begin_todo_edit();
+        state.focus_state.focus = Focus::Todos;
+
+        state.handle_mouse_click(1, 5);
+
+        assert_eq!(state.focus_state.focus, Focus::Todos);
+        assert!(state.todos.editing.is_some(), "the edit stays open");
+    }
+
+    #[test]
+    fn a_chyron_click_closes_a_todo_edit() {
+        // Audit B-38: the click moved focus to Panes but left the
+        // editor visibly open, blocking `u` / Ctrl-z.
+        let mut state = two_group_state();
+        state.chyron.current = Some(crate::state::ChyronEvent {
+            pane_id: "%1".into(),
+            kind: crate::state::ChyronKind::Done,
+            label: "backend".into(),
+            shown_at: std::time::Instant::now(),
+        });
+        state.todos.items = vec![TodoItem {
+            text: "task".into(),
+            done: false,
+        }];
+        state.todos.selected = 0;
+        state.begin_todo_edit();
+
+        state.handle_chyron_click();
+
+        assert!(
+            state.todos.editing.is_none(),
+            "the edit closes with the focus"
+        );
+        assert_eq!(state.focus_state.focus, Focus::Panes);
+        assert_eq!(
+            state.global.selected_pane_row, 0,
+            "the event's pane is selected"
+        );
+    }
+
+    #[test]
+    fn a_todo_row_click_keeps_an_open_add_draft() {
+        // Audit B-38: clicking a selected TODO while an add draft was
+        // open ran begin_todo_edit, silently discarding the draft.
+        let mut state = two_group_state();
+        state.todos.items = vec![TodoItem {
+            text: "task".into(),
+            done: false,
+        }];
+        state.todos.visible = true;
+        state.layout.todo_area = Rect::new(0, 5, 40, 3);
+        state.begin_todo_add();
+        for c in "draft text".chars() {
+            state.todo_input_push_char(c);
+        }
+        state.layout.todo_row_targets = vec![TodoRowTarget {
+            rect: Rect::new(0, 6, 40, 1),
+            checkbox_rect: None,
+            index: 0,
+        }];
+
+        state.handle_mouse_click(6, 10);
+
+        assert_eq!(
+            state.todos.adding.as_deref(),
+            Some("draft text"),
+            "the draft survives the click"
+        );
+        assert!(state.todos.editing.is_none());
     }
 
     #[test]

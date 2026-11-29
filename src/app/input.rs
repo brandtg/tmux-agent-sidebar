@@ -1,4 +1,6 @@
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
 
 use crate::state::{AppState, Focus};
 use crate::worktree::RemoveMode;
@@ -7,7 +9,15 @@ use crate::worktree::RemoveMode;
 /// `true` when a redraw should be scheduled.
 pub(super) fn handle_event(ev: Event, state: &mut AppState) -> bool {
     match ev {
-        Event::Key(key) => handle_key_event(key, state),
+        // A resize tears the rendered frame: redraw at once (audit B-32).
+        // Falling through to `_ => false` left the torn frame up for up
+        // to a spinner tick.
+        Event::Resize(_, _) => true,
+        // Terminals with the Kitty keyboard protocol (or `extended-keys`)
+        // deliver press AND release events; only presses act (audit
+        // B-32) — a release dispatching through the same handlers
+        // doubled keystrokes and un-did toggles.
+        Event::Key(key) if key.kind != KeyEventKind::Release => handle_key_event(key, state),
         Event::Mouse(mouse) => match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 state.handle_mouse_click(mouse.row, mouse.column);
@@ -68,6 +78,7 @@ pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
             // working indicator animates on its own spinner timer.
             return false;
         }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => state.close_spawn_input(),
             KeyCode::Enter => state.confirm_spawn_input(),
@@ -76,7 +87,12 @@ pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
             KeyCode::Left => state.spawn_input_cycle(-1),
             KeyCode::Right => state.spawn_input_cycle(1),
             KeyCode::Backspace => state.spawn_input_pop_char(),
-            KeyCode::Char(c) => state.spawn_input_push_char(c),
+            // Modifier guard: Ctrl-c/Ctrl-u/Ctrl-w are control chords,
+            // not text — raw mode delivers them as Char + CONTROL and
+            // typing their literal chars into the NAME field was never
+            // the intent (audit B-58; same rule as every other text
+            // input here).
+            KeyCode::Char(c) if !ctrl => state.spawn_input_push_char(c),
             _ => return false,
         }
         return true;
@@ -241,7 +257,7 @@ pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
             }
         }
         // Grouping is a shared view setting, like `c` / `w`: write the
-        // tmux global and let every open sidebar reload it. The fresh
+        // tmux globals and let every open sidebar reload them. The fresh
         // snapshot is requested from the event loop (see
         // `AppState::snapshot_now`) so this sidebar regroups one loop
         // iteration later instead of on this keypress — the old inline
@@ -252,14 +268,16 @@ pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
         // grouping (regrouping is the fold's job), so an inline rebuild
         // would only re-anchor the cursor into a list about to be
         // discarded. The one-iteration regroup lag is accepted (audit
-        // 2026-11-21 F-9 feedback half).
+        // 2026-11-21 F-9 feedback half). Both shared writes (the mode
+        // and the cleared fold set) land in one tmux spawn with one
+        // broadcast — the old two-toggle path paid two spawns and two
+        // broadcast scans per press (audit B-22).
         KeyCode::Char('s') => {
-            state.global.toggle_group_by();
+            state.global.toggle_group_by_and_clear_folds();
             // Names are mode-specific; drop the parked cursor group too
-            // and persist the cleared set so every sidebar starts the
-            // new mode fully expanded.
+            // so every sidebar starts the new mode fully expanded (the
+            // clear is persisted by the combined write above).
             state.collapsed_cursor_group = None;
-            state.global.persist_cleared_collapsed_groups();
             // The cursor is a raw index into a list the whole reshape
             // replaces; the fold re-anchors it and the shared option
             // must catch up like under every other cursor-moving path
@@ -1051,6 +1069,34 @@ mod tests {
     }
 
     #[test]
+    fn g_and_a_supersede_the_pre_search_cursor() {
+        // Audit B-58: g/G/[/]/a and the chyron click moved the
+        // selection without superseding the pre-search restore point —
+        // a later Esc teleported the cursor back to a row the user had
+        // long walked away from.
+        let mut state = state_with_search_groups();
+        state.search.query = "e".into(); // applied filter, input closed
+        state.search.pre_search_row = Some(0);
+        state.search.pre_search_pane_id = Some("%1".into());
+
+        handle_key_event(key(KeyCode::Char('G')), &mut state);
+        assert_eq!(state.global.selected_pane_row, 2);
+        assert_eq!(
+            state.search.pre_search_row, None,
+            "the jump is the user's newest choice — Esc stays put"
+        );
+
+        // Same for the attention cycle.
+        state.search.pre_search_row = Some(0);
+        state.search.pre_search_pane_id = Some("%1".into());
+        set_pane_attention(&mut state, "%3", PaneAttention::Notification);
+        state.global.selected_pane_row = 0;
+        handle_key_event(key(KeyCode::Char('a')), &mut state);
+        assert_eq!(state.global.selected_pane_row, 2);
+        assert_eq!(state.search.pre_search_row, None);
+    }
+
+    #[test]
     fn q_requests_quit_from_panes_focus() {
         // `q` must tear the TUI down from any non-modal focus: the event
         // loop breaks on `quit_requested`, which closes a popup (via
@@ -1083,6 +1129,37 @@ mod tests {
         assert!(state.is_spawn_input_open());
         if let PopupState::SpawnInput { input, .. } = &state.popup {
             assert_eq!(input, "q");
+        }
+    }
+
+    #[test]
+    fn ctrl_chords_do_not_type_into_spawn_input() {
+        // Audit B-58: the Char arm had no !ctrl guard, so Ctrl-c /
+        // Ctrl-u / Ctrl-w typed their literal characters into NAME.
+        let mut state = state_with_three_panes();
+        state.popup = PopupState::SpawnInput {
+            input: String::new(),
+            target_repo: "repo-a".into(),
+            target_repo_root: "/tmp/repo-a".into(),
+            target_session: "sess-a".into(),
+            kind_idx: 1,
+            agent_idx: 0,
+            field: SpawnField::Name,
+            anchor_y: None,
+            error: None,
+            working: None,
+            area: None,
+        };
+        for chord in ['c', 'u', 'w'] {
+            handle_key_event(ctrl_key(chord), &mut state);
+        }
+        if let PopupState::SpawnInput { input, .. } = &state.popup {
+            assert!(input.is_empty(), "control chords are not text");
+        }
+        // Plain characters still type.
+        handle_key_event(key(KeyCode::Char('x')), &mut state);
+        if let PopupState::SpawnInput { input, .. } = &state.popup {
+            assert_eq!(input, "x");
         }
     }
 
@@ -1192,6 +1269,34 @@ mod tests {
         // Plain `c` still toggles.
         handle_key_event(key(KeyCode::Char('c')), &mut state);
         assert_ne!(state.global.compact, before);
+    }
+
+    #[test]
+    fn resize_events_request_a_redraw() {
+        // Audit B-32: a resize tears the rendered frame; the old
+        // `_ => false` fallthrough left it torn for up to a spinner
+        // tick.
+        let mut state = state_with_three_panes();
+        assert!(handle_event(Event::Resize(80, 24), &mut state));
+    }
+
+    #[test]
+    fn key_release_events_are_ignored() {
+        // Audit B-32: the Kitty keyboard protocol delivers press/release
+        // pairs; a release must not act (it doubled keystrokes and
+        // un-did toggles).
+        let mut state = state_with_three_panes();
+        let mut release = key(KeyCode::Char('q'));
+        release.kind = KeyEventKind::Release;
+        assert!(!handle_event(Event::Key(release), &mut state));
+        assert!(!state.quit_requested, "the release must not quit");
+
+        // Presses still act.
+        assert!(handle_event(
+            Event::Key(key(KeyCode::Char('q'))),
+            &mut state
+        ));
+        assert!(state.quit_requested);
     }
 
     #[test]

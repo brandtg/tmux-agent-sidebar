@@ -19,16 +19,21 @@ use crate::ui::text::{display_width, truncate_to_width};
 /// A banner wider than `width` scrolls: the text holds still through
 /// the flash and a short hold (the opening words stay readable), then
 /// ticks left one slow column at a time until the tail is visible,
-/// pauses, and only then fades. A fitting banner just holds.
+/// pauses, and only then fades — holding the scrolled tail through the
+/// fade instead of snapping back to the string's start (audit B-34). A
+/// fitting banner just holds.
 ///
-/// `text`/`kind` come prebuilt from [`crate::state::ChyronState::
-/// visible_banner`] — the caller already built the banner to decide the
-/// row belongs to the chyron, so rebuilding it here would double the
-/// per-frame cost (audit 2026-11-16 J6).
+/// `text`/`kind`/`frame` come prebuilt from [`crate::state::ChyronState::
+/// visible_banner_at`] — the caller already built the banner (and its
+/// elapsed frame, computed once so the display-window check and this
+/// phase machine measure the same instant, audit B-62) to decide the
+/// row belongs to the chyron, so rebuilding them here would double the
+/// per-frame cost and re-read the clock (audit 2026-11-16 J6).
 pub(super) fn render_chyron<'a>(
     state: &AppState,
     text: &str,
     kind: crate::state::ChyronKind,
+    frame: usize,
     width: u16,
 ) -> Option<Line<'a>> {
     let theme = &state.theme;
@@ -40,7 +45,7 @@ pub(super) fn render_chyron<'a>(
         .current
         .as_ref()
         .unwrap()
-        .phase(text_w, avail_w);
+        .phase_at(frame, text_w, avail_w);
     if phase == ChyronPhase::Rest {
         return None;
     }
@@ -50,7 +55,7 @@ pub(super) fn render_chyron<'a>(
         ChyronPhase::Hold | ChyronPhase::Scroll { .. } | ChyronPhase::EndHold => {
             theme.chyron_linger_fg(kind)
         }
-        ChyronPhase::Fade { frame } => theme.chyron_color(kind, frame),
+        ChyronPhase::Fade { .. } => theme.chyron_color(kind, fade_frame(&phase)),
         // Unreachable: rest (and consumed) return None above.
         ChyronPhase::Rest => theme.filter_inactive,
     };
@@ -62,9 +67,13 @@ pub(super) fn render_chyron<'a>(
     let shown = match phase {
         // The ticker and its end-hold show the scrolled window; the
         // end-hold rests at the tail so it does not blink away the
-        // moment the scroll completes.
+        // moment the scroll completes. The fade holds the same tail
+        // position — snapping back to the string start for the fade's
+        // frames made the banner jump (audit B-34).
         ChyronPhase::Scroll { offset } => scroll_window(text, offset, avail_w),
-        ChyronPhase::EndHold => scroll_window(text, text_w - avail_w, avail_w),
+        ChyronPhase::EndHold | ChyronPhase::Fade { .. } if text_w > avail_w => {
+            scroll_window(text, text_w - avail_w, avail_w)
+        }
         _ => {
             // Pad to the row width so stale toolbar cells from the
             // previous frame are overwritten.
@@ -77,6 +86,15 @@ pub(super) fn render_chyron<'a>(
         }
     };
     Some(Line::from(Span::styled(shown, style)))
+}
+
+/// The fade frame index out of a [`ChyronPhase::Fade`] — the color
+/// lookup needs the step while the window choice above does not.
+fn fade_frame(phase: &ChyronPhase) -> usize {
+    match phase {
+        ChyronPhase::Fade { frame } => *frame,
+        _ => 0,
+    }
 }
 
 /// The column window of `text` starting at `offset`, `avail` columns
@@ -276,8 +294,8 @@ mod tests {
     /// Test twin of the production call: the banner is built first and
     /// passed into `render_chyron`, exactly as `render_header_into` does.
     fn render_chyron_from_state<'a>(state: &AppState, width: u16) -> Option<Line<'a>> {
-        let (text, kind) = state.chyron.banner(state)?;
-        render_chyron(state, &text, kind, width)
+        let (text, kind, frame) = state.chyron.visible_banner_at(state)?;
+        render_chyron(state, &text, kind, frame, width)
     }
 
     // ─── chyron render ───────────────────────────────────────────────
@@ -339,6 +357,11 @@ mod tests {
         let mut state = state_with_event(event, true);
         state.repo_groups[0].panes[0].0.session_name =
             "a-very-long-session-name-that-will-not-fit".into();
+        // The render goes through the display-window check, which
+        // measures the stamped banner width (audit B-62 computes the
+        // frame once through the same path) — stamp the 20-column row
+        // the test renders at so the two agree.
+        state.layout.banner_width = Some(20);
 
         let text = "✓ a-very-long-session-name-that-will-not-fit done";
         let text_w = display_width(text);
@@ -371,6 +394,17 @@ mod tests {
         state.chyron.current.as_mut().unwrap().shown_at = frames_ago(tail_frame as u32);
         let line = render_chyron_from_state(&state, 20).unwrap();
         assert_eq!(line_text(&line).trim_end(), &ascii[ascii.len() - 20..]);
+
+        // Through the fade the banner holds the scrolled tail instead
+        // of snapping back to the string's start (audit B-34).
+        let fade_frame = tail_frame + crate::state::CHYRON_END_HOLD_FRAMES;
+        state.chyron.current.as_mut().unwrap().shown_at = frames_ago(fade_frame as u32);
+        let line = render_chyron_from_state(&state, 20).unwrap();
+        assert_eq!(
+            line_text(&line).trim_end(),
+            &ascii[ascii.len() - 20..],
+            "the fade keeps the tail in view"
+        );
     }
 
     #[test]

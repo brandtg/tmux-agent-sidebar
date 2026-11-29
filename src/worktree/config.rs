@@ -49,7 +49,7 @@ pub fn spawn_layout(value: Option<&str>) -> SpawnLayout {
     }
 }
 
-pub const AGENTS: &[&str] = &["claude", "codex", "opencode", "antigravity"];
+pub const AGENTS: &[&str] = &["claude", "codex", "opencode", "hermes", "antigravity"];
 
 /// Compose the shell command to run inside the new pane. Unknown
 /// agents fall back to launching the name verbatim.
@@ -58,6 +58,7 @@ pub fn agent_command(agent: &str) -> String {
         "claude" => "claude".into(),
         "codex" => "codex".into(),
         "opencode" => "opencode".into(),
+        "hermes" => "hermes".into(),
         "antigravity" => "agy".into(),
         other => other.to_string(),
     }
@@ -99,6 +100,7 @@ mod tests {
         assert_eq!(agent_command("claude"), "claude");
         assert_eq!(agent_command("codex"), "codex");
         assert_eq!(agent_command("opencode"), "opencode");
+        assert_eq!(agent_command("hermes"), "hermes");
         // Antigravity's executable is `agy`, not its label.
         assert_eq!(agent_command("antigravity"), "agy");
     }

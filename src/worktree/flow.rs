@@ -344,6 +344,13 @@ pub(crate) fn remove_with<E: SpawnEnv>(
         if env.worktree_path_exists(&markers.worktree_path) {
             env.worktree_remove(&markers.from_repo, &markers.worktree_path)
                 .map_err(|e| format!("git: {e}"))?;
+        } else {
+            // If the checkout directory was deleted outside git (e.g. `rm -rf`),
+            // `.git/worktrees/<name>` still references the branch and causes
+            // `git branch -D` to fail with "used by worktree". Prune stale
+            // worktree metadata first so removal doesn't deadlock.
+            env.worktree_prune(&markers.from_repo)
+                .map_err(|e| format!("git: {e}"))?;
         }
         // `git worktree remove` leaves the branch ref behind; drop
         // it here, before `kill_window`, so a failure still leaves
@@ -376,6 +383,7 @@ mod env_tests {
         fail_split: bool,
         fail_kill_window: bool,
         fail_worktree_remove: bool,
+        fail_worktree_prune: bool,
         fail_branch_delete: bool,
         fail_send_command: bool,
         display_output: Option<String>,
@@ -430,6 +438,14 @@ mod env_tests {
             self.log(format!("worktree_remove({repo},{path})"));
             if self.fail_worktree_remove {
                 Err("worktree_remove failed".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn worktree_prune(&self, repo: &str) -> Result<(), String> {
+            self.log(format!("worktree_prune({repo})"));
+            if self.fail_worktree_prune {
+                Err("worktree_prune failed".into())
             } else {
                 Ok(())
             }
@@ -624,6 +640,9 @@ mod env_tests {
             }
             fn worktree_remove(&self, r: &str, p: &str) -> Result<(), String> {
                 self.0.worktree_remove(r, p)
+            }
+            fn worktree_prune(&self, r: &str) -> Result<(), String> {
+                self.0.worktree_prune(r)
             }
             fn branch_delete(&self, r: &str, b: &str) -> Result<(), String> {
                 self.0.branch_delete(r, b)
@@ -1014,6 +1033,9 @@ mod env_tests {
             fn worktree_remove(&self, r: &str, p: &str) -> Result<(), String> {
                 self.0.worktree_remove(r, p)
             }
+            fn worktree_prune(&self, r: &str) -> Result<(), String> {
+                self.0.worktree_prune(r)
+            }
             fn branch_delete(&self, r: &str, b: &str) -> Result<(), String> {
                 self.0.branch_delete(r, b)
             }
@@ -1207,6 +1229,53 @@ mod env_tests {
         );
         assert!(has_call(&calls, "kill_window(@1)"));
     }
+
+    #[test]
+    fn remove_prunes_stale_worktree_before_branch_delete_when_dir_missing() {
+        let env = FakeEnv {
+            worktree_path_already_gone: Some(true),
+            ..FakeEnv::default()
+        };
+        remove_with(&env, "%1", RemoveMode::WindowAndWorktree)
+            .expect("remove should prune and delete branch when dir was manually deleted");
+        let calls = env.calls();
+        assert!(
+            !has_call(&calls, "worktree_remove("),
+            "worktree_remove must not run when dir is missing: {calls:?}"
+        );
+        let prune_idx = calls
+            .iter()
+            .position(|c| c == "worktree_prune(/r)")
+            .expect("worktree_prune called");
+        let branch_idx = calls
+            .iter()
+            .position(|c| c == "branch_delete(/r,agent/task)")
+            .expect("branch_delete called");
+        let kill_idx = calls
+            .iter()
+            .position(|c| c == "kill_window(@1)")
+            .expect("kill_window called");
+        assert!(
+            prune_idx < branch_idx && branch_idx < kill_idx,
+            "expected worktree_prune -> branch_delete -> kill_window order: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn remove_does_not_kill_window_when_worktree_prune_fails() {
+        let env = FakeEnv {
+            worktree_path_already_gone: Some(true),
+            fail_worktree_prune: true,
+            ..FakeEnv::default()
+        };
+        let err =
+            remove_with(&env, "%1", RemoveMode::WindowAndWorktree).expect_err("remove must fail");
+        assert!(err.contains("worktree_prune failed"), "error: {err}");
+        assert!(
+            !has_call(&env.calls(), "kill_window("),
+            "kill_window must not run when worktree_prune fails"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1226,13 +1295,12 @@ mod removal_warning_tests {
 
     #[test]
     fn unpushed_commits_and_dirty_tree_are_reported() {
-        let dir = std::env::temp_dir().join(format!("sidebar_wt_warn_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let run = |args: &[&str]| {
             let out = std::process::Command::new("git")
                 .args(args)
-                .current_dir(&dir)
+                .current_dir(dir)
                 .output()
                 .expect("git must be available");
             assert!(out.status.success(), "git {args:?} failed");
@@ -1266,6 +1334,5 @@ mod removal_warning_tests {
             lines.contains(&"Deletes uncommitted".to_string()),
             "untracked file must trigger the dirty warning: {lines:?}"
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

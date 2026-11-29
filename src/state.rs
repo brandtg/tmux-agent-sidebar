@@ -924,6 +924,7 @@ mod tests {
             offset: 0,
             total_lines: 10,
             visible_height: 4,
+            follow_selection: true,
         };
         s.scroll(100);
         assert_eq!(s.offset, 6); // max = 10 - 4
@@ -935,6 +936,7 @@ mod tests {
             offset: 3,
             total_lines: 10,
             visible_height: 4,
+            follow_selection: true,
         };
         s.scroll(-100);
         assert_eq!(s.offset, 0);
@@ -946,6 +948,7 @@ mod tests {
             offset: 0,
             total_lines: 3,
             visible_height: 5,
+            follow_selection: true,
         };
         s.scroll(1);
         assert_eq!(s.offset, 0);
@@ -957,6 +960,7 @@ mod tests {
             offset: 0,
             total_lines: 5,
             visible_height: 5,
+            follow_selection: true,
         };
         s.scroll(1);
         assert_eq!(s.offset, 0);
@@ -968,6 +972,7 @@ mod tests {
             offset: 0,
             total_lines: 10,
             visible_height: 4,
+            follow_selection: true,
         };
         s.scroll(1);
         assert_eq!(s.offset, 1);
@@ -1015,9 +1020,50 @@ mod tests {
             offset: 0,
             total_lines: 40,
             visible_height: 20,
+            follow_selection: true,
         };
         state.handle_mouse_scroll(3, 0);
         assert_eq!(state.scrolls.panes.offset, 3);
+    }
+
+    #[test]
+    fn wheel_scroll_parks_the_viewport_until_the_next_selection_move() {
+        // Audit B-17: the render's auto-scroll used to snap the
+        // viewport back to the selection right after every wheel notch.
+        let mut state = AppState::new("%99".into());
+        state.scrolls.panes.total_lines = 40;
+        state.scrolls.panes.visible_height = 20;
+        state.handle_mouse_scroll(9, 0);
+        assert_eq!(state.scrolls.panes.offset, 9);
+        assert!(
+            !state.scrolls.panes.follow_selection,
+            "the wheel owns the viewport"
+        );
+
+        // A keyboard selection move re-arms the auto-scroll; a blocked
+        // move (at a boundary) does not.
+        state.layout.pane_row_targets = vec![RowTarget {
+            pane_id: "%1".into(),
+            is_window: false,
+        }];
+        assert!(!state.move_pane_selection(-1), "at the top boundary");
+        assert!(!state.scrolls.panes.follow_selection);
+        state.layout.pane_row_targets.push(RowTarget {
+            pane_id: "%2".into(),
+            is_window: false,
+        });
+        assert!(state.move_pane_selection(1));
+        assert!(
+            state.scrolls.panes.follow_selection,
+            "a selection move follows the selection again"
+        );
+
+        // The TODO panel's viewport parks the same way.
+        state.todos.visible = true;
+        state.layout.todo_area = ratatui::layout::Rect::new(0, 30, 40, 8);
+        assert!(state.scrolls.todos.follow_selection);
+        state.handle_mouse_scroll(3, 32);
+        assert!(!state.scrolls.todos.follow_selection);
     }
 
     #[test]
@@ -1028,6 +1074,7 @@ mod tests {
             offset: 0,
             total_lines: 40,
             visible_height: 20,
+            follow_selection: true,
         };
         // A compact row is one line, so a 3-line notch must collapse to a
         // single line — otherwise the wheel skips three panes at a time.
@@ -1043,6 +1090,7 @@ mod tests {
             offset: 5,
             total_lines: 40,
             visible_height: 20,
+            follow_selection: true,
         };
         state.handle_mouse_scroll(-3, 0);
         assert_eq!(state.scrolls.panes.offset, 4);
@@ -1055,6 +1103,7 @@ mod tests {
             offset: 5,
             total_lines: 40,
             visible_height: 20,
+            follow_selection: true,
         };
         state.handle_mouse_scroll(-3, 0);
         assert_eq!(state.scrolls.panes.offset, 2);
@@ -1069,11 +1118,13 @@ mod tests {
             offset: 0,
             total_lines: 40,
             visible_height: 8,
+            follow_selection: true,
         };
         state.scrolls.panes = ScrollState {
             offset: 2,
             total_lines: 40,
             visible_height: 20,
+            follow_selection: true,
         };
 
         state.handle_mouse_scroll(3, 32);

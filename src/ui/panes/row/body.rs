@@ -34,6 +34,9 @@ pub(super) fn task_progress_row(
         progress.completed_count(),
         progress.total()
     );
+    // Truncate against the row's inner width: a long task-icon run on a
+    // narrow sidebar used to overflow past the right edge (audit B-62).
+    let summary = truncate_to_width(&summary, ctx.inner_width);
     let summary_dw = display_width(&summary);
     let task_color = ctx.theme.task_progress;
     Some(ctx.row_line(
@@ -89,7 +92,8 @@ pub(super) fn wait_reason_row(
         return None;
     }
     let reason = wait_reason_label(wait_reason);
-    let text = format!("  {}", reason);
+    // Truncate against the row's inner width (audit B-62).
+    let text = truncate_to_width(&format!("  {}", reason), ctx.inner_width);
     let text_dw = display_width(&text);
     let reason_color = if matches!(status, PaneStatus::Error) {
         ctx.theme.status_error
@@ -158,17 +162,16 @@ pub(super) fn prompt_rows(
 }
 
 pub(super) fn idle_hint_row(ctx: &RowCtx) -> Line<'static> {
-    let text = "  Waiting for prompt…";
-    let text_dw = display_width(text);
-    let idle_color = if ctx.active {
-        ctx.theme.text_active
-    } else {
-        ctx.theme.text_inactive
-    };
+    // Same muted gray as the prompt rows: the hint recedes when the row
+    // is active too — bright `text_active` made the idle agent's hint
+    // out-shout its neighbors' prompts (audit B-62). Truncated against
+    // the row's inner width like the other detail rows.
+    let text = truncate_to_width("  Waiting for prompt…", ctx.inner_width);
+    let text_dw = display_width(&text);
     ctx.row_line(
         vec![Span::styled(
-            text.to_string(),
-            ctx.apply_bg(Style::default().fg(idle_color)),
+            text,
+            ctx.apply_bg(Style::default().fg(ctx.theme.text_inactive)),
         )],
         text_dw,
     )

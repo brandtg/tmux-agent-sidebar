@@ -116,6 +116,11 @@ pub(in crate::cli::hook) fn clear_all_meta(pane: &str) {
 ///
 /// Skipped while subagents are still active so a parent Stop event doesn't
 /// wipe task state children are still driving.
+///
+/// Kept for the guard-behavior tests below; every production caller now
+/// settles the guard under the pane lock and passes it to
+/// [`mark_task_reset_with`] directly (see `on_stop` / `on_stop_failure`).
+#[allow(dead_code)]
 pub(in crate::cli::hook) fn mark_task_reset(pane: &str) {
     mark_task_reset_with(pane, pane_writes_allowed(pane));
 }

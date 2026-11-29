@@ -18,6 +18,11 @@ pub struct StyledCell {
     /// SGR 53 (overline), reset by 55. The overview grid has no
     /// ratatui modifier for it, so only the HTML renderer shows it.
     pub overline: bool,
+    /// Trailing half of a double-width (CJK/emoji) character. The leading
+    /// cell holds the glyph across two columns; renderers must skip this
+    /// cell (HTML omits a `<span>`, ratatui marks it `skip`) so wide glyphs
+    /// stay 2 columns wide and are not overwritten on their right half.
+    pub continuation: bool,
 }
 
 impl Default for StyledCell {
@@ -33,6 +38,7 @@ impl Default for StyledCell {
             italic: false,
             strike: false,
             overline: false,
+            continuation: false,
         }
     }
 }
@@ -57,7 +63,7 @@ pub fn parse_ansi(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<StyledCell>> {
 /// Nearest xterm-256 palette entry for an RGB triple (squared-distance
 /// search over the palette decomposition). Truecolor agent themes
 /// (opencode emits nothing else) quantize cleanly: #e0def4 lands on the
-/// light grayscale ramp, #1f1d2e on a dark cube corner.
+/// lavender cube entry 189 (#d7d7ff), #1f1d2e on a dark grayscale ramp.
 pub(crate) fn nearest_indexed(r: u16, g: u16, b: u16) -> u8 {
     let (r, g, b) = (r.min(255) as u32, g.min(255) as u32, b.min(255) as u32);
     let mut best_index = 0u8;
@@ -76,46 +82,15 @@ pub(crate) fn nearest_indexed(r: u16, g: u16, b: u16) -> u8 {
     best_index
 }
 
-/// RGB decomposition of an xterm-256 palette index: the 16 standard
-/// colors, the 6x6x6 cube (16-231), and the grayscale ramp (232-255).
+/// RGB decomposition of an xterm-256 palette index: delegates to the shared
+/// xterm-256 table (`shared_html::ansi_256_to_rgb`) so truecolor
+/// quantization, HTML rendering, and overview luminance checks agree on the
+/// 16 standard colors, 6x6x6 cube (0, 95, 135, 175, 215, 255), and grayscale
+/// ramp (232-255).
 pub(crate) fn palette_rgb(index: u8) -> (u32, u32, u32) {
-    match index {
-        0..=15 => {
-            let (r, g, b) = STANDARD_16[index as usize];
-            (r as u32, g as u32, b as u32)
-        }
-        16..=231 => {
-            let v = index as u32 - 16;
-            let level = |c: u32| (c * 255) / 5;
-            (level(v / 36), level((v / 6) % 6), level(v % 6))
-        }
-        _ => {
-            let v = 8 + 10 * (index as u32 - 232);
-            (v, v, v)
-        }
-    }
+    let rgb = crate::cli::shared_html::ansi_256_to_rgb(index);
+    ((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff)
 }
-
-/// The canonical 16 ANSI colors (VGA values; terminals vary slightly, but
-/// luminance verdicts and nearest-color searches are stable).
-const STANDARD_16: [(u8, u8, u8); 16] = [
-    (0, 0, 0),
-    (128, 0, 0),
-    (0, 128, 0),
-    (128, 128, 0),
-    (0, 0, 128),
-    (128, 0, 128),
-    (0, 128, 128),
-    (192, 192, 192),
-    (128, 128, 128),
-    (255, 0, 0),
-    (0, 255, 0),
-    (255, 255, 0),
-    (0, 0, 255),
-    (255, 0, 255),
-    (0, 255, 255),
-    (255, 255, 255),
-];
 
 struct State<'a> {
     grid: &'a mut Vec<Vec<StyledCell>>,
@@ -148,14 +123,16 @@ impl Perform for State<'_> {
         if self.cursor_x + width <= self.cols {
             let mut cell = self.style.clone();
             cell.ch = ch;
+            cell.continuation = false;
             self.grid[self.cursor_y as usize][self.cursor_x as usize] = cell;
             if width == 2 {
                 // Trailing-half placeholder: a real terminal paints the
                 // wide glyph across both columns, so the placeholder
-                // carries the same style (background included) and a
-                // blank glyph.
+                // carries the same style (background included) and is
+                // marked as a continuation cell.
                 let mut cont = self.style.clone();
                 cont.ch = ' ';
+                cont.continuation = true;
                 self.grid[self.cursor_y as usize][self.cursor_x as usize + 1] = cont;
             }
         }
@@ -321,10 +298,24 @@ mod tests {
     #[test]
     fn truecolor_quantizes_to_the_256_palette() {
         let grid = parse_ansi(b"\x1b[38;2;224;222;244mX\x1b[48;2;31;29;46mY", 4, 1);
-        // Lavender #e0def4 lands on the light grayscale ramp.
-        assert_eq!(grid[0][0].fg, Some(254));
+        // Lavender #e0def4 lands on xterm-256 cube index 189 (#d7d7ff),
+        // which is closer than grayscale 254 (#e4e4e4).
+        assert_eq!(grid[0][0].fg, Some(189));
         // Dark navy #1f1d2e lands on the dark grayscale ramp.
         assert_eq!(grid[0][1].bg, Some(235));
+    }
+
+    #[test]
+    fn palette_rgb_matches_xterm_256_cube() {
+        // The xterm-256 6x6x6 cube uses levels [0, 95, 135, 175, 215, 255],
+        // NOT linear multiples of 51.
+        assert_eq!(palette_rgb(16), (0, 0, 0));
+        assert_eq!(palette_rgb(17), (0, 0, 95));
+        assert_eq!(palette_rgb(18), (0, 0, 135));
+        assert_eq!(palette_rgb(19), (0, 0, 175));
+        assert_eq!(palette_rgb(20), (0, 0, 215));
+        assert_eq!(palette_rgb(21), (0, 0, 255));
+        assert_eq!(palette_rgb(231), (255, 255, 255));
     }
 
     #[test]
@@ -353,12 +344,15 @@ mod tests {
         // Audit 2026-11-25 M-UI-2: the source pane renders 日 over two
         // columns; the grid must place the next char two cells later, and
         // the trailing half must carry the same style (a background color
-        // spans both halves on a real terminal).
+        // spans both halves on a real terminal) and the continuation flag.
         let grid = parse_ansi("\u{1b}[41m日a".as_bytes(), 4, 1);
         assert_eq!(grid[0][0].ch, '日');
+        assert!(!grid[0][0].continuation);
         assert_eq!(grid[0][1].ch, ' ');
+        assert!(grid[0][1].continuation);
         assert_eq!(grid[0][1].bg, Some(1), "placeholder carries the style");
         assert_eq!(grid[0][2].ch, 'a');
+        assert!(!grid[0][2].continuation);
     }
 
     #[test]

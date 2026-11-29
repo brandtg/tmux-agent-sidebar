@@ -179,64 +179,63 @@ pub(in crate::cli::hook) fn sync_pane_location(
     // (audit 2026-11-16 #5). The launch anchor's existing-value probe
     // rides the same batch (audit 2026-11-19 C2).
     let anchor = launch_anchor_value_with(cwd, worktree, false, &identity.launch_cwd);
-    //
+    // Probe live worktree (potentially a `git rev-parse` subprocess) BEFORE
+    // acquiring the per-pane flock so slow git work never stalls concurrent
+    // identity writers, then keep the read-modify-write of
+    // `@pane_session_id` / `@pane_session_title` AND `apply_pane_options`
+    // inside the lock so `on_session_title` cannot interleave between the
+    // `prev` read and the batched write (B-10).
+    let live_worktree = with_live_worktree(pane, worktree);
     // A bridge-guessed pane must not have its session identity rewritten:
     // the binding is what later events route by (see session_bind_allowed).
-    // The read-modify-write of `@pane_session_id` / `@pane_session_title`
-    // holds the same per-pane flock as `on_session_title`'s check+write,
-    // so the two identity writers on one pane cannot interleave their
-    // check and write across independent hook processes (audit
-    // 2026-11-16: unguarded session-title get-check-set).
-    let mut writes: Vec<tmux::PaneOptionWrite> = Vec::new();
     crate::cli::hook::handlers::with_subagent_lock(pane, || {
-        if !session_bind_allowed() {
-            return;
-        }
-        match session_id.as_deref() {
-            Some(sid) if !sid.is_empty() => {
-                // Pane switched sessions: drop the previous session's title so
-                // it cannot outlive the session that set it. The replacement
-                // arrives via a later session-title event.
-                let prev = tmux::get_pane_option_value(pane, tmux::PANE_SESSION_ID);
-                if !prev.is_empty() && prev != sid {
+        let mut writes: Vec<tmux::PaneOptionWrite> = Vec::new();
+        if session_bind_allowed() {
+            match session_id.as_deref() {
+                Some(sid) if !sid.is_empty() => {
+                    // Pane switched sessions: drop the previous session's title so
+                    // it cannot outlive the session that set it. The replacement
+                    // arrives via a later session-title event.
+                    let prev = tmux::get_pane_option_value(pane, tmux::PANE_SESSION_ID);
+                    if !prev.is_empty() && prev != sid {
+                        writes.push(tmux::PaneOptionWrite::Unset {
+                            key: tmux::PANE_SESSION_TITLE,
+                        });
+                    }
+                    writes.push(tmux::PaneOptionWrite::Set {
+                        key: tmux::PANE_SESSION_ID,
+                        value: sid,
+                    });
+                }
+                _ => {
+                    writes.push(tmux::PaneOptionWrite::Unset {
+                        key: tmux::PANE_SESSION_ID,
+                    });
                     writes.push(tmux::PaneOptionWrite::Unset {
                         key: tmux::PANE_SESSION_TITLE,
                     });
                 }
-                writes.push(tmux::PaneOptionWrite::Set {
-                    key: tmux::PANE_SESSION_ID,
-                    value: sid,
-                });
-            }
-            _ => {
-                writes.push(tmux::PaneOptionWrite::Unset {
-                    key: tmux::PANE_SESSION_ID,
-                });
-                writes.push(tmux::PaneOptionWrite::Unset {
-                    key: tmux::PANE_SESSION_TITLE,
-                });
             }
         }
-    });
-    if !cwd.is_empty() {
-        let effective_cwd = resolve_cwd(cwd, worktree);
-        writes.push(tmux::PaneOptionWrite::Set {
-            key: tmux::PANE_CWD,
-            value: effective_cwd,
-        });
-        // Seed the launch anchor if the pane doesn't have one yet. Like
-        // @pane_cwd this is parent-owned: the subagent guard above already
-        // returned when children are active.
-        if let Some(anchor) = &anchor {
+        if !cwd.is_empty() {
+            let effective_cwd = resolve_cwd(cwd, worktree);
             writes.push(tmux::PaneOptionWrite::Set {
-                key: tmux::PANE_LAUNCH_CWD,
-                value: anchor,
+                key: tmux::PANE_CWD,
+                value: effective_cwd,
             });
+            // Seed the launch anchor if the pane doesn't have one yet. Like
+            // @pane_cwd this is parent-owned: the subagent guard above already
+            // returned when children are active.
+            if let Some(anchor) = &anchor {
+                writes.push(tmux::PaneOptionWrite::Set {
+                    key: tmux::PANE_LAUNCH_CWD,
+                    value: anchor,
+                });
+            }
         }
-    }
-    let live_worktree = with_live_worktree(pane, worktree);
-    push_worktree_writes(&live_worktree, &mut writes);
-    tmux::apply_pane_options(pane, &writes);
+        push_worktree_writes(&live_worktree, &mut writes);
+        tmux::apply_pane_options(pane, &writes);
+    });
 }
 
 /// Fill in a worktree name and branch the payload left out. Claude sends
@@ -924,5 +923,54 @@ mod tests {
             tmux::test_mock::get(pane, tmux::PANE_CWD).as_deref(),
             Some("/repo")
         );
+    }
+
+    #[test]
+    fn sync_pane_location_holds_identity_lock_across_apply_pane_options() {
+        // B-10: `sync_pane_location` must hold the per-pane subagent/identity
+        // flock across both the `@pane_session_id` read AND the batched
+        // `apply_pane_options` write so `on_session_title` cannot interleave.
+        let _guard = tmux::test_mock::install();
+        let pane = "%LOC_LOCKED";
+        tmux::test_mock::set(pane, tmux::PANE_SESSION_ID, "sess-old");
+        tmux::test_mock::set(pane, tmux::PANE_SESSION_TITLE, "Old title");
+        let lock = crate::paths::pane_lock_path("subagent", pane);
+        let _ = std::fs::remove_file(&lock);
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let lock_for_helper = lock.clone();
+        let helper = std::thread::spawn(move || {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_for_helper)
+                .unwrap();
+            assert!(crate::paths::lock_exclusive(&file));
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+
+        locked_rx.recv().unwrap();
+        let identity = read_pane_identity(pane);
+        let started = std::time::Instant::now();
+        sync_pane_location(pane, "/repo", &None, &Some("sess-new".into()), &identity);
+        let elapsed = started.elapsed();
+        helper.join().unwrap();
+
+        assert!(
+            elapsed >= std::time::Duration::from_millis(100),
+            "sync_pane_location must wait for the identity lock (took {elapsed:?})"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_SESSION_ID).as_deref(),
+            Some("sess-new")
+        );
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_SESSION_TITLE),
+            "switching sessions must unset the previous session's title"
+        );
+        std::fs::remove_file(&lock).ok();
     }
 }

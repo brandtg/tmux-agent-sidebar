@@ -240,26 +240,36 @@ const paneCache = new Map();
 const PANE_CACHE_MS = 2000;
 const PANE_CACHE_MAX = 64;
 
-// Set by setup(): async sessionID → the session's current title ("" when
-// unknown). Backed by the sessionProjects cache and a one-time server
-// lookup, so repeated resolutions never re-query.
-let resolveSessionTitle = null;
+// setup() hands these down per instance (see `links` below): each plugin
+// instance in the shared daemon owns its own session caches, server lookups,
+// and parent map, so the callbacks MUST be per-instance. Storing them in
+// module-level slots made the newest `setup(ctx)` overwrite every earlier
+// instance's view — opening Project B hijacked Instance A's title lookups
+// and parent routing, and closing B left A calling a disposed
+// `ctxB.session.get`.
+//
+//   resolveSessionTitle: async sessionID → the session's current title
+//   ("" when unknown). Backed by the instance's sessionProjects cache and
+//   a one-time server lookup, so repeated resolutions never re-query.
+//
+//   routeSessionId: maps a sessionID to the id the pane hooks should see.
+//   Child (subagent) sessions share the parent pane, and events forwarded
+//   with the child's own id would rebind `@pane_session_id` to the child on
+//   every forwarded permission ask / question / tool result — clearing
+//   `@pane_session_title` on each flip (a mismatched rebind drops it), with
+//   the parent's next event flipping the binding back and clearing the title
+//   again. An auto-titled session never emits another `session.renamed`, so
+//   the title would stay gone for the pane's lifetime. Routing child events
+//   under the parent's identity keeps the binding (and the title) stable.
+//
+// `hookLink` threads them through `opts.links` on every spawn; setup()
+// wraps them in a local `hook` closure so every registration site passes
+// its own instance's callbacks.
 
-// Set by setup(): maps a sessionID to the id the pane hooks should see.
-// Child (subagent) sessions share the parent pane, and events forwarded
-// with the child's own id would rebind `@pane_session_id` to the child on
-// every forwarded permission ask / question / tool result — clearing
-// `@pane_session_title` on each flip (a mismatched rebind drops it), with
-// the parent's next event flipping the binding back and clearing the title
-// again. An auto-titled session never emits another `session.renamed`, so
-// the title would stay gone for the pane's lifetime. Routing child events
-// under the parent's identity keeps the binding (and the title) stable.
-let routeSessionId = null;
-
-async function sessionTitleOf(sessionId) {
-  if (sessionId === "" || typeof resolveSessionTitle !== "function") return "";
+async function sessionTitleOf(sessionId, resolveTitle) {
+  if (sessionId === "" || typeof resolveTitle !== "function") return "";
   try {
-    return await resolveSessionTitle(sessionId);
+    return await resolveTitle(sessionId);
   } catch {
     return "";
   }
@@ -296,13 +306,14 @@ function titlesMatch(paneTitle, sessionTitle) {
 // the auth flow in the API"); treating such a stamp as evidence routed the
 // second session onto the first pane and re-pointed its binding, leaving
 // two rows animating with each other's state until the titles diverged.
-async function stampExplainedByOwnBinding(pane, sessionId) {
+async function stampExplainedByOwnBinding(pane, sessionId, resolveTitle) {
   if (pane.sessionId === "" || pane.sessionId === sessionId) return false;
-  const boundTitle = await sessionTitleOf(pane.sessionId);
+  const boundTitle = await sessionTitleOf(pane.sessionId, resolveTitle);
   return boundTitle !== "" && titlesMatch(pane.title, boundTitle);
 }
 
-async function resolvePaneId(cwd, sessionId) {
+async function resolvePaneId(cwd, sessionId, links = {}) {
+  const { resolveSessionTitle: resolveTitle } = links;
   if (typeof cwd !== "string" || cwd === "") {
     return { pane: "", committed: true };
   }
@@ -370,7 +381,7 @@ async function resolvePaneId(cwd, sessionId) {
     // longer explains the foreign one), or the reclaim paths below take the
     // pane once the bound session is provably gone.
     const only = pathMatches[0];
-    if (await stampExplainedByOwnBinding(only, sessionId)) {
+    if (await stampExplainedByOwnBinding(only, sessionId, resolveTitle)) {
       chosen = only.id;
       committed = false;
     } else {
@@ -381,7 +392,7 @@ async function resolvePaneId(cwd, sessionId) {
     // its title into the pane title. Sessions are titled lazily (auto-title
     // after the first exchange), so this is often absent for a brand-new
     // session's first event.
-    const myTitle = await sessionTitleOf(sessionId);
+    const myTitle = await sessionTitleOf(sessionId, resolveTitle);
     // Title evidence must be near-exact and not already explained by the
     // pane's own binding (see stampExplainedByOwnBinding). An exact stamp
     // wins outright; a truncated one (the TUI ellipsis-truncates the
@@ -393,7 +404,7 @@ async function resolvePaneId(cwd, sessionId) {
       for (const p of pathMatches) {
         if (
           paneTitlePart(p.title) === myTitle &&
-          !(await stampExplainedByOwnBinding(p, sessionId))
+          !(await stampExplainedByOwnBinding(p, sessionId, resolveTitle))
         ) {
           titled = p;
           break;
@@ -402,7 +413,7 @@ async function resolvePaneId(cwd, sessionId) {
       if (!titled) {
         for (const p of pathMatches) {
           if (!titlesMatch(p.title, myTitle)) continue;
-          if (await stampExplainedByOwnBinding(p, sessionId)) continue;
+          if (await stampExplainedByOwnBinding(p, sessionId, resolveTitle)) continue;
           titled = p;
           break;
         }
@@ -458,7 +469,7 @@ async function resolvePaneId(cwd, sessionId) {
         // alone.
         for (const p of pathMatches) {
           if (p.sessionId === "" || p.title.trim() === "") continue;
-          const boundTitle = await sessionTitleOf(p.sessionId);
+          const boundTitle = await sessionTitleOf(p.sessionId, resolveTitle);
           if (boundTitle !== "" && !titlesMatch(p.title, boundTitle)) {
             chosen = p.id;
             break;
@@ -582,7 +593,14 @@ function runHookSpawn(eventName, payload, env) {
   };
 }
 
-const hook = (eventName, payload, opts = {}) => {
+// One hook spawn link, threaded with the calling instance's per-instance
+// callbacks via `opts.links` (see the comment above `sessionTitleOf`).
+// `hookLink` is called only through the per-instance `hook` wrappers setup()
+// installs — never call it directly with no links, or title/parent routing
+// silently degrades to the pass-through behavior.
+const hookLink = (eventName, payload, opts = {}) => {
+  const links = opts.links ?? {};
+  const routeSessionId = links.routeSessionId;
   const spawnRun = { kill: null };
   hookChain = hookChain.then(() =>
     // The WHOLE link body races a timeout — not just the final spawn. A
@@ -618,7 +636,7 @@ const hook = (eventName, payload, opts = {}) => {
         // (the form surface's "global" elicitation owner): resolution may pick
         // the pane by cwd, but the CLI must never record that id as the pane's
         // binding.
-        const resolved = await resolvePaneId(payload?.cwd, payload?.session_id ?? "");
+        const resolved = await resolvePaneId(payload?.cwd, payload?.session_id ?? "", links);
         // A committed resolution is about to write this session's binding on
         // the pane: cached resolutions captured before that write are stale
         // for every other session that resolved to the same pane — two
@@ -664,6 +682,20 @@ export default {
   id: "tmux-agent-sidebar",
   async setup(ctx) {
     const cwd = sessionIdOf(ctx?.location?.directory);
+
+    // Per-instance link callbacks (audit 2026-11-28 B-11). Every `hook`
+    // call inside this setup body goes through the local wrapper below,
+    // which stamps the instance's own { resolveSessionTitle,
+    // routeSessionId } onto the spawn. Storing those two in module-level
+    // slots instead made the newest setup() overwrite every earlier
+    // instance's view in the shared daemon — Project B's callbacks
+    // hijacked Instance A's title lookups and parent routing, and closing
+    // B left A calling a disposed `ctxB.session.get`. Assigned once the
+    // real callbacks are defined further down; until then the wrapper
+    // behaves like the pre-gating pass-through (no routing, no titles).
+    let instanceLinks = null;
+    const hook = (eventName, payload, opts = {}) =>
+      hookLink(eventName, payload, { ...opts, links: instanceLinks });
 
     // OpenCode runs every `task` subagent in a child session (its own
     // sessionID, `parentID` pointing at the main session) whose bus events
@@ -821,24 +853,29 @@ export default {
     // Served from the sessionProjects cache (session.created + renames via
     // session.renamed / session.updated) with a one-time session.get
     // fallback, so repeated resolutions never re-query.
-    resolveSessionTitle = async (session_id) => {
+    const resolveSessionTitle = async (session_id) => {
       if (session_id === "") return "";
       const info = await lookupSessionInfo(session_id);
       return info?.title ?? "";
     };
 
-    // Child sessions route under their parent's id in forwarded hook
-    // payloads (see routeSessionId at module scope). A never-seen session
-    // (the daemon restarted mid-turn and its session.created was missed)
-    // resolves parentage once via the server; lookupSessionInfo caches the
-    // answer either way.
-    routeSessionId = async (session_id) => {
+    // Child sessions route under their root main session's id in forwarded
+    // hook payloads (see the instance-links comment above). A never-seen
+    // session (the daemon restarted mid-turn and its session.created was
+    // missed) resolves parentage once via the server; lookupSessionInfo
+    // caches the answer either way. The walk goes all the way to the root
+    // main (rootMainOf), not just one hop: a grandchild subagent (a task
+    // tool run inside a background subagent) routed to its direct parent —
+    // another child — would still rebind the pane under a non-main id and
+    // wipe the title on every flip.
+    const routeSessionId = async (session_id) => {
       const knownParent = parents.get(session_id);
-      if (knownParent) return knownParent;
+      if (knownParent) return rootMainOf(knownParent);
       if (mainSessions.has(session_id)) return session_id;
       const info = await lookupSessionInfo(session_id);
-      return info?.parentID || session_id;
+      return info?.parentID ? rootMainOf(info.parentID) : session_id;
     };
+    instanceLinks = { resolveSessionTitle, routeSessionId };
 
     // The bus is server-global: every session ever created on the daemon
     // (other projects included) reaches this instance, and nothing ever
@@ -1279,7 +1316,12 @@ export default {
               // the row.
               case "session.renamed":
               case "session.updated": {
-                if (!isMainSession(session_id)) {
+                // Ownership gate like every other bus branch: while no
+                // main session is known yet (right after daemon start)
+                // everything passes `isMainSession`, and a foreign
+                // project's rename would otherwise forward with this
+                // instance's cwd and stamp onto an unbound pane.
+                if (!(await knownSessionBelongs(session_id)) || !isMainSession(session_id)) {
                   continue;
                 }
                 const title =
@@ -1491,26 +1533,39 @@ export default {
               // synthetic-resume signal the `busy` branch uses for retry
               // recovery. The activity-log handler keeps a pending-action wait
               // sticky, so a concurrent tool's result cannot clear it; this
-              // reply is what resumes the pane. A `"global"` form reply is not
-              // a real session's: flagged unbind like its ask above.
+              // reply is what resumes the pane. 2.1.x form replies nest the
+              // owner under `data.form` — including the non-session `"global"`
+              // elicitation sentinel and ownerless forms — while the legacy
+              // permission/question replies carry a flat sessionID. An empty
+              // or `"global"` owner is not a real session: resolution may
+              // still pick the pane by cwd, but the spawn is flagged unbind
+              // so the CLI never records it as the pane's binding (recording
+              // it used to make sync_pane_location unset the pane's
+              // session id and title entirely).
               case "permission.replied":
               case "question.replied":
               case "question.rejected":
               case "form.replied":
-              case "form.cancelled":
-                if (!(await knownSessionBelongs(session_id))) {
+              case "form.cancelled": {
+                const form =
+                  data.form && typeof data.form === "object" ? data.form : null;
+                const reply_session = sessionIdOf(
+                  form?.sessionID ?? data.sessionID,
+                );
+                if (!(await knownSessionBelongs(reply_session))) {
                   continue;
                 }
-                if (!isMainSession(session_id) && !turnActiveFor(session_id)) {
+                if (!isMainSession(reply_session) && !turnActiveFor(reply_session)) {
                   continue;
                 }
-                touchTurn(session_id);
+                touchTurn(reply_session);
                 hook(
                   "user-prompt-submit",
-                  { cwd, session_id, prompt: "" },
-                  { unbind: session_id === "global" },
+                  { cwd, session_id: reply_session, prompt: "" },
+                  { unbind: reply_session === "" || reply_session === "global" },
                 );
                 continue;
+              }
             }
           } catch {}
         }

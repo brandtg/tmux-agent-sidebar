@@ -220,6 +220,7 @@ impl EventAdapter for HermesAdapter {
             }
             "session-end" => Some(AgentEvent::SessionEnd {
                 end_reason: extra_str(input, "reason").into(),
+                agent_id: None,
                 session_id: optional_str(input, "session_id"),
             }),
             "subagent-start" => {
@@ -490,6 +491,7 @@ mod tests {
             event,
             AgentEvent::SessionEnd {
                 end_reason: "quit".into(),
+                agent_id: None,
                 session_id: Some("sess_h1".into()),
             }
         );

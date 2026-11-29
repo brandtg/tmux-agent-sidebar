@@ -1005,6 +1005,12 @@ const EXPECTED_FULL_OUTPUT: &str = r#"{
           "trigger": "Stop"
         },
         {
+          "command": "bash /fake/hook.sh codex tool-start",
+          "event": "tool-start",
+          "matcher": null,
+          "trigger": "PreToolUse"
+        },
+        {
           "command": "bash /fake/hook.sh codex activity-log",
           "event": "activity-log",
           "matcher": null,
@@ -1018,6 +1024,17 @@ const EXPECTED_FULL_OUTPUT: &str = r#"{
               "hooks": [
                 {
                   "command": "bash /fake/hook.sh codex activity-log",
+                  "type": "command"
+                }
+              ],
+              "matcher": ""
+            }
+          ],
+          "PreToolUse": [
+            {
+              "hooks": [
+                {
+                  "command": "bash /fake/hook.sh codex tool-start",
                   "type": "command"
                 }
               ],

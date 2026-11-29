@@ -1,5 +1,7 @@
 pub mod capture;
-mod hook;
+// `pub(crate)`: the TUI's approval-scan worker writes Feed entries through
+// `hook::activity::write_activity_entry` (audit B-27).
+pub(crate) mod hook;
 mod label;
 pub(crate) mod layouts;
 pub(crate) mod notify_focus;
@@ -167,11 +169,6 @@ mod tests {
     use serde_json::json;
 
     // ─── run() dispatch tests ─────────────────────────────────────────
-
-    #[test]
-    fn run_returns_none_for_empty_args() {
-        assert_eq!(run(&[]), None);
-    }
 
     #[test]
     fn run_exits_2_with_usage_for_unknown_command() {

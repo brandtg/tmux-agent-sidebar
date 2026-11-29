@@ -19,8 +19,13 @@ unicode-width = "=0.2.2"
 libc = "=0.2.189"
 indexmap = "=2.14.2"
 serde_json = "=1.0.151"
-arboard = { version = "=3.6.1", default-features = false }
 vte = "=0.15.0"
+
+# Only compiled off Linux (see copy_via_os_clipboard in src/clipboard.rs):
+# declaring it target-specific keeps `cargo check`/clippy from warning about
+# an unused dependency on Linux builds.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+arboard = { version = "=3.6.1", default-features = false }
 
 [dev-dependencies]
 indoc = "=2.0.7"
