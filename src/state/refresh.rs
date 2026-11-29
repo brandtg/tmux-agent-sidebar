@@ -1155,12 +1155,38 @@ pub(crate) fn clear_dead_bg_shells(
                 if alive {
                     continue;
                 }
-                tmux::unset_pane_option(&pane.pane_id, tmux::PANE_BG_CMD);
-                tmux::unset_pane_option(&pane.pane_id, tmux::PANE_BG_PID);
-                if pane.status == PaneStatus::Background {
-                    tmux::set_pane_option(&pane.pane_id, tmux::PANE_STATUS, "idle");
+                let mut writes = vec![
+                    tmux::PaneOptionWrite::Unset {
+                        key: tmux::PANE_BG_CMD,
+                    },
+                    tmux::PaneOptionWrite::Unset {
+                        key: tmux::PANE_BG_PID,
+                    },
+                ];
+                // Re-read the live status before downgrading to idle: the
+                // snapshot is one tick old, so a new turn or approval wait
+                // may have started since the listing ran. Also clear the
+                // run clock and wait reason so an idle pane does not keep
+                // ticking forever after its background shell exits.
+                let should_downgrade = pane.status == PaneStatus::Background
+                    && tmux::get_pane_options(&pane.pane_id, &[tmux::PANE_STATUS])
+                        .is_some_and(|vals| vals[0] == "background");
+                if should_downgrade {
+                    writes.push(tmux::PaneOptionWrite::Set {
+                        key: tmux::PANE_STATUS,
+                        value: "idle",
+                    });
+                    writes.push(tmux::PaneOptionWrite::Unset {
+                        key: tmux::PANE_STARTED_AT,
+                    });
+                    writes.push(tmux::PaneOptionWrite::Unset {
+                        key: tmux::PANE_WAIT_REASON,
+                    });
                     pane.status = PaneStatus::Idle;
+                    pane.started_at = None;
+                    pane.wait_reason.clear();
                 }
+                tmux::apply_pane_options(&pane.pane_id, &writes);
                 pane.bg_shell_cmd = None;
                 pane.bg_shell_pid = None;
             }
@@ -1877,6 +1903,65 @@ mod tests {
         assert_eq!(
             sessions[0].windows[0].panes[0].bg_shell_cmd.as_deref(),
             Some("opencode run"),
+        );
+    }
+
+    #[test]
+    fn clear_dead_bg_shells_clears_started_at_when_downgrading_to_idle() {
+        let _guard = tmux::test_mock::install();
+        let pane_id = "%BG_CLOCK_CLEAR";
+        tmux::test_mock::set(pane_id, tmux::PANE_BG_CMD, "sleep 300");
+        tmux::test_mock::set(pane_id, tmux::PANE_STATUS, "background");
+        tmux::test_mock::set(pane_id, tmux::PANE_STARTED_AT, "1700000000");
+
+        let mut p = pane_with_bg(pane_id, "sleep 300", PaneStatus::Background);
+        p.started_at = Some(1_700_000_000);
+        let mut sessions = test_session(vec![p]);
+        let snapshot = process_snapshot("100 1 zsh /bin/zsh\n");
+
+        clear_dead_bg_shells(&mut sessions, &snapshot);
+
+        let pane = &sessions[0].windows[0].panes[0];
+        assert_eq!(pane.status, PaneStatus::Idle);
+        assert_eq!(
+            pane.started_at, None,
+            "in-memory started_at must clear when downgrading to idle",
+        );
+        assert!(
+            !tmux::test_mock::contains(pane_id, tmux::PANE_STARTED_AT),
+            "@pane_started_at must be unset so the elapsed clock stops ticking on idle",
+        );
+    }
+
+    #[test]
+    fn clear_dead_bg_shells_does_not_clobber_racing_live_status() {
+        // Snapshot saw `background`, but before this sweep ran a new turn
+        // started and flipped live `@pane_status` to `running` with a fresh
+        // `@pane_started_at`. The sweep must clear the dead bg marker
+        // without downgrading the live status or clearing the new clock.
+        let _guard = tmux::test_mock::install();
+        let pane_id = "%BG_RACE";
+        tmux::test_mock::set(pane_id, tmux::PANE_BG_CMD, "sleep 300");
+        tmux::test_mock::set(pane_id, tmux::PANE_STATUS, "running");
+        tmux::test_mock::set(pane_id, tmux::PANE_STARTED_AT, "1700000999");
+
+        let mut p = pane_with_bg(pane_id, "sleep 300", PaneStatus::Background);
+        p.started_at = Some(1_700_000_000);
+        let mut sessions = test_session(vec![p]);
+        let snapshot = process_snapshot("100 1 zsh /bin/zsh\n");
+
+        clear_dead_bg_shells(&mut sessions, &snapshot);
+
+        assert!(!tmux::test_mock::contains(pane_id, tmux::PANE_BG_CMD));
+        assert_eq!(
+            tmux::test_mock::get(pane_id, tmux::PANE_STATUS).as_deref(),
+            Some("running"),
+            "live status updated after the snapshot must not be clobbered to idle",
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane_id, tmux::PANE_STARTED_AT).as_deref(),
+            Some("1700000999"),
+            "live @pane_started_at must remain intact when downgrade is skipped",
         );
     }
 

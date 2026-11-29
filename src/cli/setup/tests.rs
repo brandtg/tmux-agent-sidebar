@@ -1305,6 +1305,52 @@ fn hermes_yaml_snippet_quotes_paths_with_spaces() {
     );
 }
 
+#[test]
+fn parse_hermes_yaml_config_round_trips_generated_snippet() {
+    // A real ~/.hermes/config.yaml has other top-level keys before and after
+    // `hooks:`, comments, and paths that may require quoting/escaping.
+    let hook_path = "/path with spaces/hook.sh";
+    let snippet = build_hermes_yaml_snippet(hook_path);
+    let yaml =
+        format!("model: claude-sonnet\n# sidebar hooks\n{snippet}\nhooks_auto_accept: true\n");
+    let parsed = parse_hermes_yaml_config(&yaml);
+    assert!(
+        missing_hooks("hermes", &parsed, hook_path).is_empty(),
+        "generated Hermes YAML snippet must satisfy every required hook: missing = {:?}",
+        missing_hooks("hermes", &parsed, hook_path)
+    );
+}
+
+#[test]
+fn parse_hermes_yaml_config_handles_partial_multiline_and_single_quoted_entries() {
+    let yaml = "\
+model: gpt-5
+hooks: # sidebar
+  on_session_start:
+    - command: 'bash /fake/hook.sh hermes session-start' # inline comment
+  pre_llm_call:
+    -
+      command: bash /fake/hook.sh hermes user-prompt-submit # unquoted
+  post_llm_call:
+    - matcher: \"\"
+      command: \"bash /fake/hook.sh hermes stop\"
+other_key: value
+";
+    let parsed = parse_hermes_yaml_config(yaml);
+    let missing = missing_hooks("hermes", &parsed, FAKE_HOOK);
+    assert!(!missing.contains(&"on_session_start".to_string()));
+    assert!(!missing.contains(&"pre_llm_call".to_string()));
+    assert!(!missing.contains(&"post_llm_call".to_string()));
+    assert!(missing.contains(&"post_tool_call".to_string()));
+    assert!(missing.contains(&"on_session_finalize".to_string()));
+}
+
+#[test]
+fn parse_hermes_yaml_config_without_hooks_block_returns_null() {
+    assert_eq!(parse_hermes_yaml_config("model: claude\n"), Value::Null);
+    assert_eq!(parse_hermes_yaml_config(""), Value::Null);
+}
+
 // ─── antigravity ─────────────────────────────────────────────────────────────
 
 #[test]

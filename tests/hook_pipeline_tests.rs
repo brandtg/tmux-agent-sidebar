@@ -382,6 +382,58 @@ fn hook_sh_routes_paneless_event_via_session_binding() {
 
 #[test]
 #[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
+fn hook_sh_routes_paneless_subagent_start_and_session_end_via_session_binding() {
+    // Regression: `AgentEvent::session_id()` previously omitted `SessionEnd`
+    // and `SubagentStart` carried no `session_id`, so both events dropped when
+    // `$TMUX_PANE` was scrubbed from a continuation fork's environment.
+    let server = ScopedServer::spawn();
+    let plugin = stage_plugin_dir();
+    set_pane_option(&server.pane, "@pane_agent", "claude");
+    set_pane_option(&server.pane, "@pane_session_id", "e2e-fork-end");
+    set_pane_option(&server.pane, "@pane_status", "running");
+
+    let (code, out) = run_hook_paneless(
+        plugin.path(),
+        "claude",
+        "subagent-start",
+        r#"{"session_id":"e2e-fork-end","agent_type":"Explore","agent_id":"sub-7"}"#,
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        pane_option(&server.pane, "@pane_subagents").contains("Explore:sub-7"),
+        "pane-less subagent-start must register on the session-bound pane, got {:?}",
+        pane_option(&server.pane, "@pane_subagents")
+    );
+
+    let (code, out) = run_hook_paneless(
+        plugin.path(),
+        "claude",
+        "subagent-stop",
+        r#"{"session_id":"e2e-fork-end","agent_type":"Explore","agent_id":"sub-7"}"#,
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        pane_option(&server.pane, "@pane_subagents"),
+        "",
+        "pane-less subagent-stop must clear the registered subagent"
+    );
+
+    let (code, out) = run_hook_paneless(
+        plugin.path(),
+        "claude",
+        "session-end",
+        r#"{"session_id":"e2e-fork-end","end_reason":"exit"}"#,
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        pane_option(&server.pane, "@pane_agent"),
+        "",
+        "pane-less session-end must clear the session-bound pane"
+    );
+}
+
+#[test]
+#[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
 fn hook_sh_routes_paneless_subagent_event_without_rebinding() {
     // A subagent host's session id is registered on the parent pane's
     // `@pane_subagents` list. Events from the child must route to the

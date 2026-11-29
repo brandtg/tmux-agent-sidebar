@@ -45,8 +45,9 @@
 //! [`LineEdit`] vocabulary (arrows, home/end, Ctrl-U clear, Ctrl-W kill
 //! word).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::{
@@ -68,6 +69,7 @@ use ratatui::{
 
 use crate::SPINNER_PULSE;
 use crate::line_edit::LineEdit;
+use crate::session;
 use crate::tmux::{self, AgentType, PaneAttention, PaneInfo, PaneStatus};
 use crate::ui::colors::ColorTheme;
 use crate::ui::icons::StatusIcons;
@@ -77,6 +79,12 @@ use crate::ui::text::{display_width, elapsed_label, wrap_text};
 /// quick switcher is a seconds-long interaction; one spawn a second keeps
 /// statuses and the agent set honest without the overview's drive cadence.
 const REFRESH: Duration = Duration::from_millis(1000);
+
+/// How often the background thread re-scans agent session stores
+/// (`~/.claude/sessions/*.json`, Hermes/Antigravity/OpenCode SQLite DBs) for
+/// session titles while the switcher stays open. Matches the sidebar's own
+/// session-poll cadence.
+const SESSION_NAMES_REFRESH: Duration = Duration::from_secs(5);
 
 /// How often the frame redraws between snapshot rebuilds: the tick the
 /// attention pulse and the running spinner step on. Matches the sidebar's
@@ -196,31 +204,56 @@ fn entry_from_info(info: &PaneInfo) -> SwitchEntry {
     }
 }
 
-/// One fresh `list-panes -a` pass, flattened to agent entries in tmux's
-/// own session → window → pane order (recency re-orders it in
-/// [`SwitchState::refresh`]). `None` when the listing spawn failed — the
-/// caller keeps its previous frame.
-fn collect_entries() -> Option<Vec<SwitchEntry>> {
+/// One fresh `list-panes -a` pass, flattened to deduplicated agent panes in
+/// tmux's own session → window → pane order. `None` when the listing spawn
+/// failed — the caller keeps its previous frame.
+fn collect_pane_infos() -> Option<Vec<PaneInfo>> {
     let listing = tmux::fetch_pane_listing()?;
     let process_snapshot = tmux::process_snapshot_for_panes(&listing);
     let snapshot = tmux::build_session_snapshot_with(&listing, "%switch-none", process_snapshot);
-    let mut entries = Vec::new();
+    let mut infos = Vec::new();
     let mut seen = HashSet::new();
-    for session in &snapshot.sessions {
-        for window in &session.windows {
-            for info in &window.panes {
+    for session in snapshot.sessions {
+        for window in session.windows {
+            for info in window.panes {
                 if info.agent == AgentType::Unknown {
                     continue;
                 }
                 // Grouped sessions can surface the same pane twice; the
                 // pane id is the dedup key (same as the overview's grid).
                 if seen.insert(info.pane_id.clone()) {
-                    entries.push(entry_from_info(info));
+                    infos.push(info);
                 }
             }
         }
     }
-    Some(entries)
+    Some(infos)
+}
+
+/// Build [`SwitchEntry`] rows from raw agent panes, overlaying polled session
+/// titles (Claude `/rename`, Hermes, Antigravity, OpenCode DB) onto panes
+/// whose hook-provided `session_name` is empty — matching the sidebar's
+/// `refresh_session_names` precedence.
+fn entries_from_infos(
+    infos: &[PaneInfo],
+    session_names: &HashMap<String, String>,
+) -> Vec<SwitchEntry> {
+    infos
+        .iter()
+        .map(|info| {
+            if info.session_name.is_empty()
+                && let Some(name) = info
+                    .session_id
+                    .as_deref()
+                    .and_then(|sid| session_names.get(sid))
+            {
+                let mut enriched = info.clone();
+                enriched.session_name.clone_from(name);
+                return entry_from_info(&enriched);
+            }
+            entry_from_info(info)
+        })
+        .collect()
 }
 
 // ─── Recency (MRU) memory ────────────────────────────────────────────────────
@@ -957,21 +990,50 @@ fn run_tui() -> io::Result<i32> {
         // be known for the alt-tab flow.
         let current_pane = std::env::var("TMUX_PANE").ok().filter(|p| !p.is_empty());
 
+        // Scan session stores off the UI thread so popup open stays instant
+        // even if a SQLite DB is slow, and titles for Claude/Hermes/
+        // Antigravity/OpenCode land as soon as the probe finishes.
+        let (names_tx, names_rx) = mpsc::channel::<HashMap<String, String>>();
+        std::thread::spawn(move || {
+            loop {
+                if names_tx.send(session::scan_session_names().names).is_err() {
+                    return;
+                }
+                std::thread::sleep(SESSION_NAMES_REFRESH);
+            }
+        });
+        let mut session_names: HashMap<String, String> = HashMap::new();
+        let mut last_infos: Vec<PaneInfo> = Vec::new();
+
         let mut state = SwitchState::new(Vec::new(), load_mru(), current_pane);
-        if let Some(entries) = collect_entries() {
-            state.refresh(entries);
+        if let Some(infos) = collect_pane_infos() {
+            last_infos = infos;
+            while let Ok(names) = names_rx.try_recv() {
+                session_names = names;
+            }
+            state.refresh(entries_from_infos(&last_infos, &session_names));
         }
         let mut last_refresh = Instant::now();
         let started = Instant::now();
 
         loop {
+            let mut names_updated = false;
+            while let Ok(names) = names_rx.try_recv() {
+                session_names = names;
+                names_updated = true;
+            }
             if last_refresh.elapsed() >= REFRESH {
                 // A failed listing keeps the previous frame — one tmux
                 // hiccup must not blank the list mid-query.
-                if let Some(entries) = collect_entries() {
-                    state.refresh(entries);
+                if let Some(infos) = collect_pane_infos() {
+                    last_infos = infos;
+                    state.refresh(entries_from_infos(&last_infos, &session_names));
+                } else if names_updated && !last_infos.is_empty() {
+                    state.refresh(entries_from_infos(&last_infos, &session_names));
                 }
                 last_refresh = Instant::now();
+            } else if names_updated && !last_infos.is_empty() {
+                state.refresh(entries_from_infos(&last_infos, &session_names));
             }
 
             // The pulse rides wall-clock time, so the ramp stays in phase
@@ -1965,5 +2027,38 @@ mod tests {
     #[test]
     fn unknown_argument_exits_2() {
         assert_eq!(cmd_switch(&["--bogus".into()]), 2);
+    }
+
+    #[test]
+    fn entries_from_infos_applies_polled_session_names_and_preserves_hook_titles() {
+        let mut agy = make_info(AgentType::Antigravity, PaneStatus::Running, "%1");
+        agy.session_id = Some("conv-agy-1".into());
+        agy.window_name = "win-agy".into();
+
+        let mut opencode = make_info(AgentType::OpenCode, PaneStatus::Idle, "%2");
+        opencode.session_id = Some("ses-oc-1".into());
+        opencode.session_name = "Hook Title".into();
+
+        let mut unnamed = make_info(AgentType::Claude, PaneStatus::Idle, "%3");
+        unnamed.session_id = Some("sess-missing".into());
+        unnamed.window_name = "fallback-win".into();
+
+        let mut names = HashMap::new();
+        names.insert("conv-agy-1".to_string(), "Audit Antigravity".to_string());
+        names.insert("ses-oc-1".to_string(), "DB Title".to_string());
+
+        let entries = entries_from_infos(&[agy, opencode, unnamed], &names);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].title, "Audit Antigravity");
+        let query: Vec<char> = "audit".chars().collect();
+        assert!(
+            fuzzy_score(&query, &entries[0].haystack).is_some(),
+            "polled title must be indexed in haystack for fuzzy search"
+        );
+        assert_eq!(
+            entries[1].title, "Hook Title",
+            "hook-provided @pane_session_title must outrank polled names"
+        );
+        assert_eq!(entries[2].title, "fallback-win");
     }
 }

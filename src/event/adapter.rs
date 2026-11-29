@@ -344,6 +344,7 @@ mod tests {
             AgentEvent::TaskCreated {
                 task_id,
                 task_subject,
+                ..
             } => {
                 assert_eq!(task_id, "7");
                 assert_eq!(task_subject, "Deploy fix");
@@ -361,6 +362,7 @@ mod tests {
             AgentEvent::TaskCompleted {
                 task_id,
                 task_subject,
+                ..
             } => {
                 assert_eq!(task_id, "7");
                 assert_eq!(task_subject, "Deploy fix");
@@ -383,6 +385,7 @@ mod tests {
                 teammate_name,
                 team_name,
                 idle_reason,
+                ..
             } => {
                 assert_eq!(teammate_name, "reviewer");
                 assert_eq!(team_name, "dev");
