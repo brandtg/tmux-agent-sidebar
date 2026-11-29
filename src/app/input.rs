@@ -78,6 +78,7 @@ pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
             // working indicator animates on its own spinner timer.
             return false;
         }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => state.close_spawn_input(),
             KeyCode::Enter => state.confirm_spawn_input(),
@@ -86,7 +87,12 @@ pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
             KeyCode::Left => state.spawn_input_cycle(-1),
             KeyCode::Right => state.spawn_input_cycle(1),
             KeyCode::Backspace => state.spawn_input_pop_char(),
-            KeyCode::Char(c) => state.spawn_input_push_char(c),
+            // Modifier guard: Ctrl-c/Ctrl-u/Ctrl-w are control chords,
+            // not text — raw mode delivers them as Char + CONTROL and
+            // typing their literal chars into the NAME field was never
+            // the intent (audit B-58; same rule as every other text
+            // input here).
+            KeyCode::Char(c) if !ctrl => state.spawn_input_push_char(c),
             _ => return false,
         }
         return true;
@@ -1063,6 +1069,34 @@ mod tests {
     }
 
     #[test]
+    fn g_and_a_supersede_the_pre_search_cursor() {
+        // Audit B-58: g/G/[/]/a and the chyron click moved the
+        // selection without superseding the pre-search restore point —
+        // a later Esc teleported the cursor back to a row the user had
+        // long walked away from.
+        let mut state = state_with_search_groups();
+        state.search.query = "e".into(); // applied filter, input closed
+        state.search.pre_search_row = Some(0);
+        state.search.pre_search_pane_id = Some("%1".into());
+
+        handle_key_event(key(KeyCode::Char('G')), &mut state);
+        assert_eq!(state.global.selected_pane_row, 2);
+        assert_eq!(
+            state.search.pre_search_row, None,
+            "the jump is the user's newest choice — Esc stays put"
+        );
+
+        // Same for the attention cycle.
+        state.search.pre_search_row = Some(0);
+        state.search.pre_search_pane_id = Some("%1".into());
+        set_pane_attention(&mut state, "%3", PaneAttention::Notification);
+        state.global.selected_pane_row = 0;
+        handle_key_event(key(KeyCode::Char('a')), &mut state);
+        assert_eq!(state.global.selected_pane_row, 2);
+        assert_eq!(state.search.pre_search_row, None);
+    }
+
+    #[test]
     fn q_requests_quit_from_panes_focus() {
         // `q` must tear the TUI down from any non-modal focus: the event
         // loop breaks on `quit_requested`, which closes a popup (via
@@ -1095,6 +1129,37 @@ mod tests {
         assert!(state.is_spawn_input_open());
         if let PopupState::SpawnInput { input, .. } = &state.popup {
             assert_eq!(input, "q");
+        }
+    }
+
+    #[test]
+    fn ctrl_chords_do_not_type_into_spawn_input() {
+        // Audit B-58: the Char arm had no !ctrl guard, so Ctrl-c /
+        // Ctrl-u / Ctrl-w typed their literal characters into NAME.
+        let mut state = state_with_three_panes();
+        state.popup = PopupState::SpawnInput {
+            input: String::new(),
+            target_repo: "repo-a".into(),
+            target_repo_root: "/tmp/repo-a".into(),
+            target_session: "sess-a".into(),
+            kind_idx: 1,
+            agent_idx: 0,
+            field: SpawnField::Name,
+            anchor_y: None,
+            error: None,
+            working: None,
+            area: None,
+        };
+        for chord in ['c', 'u', 'w'] {
+            handle_key_event(ctrl_key(chord), &mut state);
+        }
+        if let PopupState::SpawnInput { input, .. } = &state.popup {
+            assert!(input.is_empty(), "control chords are not text");
+        }
+        // Plain characters still type.
+        handle_key_event(key(KeyCode::Char('x')), &mut state);
+        if let PopupState::SpawnInput { input, .. } = &state.popup {
+            assert_eq!(input, "x");
         }
     }
 

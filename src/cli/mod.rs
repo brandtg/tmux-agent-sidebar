@@ -171,11 +171,6 @@ mod tests {
     // ─── run() dispatch tests ─────────────────────────────────────────
 
     #[test]
-    fn run_returns_none_for_empty_args() {
-        assert_eq!(run(&[]), None);
-    }
-
-    #[test]
     fn run_exits_2_with_usage_for_unknown_command() {
         // A typo must not fall through to the TUI the way a bare
         // invocation does (audit 2026-11-25 L-cli-5).

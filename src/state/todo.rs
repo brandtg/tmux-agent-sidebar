@@ -265,27 +265,64 @@ impl TodoState {
         Some((entry.lines.as_slice(), entry.is_resume))
     }
 
-    /// Re-wrap every visible item into the cache (called at the end of
-    /// the render pass; the height sizing consumes it next frame).
+    /// Re-wrap only the visible items the cache doesn't already hold at
+    /// this width (called at the end of the render pass; the height
+    /// sizing consumes it next frame). Each entry self-validates by text
+    /// equality against `items` and the wrap width, so a clean frame
+    /// wraps nothing — the old unconditional rebuild cloned and
+    /// re-wrapped every visible item at 5 Hz (audit B-33).
     pub(crate) fn fill_wrap_cache(&mut self, text_width: usize, visible: &[usize]) {
-        let entries = visible
-            .iter()
-            .map(|&index| {
+        // Detect misses without cloning any text: entries validate
+        // against `items` in place.
+        let width_changed = self
+            .wrap_cache
+            .as_ref()
+            .is_none_or(|cache| cache.text_width != text_width);
+        let misses: Vec<usize> = if width_changed {
+            visible.to_vec()
+        } else {
+            let cache = self.wrap_cache.as_ref().expect("width matches");
+            visible
+                .iter()
+                .copied()
+                .filter(|&index| {
+                    cache
+                        .entries
+                        .iter()
+                        .find(|entry| entry.index == index)
+                        .is_none_or(|entry| entry.text != self.items[index].text)
+                })
+                .collect()
+        };
+        if width_changed {
+            self.wrap_cache = Some(TodoWrapCache {
+                text_width,
+                entries: Vec::new(),
+            });
+        }
+        if let Some(cache) = self.wrap_cache.as_mut() {
+            for index in misses {
                 let text = self.items[index].text.clone();
-                let lines = crate::ui::text::wrap_flow(&text, text_width, text_width);
                 let is_resume = crate::park::recognize_resume(&text).is_some();
-                TodoWrapEntry {
-                    index,
-                    text,
-                    lines,
-                    is_resume,
+                let lines = crate::ui::text::wrap_flow(&text, text_width, text_width);
+                match cache.entries.iter_mut().find(|entry| entry.index == index) {
+                    Some(entry) => {
+                        entry.is_resume = is_resume;
+                        entry.lines = lines;
+                        entry.text = text;
+                    }
+                    None => cache.entries.push(TodoWrapEntry {
+                        index,
+                        text,
+                        lines,
+                        is_resume,
+                    }),
                 }
-            })
-            .collect();
-        self.wrap_cache = Some(TodoWrapCache {
-            text_width,
-            entries,
-        });
+            }
+            // Membership change: entries for items that left the visible
+            // subset are dead weight.
+            cache.entries.retain(|entry| visible.contains(&entry.index));
+        }
     }
 
     /// The edited buffer's cached wrap when the key matches; `None`
@@ -354,6 +391,20 @@ impl TodoState {
             .copied()
             .find(|&index| index >= self.selected)
             .unwrap_or_else(|| *visible.last().expect("visible is non-empty"));
+    }
+
+    /// The selected index when it points at an item the panel actually
+    /// shows: `None` on an empty view (or a selection left pointing at a
+    /// completed item the collapsed view hides). Every selected-item
+    /// mutation gates on this — indexing `items[self.selected]` directly
+    /// let `x`/`d`/`Space`/`y`/`r` silently delete, toggle, yank, or
+    /// launch hidden completed items on a visually empty panel (audit
+    /// B-20).
+    pub fn selected_visible_index(&self, hide_completed: bool) -> Option<usize> {
+        let selected = self.selected;
+        self.visible_indices(hide_completed)
+            .into_iter()
+            .find(|index| *index == selected)
     }
 
     /// Move the selection by `delta` visible items. Returns whether it
@@ -923,8 +974,13 @@ impl AppState {
     }
 
     pub fn move_todo_selection(&mut self, delta: isize) -> bool {
-        self.todos
-            .move_selection(delta, self.global.todo_hide_completed)
+        let moved = self
+            .todos
+            .move_selection(delta, self.global.todo_hide_completed);
+        if moved {
+            self.scrolls.todos.follow_selection = true;
+        }
+        moved
     }
 
     /// Move the selected item one position up or down within the open
@@ -934,6 +990,9 @@ impl AppState {
         match self.todos.move_item(self.todos.selected, delta) {
             Some(new_index) => {
                 self.todos.selected = new_index;
+                // A selection move: re-arm the render's auto-scroll
+                // (audit B-17).
+                self.scrolls.todos.follow_selection = true;
                 true
             }
             None => {
@@ -963,6 +1022,7 @@ impl AppState {
         self.todos.selected = first;
         self.todos.adding = None;
         self.todos.editing = None;
+        self.scrolls.todos.follow_selection = true;
         self.focus_state.focus = Focus::Todos;
         true
     }
@@ -981,12 +1041,25 @@ impl AppState {
 
     pub fn page_todo_selection(&mut self, direction: isize) -> bool {
         let page = self.scrolls.todos.visible_height.max(1) as isize;
-        self.todos
-            .move_selection(direction * page, self.global.todo_hide_completed)
+        let moved = self
+            .todos
+            .move_selection(direction * page, self.global.todo_hide_completed);
+        if moved {
+            self.scrolls.todos.follow_selection = true;
+        }
+        moved
     }
 
     pub fn toggle_todo_selected(&mut self) {
-        let index = self.todos.selected;
+        // Gate on the visible subset: with hide_completed collapsed the
+        // completed block, a stale selection must not resurrect hidden
+        // items (audit B-20).
+        let Some(index) = self
+            .todos
+            .selected_visible_index(self.global.todo_hide_completed)
+        else {
+            return;
+        };
         self.todos.toggle(index, self.global.todo_hide_completed);
     }
 
@@ -995,22 +1068,30 @@ impl AppState {
     /// Ctrl-z). The deletion stays undoable for the lifetime of the
     /// process.
     pub fn delete_todo_selected(&mut self) {
-        let index = self.todos.selected;
+        // Same visible-subset gate as the toggle (audit B-20).
+        let Some(index) = self
+            .todos
+            .selected_visible_index(self.global.todo_hide_completed)
+        else {
+            return;
+        };
         self.todos.delete(index, self.global.todo_hide_completed);
     }
 
     /// Copy the selected item's text (checkbox stripped — items never
     /// carry it) to the clipboard. A no-op with no selection (empty
-    /// list, or a stale index after an external edit): nothing to copy,
-    /// no feedback. A successful copy flashes `copied`; every sink
-    /// failing stays silent, matching the notices popup's copy policy.
+    /// list, a stale index after an external edit, or a hidden completed
+    /// item — audit B-20): nothing to copy, no feedback. A successful
+    /// copy flashes `copied`; every sink failing stays silent, matching
+    /// the notices popup's copy policy.
     pub fn yank_todo_selected(&mut self) -> bool {
-        let Some(text) = self
+        let Some(index) = self
             .todos
-            .items
-            .get(self.todos.selected)
-            .map(|item| item.text.clone())
+            .selected_visible_index(self.global.todo_hide_completed)
         else {
+            return false;
+        };
+        let Some(text) = self.todos.items.get(index).map(|item| item.text.clone()) else {
             return false;
         };
         self.record_todo_yank(crate::clipboard::copy_to_clipboard(&text))
@@ -1042,7 +1123,15 @@ impl AppState {
         if self.todos.resume_in_flight {
             return;
         }
-        let Some(item) = self.todos.items.get(self.todos.selected) else {
+        // Hidden completed items are not launchable either — same gate
+        // as the other selected-item mutations (audit B-20).
+        let Some(index) = self
+            .todos
+            .selected_visible_index(self.global.todo_hide_completed)
+        else {
+            return;
+        };
+        let Some(item) = self.todos.items.get(index) else {
             return;
         };
         let text = item.text.clone();
@@ -1135,7 +1224,10 @@ impl AppState {
             TodosUndo::NoStash => false,
             TodosUndo::Stale => {
                 self.set_flash_error("undo cleared — the list changed elsewhere");
-                false
+                // The flash must render now: returning false deferred
+                // the redraw to the next tick, leaving the dead key
+                // looking live for up to 200ms (audit B-58).
+                true
             }
         }
     }
@@ -1182,13 +1274,18 @@ impl AppState {
     }
 
     /// Enter in the panel — Google's Return: the selected task opens for
-    /// editing; with no task under the selection (empty list, or a stale
-    /// index after an external edit) it starts a new one instead.
+    /// editing; with nothing under the selection (empty list, a stale
+    /// index after an external edit, or a completed item the collapsed
+    /// view hides — audit B-20) it starts a new one instead.
     pub fn todo_enter(&mut self) {
-        if self.todos.selected >= self.todos.items.len() {
-            self.begin_todo_add();
-        } else {
+        if self
+            .todos
+            .selected_visible_index(self.global.todo_hide_completed)
+            .is_some()
+        {
             self.begin_todo_edit();
+        } else {
+            self.begin_todo_add();
         }
     }
 
@@ -1297,6 +1394,7 @@ impl AppState {
             return;
         };
         self.todos.selected = target;
+        self.scrolls.todos.follow_selection = true;
         self.begin_todo_edit();
     }
 
@@ -2963,7 +3061,9 @@ mod tests {
         })
         .unwrap();
 
-        assert!(!state.undo_todo_last(), "the restore is refused");
+        // The refusal still requests a redraw — the flash error must
+        // render immediately, not on the next tick (audit B-58).
+        assert!(state.undo_todo_last(), "the restore is refused but redraws");
 
         assert_eq!(
             state
@@ -2992,6 +3092,78 @@ mod tests {
         assert!(state.move_todo_selection(1));
         assert_eq!(state.todos.selected, 2);
         assert!(!state.move_todo_selection(1), "clamped at the end");
+    }
+
+    #[test]
+    fn hidden_completed_items_are_not_mutated_by_selected_item_keys() {
+        // Audit B-20: with hide_completed collapsing the completed
+        // block, a selection left pointing at a completed item let
+        // x/d delete, Space toggle, y yank, and r launch hidden items
+        // on a panel that renders empty.
+        let mut state = state_with(vec![item("open task", false), item("done task", true)]);
+        state.global.todo_hide_completed = true;
+        state.todos.selected = 1; // the completed item — hidden
+
+        assert_eq!(
+            state.todos.selected_visible_index(true),
+            None,
+            "the selection points at a hidden item"
+        );
+
+        state.delete_todo_selected();
+        assert_eq!(
+            state
+                .todos
+                .items
+                .iter()
+                .map(|i| i.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["open task", "done task"],
+            "delete must not touch the hidden item"
+        );
+
+        state.toggle_todo_selected();
+        assert!(
+            state.todos.items[1].done,
+            "toggle must not resurrect the hidden item"
+        );
+
+        assert!(
+            !state.yank_todo_selected(),
+            "a hidden item has nothing to copy"
+        );
+        state.resume_todo_selected();
+        assert!(
+            !state.todos.resume_in_flight,
+            "a hidden item never launches"
+        );
+        assert!(
+            state.todos.error.is_none(),
+            "the gated keys stay silent — no failed-launch flash"
+        );
+
+        // Enter falls through to the add line instead of opening the
+        // hidden item in the editor.
+        state.todo_enter();
+        assert!(state.todos.editing.is_none(), "no editor on a hidden item");
+        assert!(state.todos.adding.is_some(), "Enter opens the add line");
+    }
+
+    #[test]
+    fn shown_completed_items_still_mutate_when_the_block_is_expanded() {
+        // The gate is about visibility, not doneness: with the
+        // completed block expanded the same keys act normally.
+        let mut state = state_with(vec![item("done task", true)]);
+        state.global.todo_hide_completed = false;
+        state.todos.selected = 0;
+        assert_eq!(state.todos.selected_visible_index(false), Some(0));
+
+        state.toggle_todo_selected();
+        assert!(
+            !state.todos.items[0].done,
+            "the shown item toggles back open"
+        );
+        assert_eq!(state.todos.selected_visible_index(false), Some(0));
     }
 
     #[test]

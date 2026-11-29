@@ -75,7 +75,6 @@ pub(super) fn render_pane_lines_with_ports(
         inner_width: width.saturating_sub(2),
         theme,
         bg,
-        active,
     };
     let plain_ctx = RowCtx {
         marker_char: " ",
@@ -83,7 +82,6 @@ pub(super) fn render_pane_lines_with_ports(
         inner_width: width.saturating_sub(2),
         theme,
         bg: None,
-        active,
     };
 
     let mut out: Vec<Line<'static>> = Vec::with_capacity(8);
@@ -161,7 +159,6 @@ pub(super) fn compact_row(
         inner_width: width.saturating_sub(2),
         theme,
         bg,
-        active,
     };
 
     let (icon, pulse_color) = running_icon_for(&pane.status, spinner_frame, icons);
@@ -378,7 +375,6 @@ pub(super) fn window_row(
         inner_width: width.saturating_sub(2),
         theme,
         bg,
-        active,
     };
 
     // Triangle family: hollow = idle, solid magenta = busy, solid pulsing
@@ -623,14 +619,13 @@ mod tests {
             .collect()
     }
 
-    fn test_ctx<'a>(theme: &'a ColorTheme, inner_width: usize, active: bool) -> RowCtx<'a> {
+    fn test_ctx<'a>(theme: &'a ColorTheme, inner_width: usize) -> RowCtx<'a> {
         RowCtx {
             marker_char: " ",
             marker_style: Style::default(),
             inner_width,
             theme,
             bg: None,
-            active,
         }
     }
 
@@ -1300,7 +1295,7 @@ mod tests {
     #[test]
     fn branch_ports_row_renders_port_only_without_branch() {
         let theme = ColorTheme::default();
-        let ctx = test_ctx(&theme, 40, false);
+        let ctx = test_ctx(&theme, 40);
         let ports = vec![3000];
         let line = branch_ports_row(&PaneGitInfo::default(), Some(&ports), false, &ctx)
             .expect("should render port line");
@@ -1310,7 +1305,7 @@ mod tests {
     #[test]
     fn branch_ports_row_renders_plus_marker_for_non_spawned_worktree() {
         let theme = ColorTheme::default();
-        let ctx = test_ctx(&theme, 40, false);
+        let ctx = test_ctx(&theme, 40);
         let git = PaneGitInfo {
             repo_root: Some("/r".into()),
             branch: Some("feat/x".into()),
@@ -1327,7 +1322,7 @@ mod tests {
     fn branch_ports_row_pins_trailing_x_to_right_edge_for_sidebar_spawned_worktree() {
         let theme = ColorTheme::default();
         let inner_width = 40usize;
-        let ctx = test_ctx(&theme, inner_width, false);
+        let ctx = test_ctx(&theme, inner_width);
         let git = PaneGitInfo {
             repo_root: Some("/r".into()),
             branch: Some("feat/x".into()),
@@ -1388,7 +1383,7 @@ mod tests {
         // `×` must still render at the right edge — the action
         // affordance cannot be the thing that gets clipped.
         let inner_width = 18usize;
-        let ctx = test_ctx(&theme, inner_width, false);
+        let ctx = test_ctx(&theme, inner_width);
         let git = PaneGitInfo {
             repo_root: Some("/r".into()),
             branch: Some("feature/really-long-branch-name".into()),
@@ -1426,7 +1421,7 @@ mod tests {
         // the rendered `×`. Verify the two agree by counting the `×`
         // position in the rendered text and comparing to the helper.
         let theme = ColorTheme::default();
-        let ctx = test_ctx(&theme, 40, false);
+        let ctx = test_ctx(&theme, 40);
         let git = PaneGitInfo {
             repo_root: Some("/r".into()),
             branch: Some("feat/abc".into()),
@@ -1498,7 +1493,7 @@ mod tests {
         // ports stacked just to its left.
         let theme = ColorTheme::default();
         let inner_width = 40usize;
-        let ctx = test_ctx(&theme, inner_width, false);
+        let ctx = test_ctx(&theme, inner_width);
         let git = PaneGitInfo {
             repo_root: Some("/r".into()),
             branch: Some("feat/abc".into()),
@@ -1523,13 +1518,84 @@ mod tests {
     }
 
     #[test]
+    fn branch_ports_row_truncates_ports_lowest_first_and_keeps_x_pinned() {
+        // Audit B-37: the ports used to render at full width, overflowing
+        // the row and clipping the × off-screen (with its click target
+        // still live over the port digits). They now truncate
+        // lowest-first within the room the × leaves.
+        let theme = ColorTheme::default();
+        let inner_width = 14usize;
+        let ctx = test_ctx(&theme, inner_width);
+        let git = PaneGitInfo {
+            repo_root: Some("/r".into()),
+            branch: Some("feat/x".into()),
+            is_worktree: true,
+            ..Default::default()
+        };
+        let ports = [3000u16, 8080, 9090];
+        let line =
+            branch_ports_row(&git, Some(&ports), true, &ctx).expect("branch row should render");
+        let text = line_text(&line);
+        assert!(
+            text.contains('…'),
+            "the port list truncates with an ellipsis: {text}"
+        );
+        assert!(
+            !text.contains("9090"),
+            "the highest port drops first: {text}"
+        );
+        assert_eq!(
+            rendered_x_col(&text),
+            inner_width + 1,
+            "× still pinned to the right edge"
+        );
+        assert!(
+            display_width(text.trim_end()) <= inner_width + 2,
+            "row fits its budget: {text}"
+        );
+        // The click-target helper agrees with the render.
+        assert_eq!(
+            sidebar_remove_marker_col(&git, Some(&ports), true, ctx.inner_width),
+            Some((inner_width + 1) as u16)
+        );
+    }
+
+    #[test]
+    fn branch_ports_row_suppresses_the_marker_when_the_row_cannot_fit_it() {
+        // Audit B-37's tail: when even the reserved marker does not fit
+        // (an absurd movement cluster on a tiny row), the render drops
+        // the × and the click-target helper drops the target with it.
+        let theme = ColorTheme::default();
+        let ctx = test_ctx(&theme, 10);
+        let git = PaneGitInfo {
+            repo_root: Some("/r".into()),
+            branch: Some("feat/x".into()),
+            is_worktree: true,
+            ahead_behind: Some((usize::MAX, usize::MAX)),
+            dirty_count: usize::MAX,
+            ..Default::default()
+        };
+        let line = branch_ports_row(&git, None, true, &ctx).expect("branch row should render");
+        assert!(
+            !line_text(&line).contains('×'),
+            "the marker cannot fit: {}",
+            line_text(&line)
+        );
+        assert_eq!(
+            sidebar_remove_marker_col(&git, None, true, ctx.inner_width),
+            None,
+            "no live click target for a clipped marker"
+        );
+    }
+
+    #[test]
     fn branch_ports_row_keeps_plain_branch_when_sidebar_spawned_but_not_worktree() {
         // Edge case: sidebar_spawned=true but is_worktree=false.
         // `branch_label` does not emit the "+ " prefix, so
         // branch_ports_row must not try to swap anything and the
         // resulting row must stay plain.
         let theme = ColorTheme::default();
-        let ctx = test_ctx(&theme, 40, false);
+        let ctx = test_ctx(&theme, 40);
         let git = PaneGitInfo {
             repo_root: Some("/r".into()),
             branch: Some("main".into()),
@@ -1546,7 +1612,7 @@ mod tests {
     #[test]
     fn wait_reason_row_uses_error_color_when_status_is_error() {
         let theme = ColorTheme::default();
-        let ctx = test_ctx(&theme, 40, false);
+        let ctx = test_ctx(&theme, 40);
         let line = wait_reason_row("permission_prompt", &PaneStatus::Error, &ctx)
             .expect("should render reason line");
         let text_span = line
@@ -1660,7 +1726,7 @@ mod tests {
     #[test]
     fn status_row_default_permission_mode_omits_badge() {
         let theme = ColorTheme::default();
-        let ctx = test_ctx(&theme, 40, false);
+        let ctx = test_ctx(&theme, 40);
         let pane = pane(PermissionMode::Default, PaneStatus::Running, "");
         let line = status_row(&pane, &ctx, &StatusIcons::default(), 0, 0);
         let text = line_text(&line);
@@ -1672,9 +1738,38 @@ mod tests {
     }
 
     #[test]
+    fn status_row_keeps_a_gap_before_the_elapsed_when_the_title_budget_collapses() {
+        // Audit B-62: with a permission badge eating the row and the
+        // title budget at 0, the elapsed sat flush against the badge
+        // (`●  plan12m34s`). The separator column is reserved — the
+        // elapsed truncates one char earlier instead.
+        let theme = ColorTheme::default();
+        let ctx = test_ctx(&theme, 13);
+        let mut pane = pane(PermissionMode::Plan, PaneStatus::Running, "");
+        pane.session_name = "way-too-long-session-name".into();
+        pane.started_at = Some(1);
+        let now = 12 * 60 + 35; // 12m34s of elapsed time
+        let line = status_row(&pane, &ctx, &StatusIcons::default(), 0, now);
+        let text = line_text(&line);
+        // The badge and the elapsed never touch.
+        let badge_end = text.find("plan").unwrap() + 4;
+        let elapsed_start = text
+            .find("12m")
+            .unwrap_or_else(|| panic!("some elapsed shows: {text:?}"));
+        assert!(
+            elapsed_start > badge_end,
+            "badge and elapsed are separated: {text}"
+        );
+        assert!(
+            text[badge_end..elapsed_start].starts_with(' '),
+            "the gap is whitespace: {text}"
+        );
+    }
+
+    #[test]
     fn prompt_rows_indents_continuation_lines() {
         let theme = ColorTheme::default();
-        let ctx = test_ctx(&theme, 20, false);
+        let ctx = test_ctx(&theme, 20);
         let mut p = pane(
             PermissionMode::Default,
             PaneStatus::Running,
@@ -1702,7 +1797,7 @@ mod tests {
         // a long message wraps to the configured cap with the tail
         // ellipsized, and a user setting of 3 restores the taller preview.
         let theme = ColorTheme::default();
-        let ctx = test_ctx(&theme, 20, false);
+        let ctx = test_ctx(&theme, 20);
         let p = pane(
             PermissionMode::Default,
             PaneStatus::Running,

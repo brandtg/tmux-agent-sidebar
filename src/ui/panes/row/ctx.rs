@@ -18,7 +18,6 @@ pub(super) struct RowCtx<'a> {
     pub(super) inner_width: usize,
     pub(super) theme: &'a ColorTheme,
     pub(super) bg: Option<Color>,
-    pub(super) active: bool,
 }
 
 impl RowCtx<'_> {

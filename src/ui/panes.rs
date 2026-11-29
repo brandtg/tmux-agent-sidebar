@@ -582,15 +582,26 @@ pub(super) fn render_repo_popup(frame: &mut Frame, state: &mut AppState, area: R
     // A list longer than the window scrolls todo-style: the last row
     // then carries the `N more ↓` indicator instead of a repo, so every
     // repo stays reachable on a short sidebar (audit 2026-11-25 M-UI-3).
-    let list_rows = if repos.len() > visible_repo_rows {
-        visible_repo_rows.saturating_sub(1)
+    // On a one-row window the list keeps its only row and the indicator
+    // stands down — reserving the row left a blank popup while the keys
+    // and selection kept operating invisibly (audit B-62).
+    let list_rows = if repos.len() > visible_repo_rows && visible_repo_rows > 1 {
+        visible_repo_rows - 1
     } else {
         visible_repo_rows
     };
     // The renderer owns the scroll: clamp it to the list and keep the
     // selection inside the window, so a popup opened on a filtered repo
     // deep in the list lands with the selection visible.
-    let selected = state.repo_popup_selected();
+    //
+    // The selection is clamped first: `repo_groups` can shrink on a
+    // background snapshot while the popup is open, and an out-of-range
+    // selected used to underflow the `N more ↓` math into a panic (debug)
+    // or `usize::MAX more ↓` garbage (release) — audit B-19.
+    let selected = state
+        .repo_popup_selected()
+        .min(repos.len().saturating_sub(1));
+    state.set_repo_popup_selected(selected);
     let max_scroll = repos.len().saturating_sub(list_rows);
     let mut scroll = state.repo_popup_scroll().min(max_scroll);
     if selected < scroll {
@@ -639,10 +650,14 @@ pub(super) fn render_repo_popup(frame: &mut Frame, state: &mut AppState, area: R
     // The scroll indicator, in the row the list gave up: what the
     // window hides above and below (same convention as the TODO
     // panel's `↑1 · 1 more ↓`). Shown whenever the list overflowed —
-    // including at the bottom, where only the hidden head remains.
-    if list_rows > 0 && repos.len() > visible_repo_rows {
+    // including at the bottom, where only the hidden head remains. On
+    // a one-row window the list kept its row, so there is no reserved
+    // indicator row and it stands down rather than painting over the
+    // popup border (audit B-62).
+    let indicator_row_reserved = usize::from(repo_start) + list_rows < inner.height as usize;
+    if list_rows > 0 && repos.len() > visible_repo_rows && indicator_row_reserved {
         let above = scroll;
-        let below = repos.len() - (scroll + list_rows);
+        let below = repos.len().saturating_sub(scroll + list_rows);
         let indicator = match (above > 0, below > 0) {
             (true, true) => format!(" ↑{above} · {below} more ↓"),
             (true, false) => format!(" ↑{above}"),
@@ -685,12 +700,13 @@ fn render_header_into(frame: &mut Frame, state: &mut AppState, area: Rect) {
         .saturating_sub(button_w)
         .saturating_sub(overview_w);
     state.layout.banner_width = Some(banner_w);
-    if let Some((banner_text, banner_kind)) = state.chyron.visible_banner(state) {
+    if let Some((banner_text, banner_kind, banner_frame)) = state.chyron.visible_banner_at(state) {
         // The banner leaves the overview button's left columns and the
         // menu button's corner free, so both stay visible — and
         // clickable — over it.
         if banner_w > 0
-            && let Some(line) = chyron::render_chyron(state, &banner_text, banner_kind, banner_w)
+            && let Some(line) =
+                chyron::render_chyron(state, &banner_text, banner_kind, banner_frame, banner_w)
         {
             let banner_area = Rect::new(area.x + overview_w, area.y, banner_w, area.height);
             frame.render_widget(Paragraph::new(vec![line]), banner_area);
@@ -722,8 +738,14 @@ fn compute_scroll_offset(state: &mut AppState, total_lines: usize, list_area: Re
     // already clamp the same way.
     state.scrolls.panes.scroll(0);
 
-    // Auto-scroll to keep selected agent visible
-    if state.focus_state.sidebar_focused && state.focus_state.focus == Focus::Panes {
+    // Auto-scroll to keep selected agent visible — only while the
+    // viewport is still following the selection: a wheel scroll handed
+    // the viewport to the user, and re-anchoring here used to snap it
+    // back as soon as the selection reached an edge (audit B-17).
+    if state.scrolls.panes.follow_selection
+        && state.focus_state.sidebar_focused
+        && state.focus_state.focus == Focus::Panes
+    {
         let mut first_line: Option<usize> = None;
         let mut last_line: Option<usize> = None;
         for (i, mapping) in state.layout.line_to_row.iter().enumerate() {

@@ -54,7 +54,17 @@ pub(crate) fn cmd_todo_in(dir: &Path, args: &[String]) -> i32 {
 /// Join the args with spaces (so both quoted and bare multi-word calls
 /// work), trim, and push one open item. Silent on success.
 fn cmd_add(dir: &Path, args: &[String]) -> i32 {
-    let text = args.join(" ").trim().to_string();
+    // The file is line-delimited: an embedded `\n`/`\r` would silently
+    // split one item into two (or swallow the tail) once re-parsed. The
+    // CLI folds them into spaces — a `\r\n` pair into one space — the
+    // TUI's add line cannot receive a raw newline, so only this path
+    // needs the guard (audit B-56).
+    let text = args
+        .join(" ")
+        .replace("\r\n", "\n")
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_string();
     if text.is_empty() {
         eprintln!("error: todo text is empty\n{USAGE}");
         return 2;
@@ -196,6 +206,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(cmd_todo_in(dir.path(), &args(&["add"])), 2);
         assert_eq!(cmd_todo_in(dir.path(), &args(&["add", "   "])), 2);
+    }
+
+    #[test]
+    fn add_normalizes_embedded_newlines_to_spaces() {
+        // Audit B-56: `todos.txt` is line-delimited, so an embedded
+        // `\n`/`\r` in the joined text would inject a second item (or
+        // swallow the file's tail on re-parse). The CLI folds them into
+        // spaces and the item stays one line.
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            cmd_todo_in(
+                dir.path(),
+                &args(&["add", "line one\nline two\r\nline three"])
+            ),
+            0
+        );
+        let items = crate::todo::load_in(dir.path()).unwrap();
+        assert_eq!(items.len(), 1, "one item, not three");
+        assert_eq!(items[0].text, "line one line two line three");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("todos.txt")).unwrap(),
+            "[ ] line one line two line three\n"
+        );
     }
 
     #[test]

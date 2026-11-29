@@ -83,9 +83,11 @@ fn wrap_with_cursor(
 /// tail window — the default, since typing appends at the end — the
 /// window keeps the text's tail exactly like `tail_fit`, with `…`
 /// marking the hidden head. Arrowing left past the window's start
-/// slides the window so it ends at the cursor: the caret stays pinned
-/// at the right edge, with the hidden head marked the same way and the
-/// tail beyond the caret left for the arrow keys to walk back into.
+/// slides the window so it contains the cursor's char: it extends
+/// leftward first (the direction of the walk), then spends the rest of
+/// the row on the text ahead of the caret, and each actually-clipped
+/// side carries its `…` (the old slide dropped the cursor's char and
+/// showed only `…` at Home — audit B-35).
 fn fit_input_window(input: &str, cursor: usize, max_width: usize) -> (String, usize) {
     use unicode_width::UnicodeWidthChar;
     if max_width == 0 {
@@ -97,40 +99,66 @@ fn fit_input_window(input: &str, cursor: usize, max_width: usize) -> (String, us
     if total <= max_width {
         return (input.to_string(), cursor);
     }
-    // One column of the budget goes to the `…` marking the hidden side.
-    let budget = max_width - 1;
-    // The tail window: the widest run of trailing chars that fits.
+    const ELLIPSIS: char = '\u{2026}';
+    let width_of = |from: usize, to: usize| -> usize {
+        chars[from..to].iter().map(|c| c.width().unwrap_or(0)).sum()
+    };
+    // The tail window: the widest run of trailing chars that fits with
+    // one `…` marking the hidden head.
     let mut start = chars.len();
     let mut taken = 0usize;
     for (i, ch) in chars.iter().enumerate().rev() {
         let w = ch.width().unwrap_or(0);
-        if taken + w > budget {
+        if taken + w > max_width - 1 {
             break;
         }
         taken += w;
         start = i;
     }
-    // The `…` shifts every visible char one position right, so the
-    // cursor's index into the window is its text offset plus one.
-    if start <= cursor {
-        let mut visible = String::from("\u{2026}");
+    if cursor >= start {
+        // The cursor rides the tail window: the head is hidden and
+        // marked, and the cursor's index shifts by the marker.
+        let mut visible = String::from(ELLIPSIS);
         visible.extend(chars[start..].iter());
         return (visible, cursor - start + 1);
     }
-    // Slide the window left so it ends at the cursor.
-    let mut end = cursor;
-    let mut taken = 0usize;
-    while end > 0 {
-        let w = chars[end - 1].width().unwrap_or(0);
-        if taken + w > budget {
+    // The cursor walked into the hidden head: build the window around
+    // its char. The head marker is reserved optimistically (a left
+    // walk reaching the string's start un-clips it and frees the
+    // column); the tail marker is reserved whenever text remains past
+    // the window's initial right edge.
+    let mut win_start = cursor;
+    let mut win_end = cursor + 1;
+    let mut taken = width_of(cursor, cursor + 1);
+    let right_reserve = usize::from(win_end < chars.len());
+    while win_start > 0 {
+        let w = chars[win_start - 1].width().unwrap_or(0);
+        if taken + w > max_width.saturating_sub(1 + right_reserve) {
             break;
         }
         taken += w;
-        end -= 1;
+        win_start -= 1;
     }
-    let mut visible = String::from("\u{2026}");
-    visible.extend(chars[end..cursor].iter());
-    (visible, cursor - end + 1)
+    let left_reserve = usize::from(win_start > 0);
+    while win_end < chars.len() {
+        let w = chars[win_end].width().unwrap_or(0);
+        if taken + w > max_width.saturating_sub(left_reserve + right_reserve) {
+            break;
+        }
+        taken += w;
+        win_end += 1;
+    }
+    let mut visible = String::new();
+    if win_start > 0 {
+        visible.push(ELLIPSIS);
+    }
+    visible.extend(chars[win_start..win_end].iter());
+    if win_end < chars.len() {
+        visible.push(ELLIPSIS);
+    }
+    // The cursor covers `chars[cursor]`, shifted by the head marker.
+    let visible_cursor = usize::from(win_start > 0) + (cursor - win_start);
+    (visible, visible_cursor)
 }
 
 /// Rows the panel needs, clamped to what the agent list can spare.
@@ -217,7 +245,12 @@ pub(super) fn render_todo_panel(frame: &mut Frame, state: &mut AppState, area: R
     let hide_completed = state.global.todo_hide_completed;
     let visible = state.todos.visible_indices(hide_completed);
     let selected = state.todos.selected;
-    let panel_focused = state.focus_state.focus == Focus::Todos;
+    // The selection chrome (and the auto-scroll) only read as focused
+    // when the sidebar itself holds the keyboard: a wheel scroll over
+    // an unfocused panel used to re-anchor off the selection anyway
+    // because only `focus` was checked (audit B-17).
+    let panel_focused =
+        state.focus_state.sidebar_focused && state.focus_state.focus == Focus::Todos;
     let theme = &state.theme;
 
     // Accent discipline: the accent is a focused-affordance only. At rest
@@ -490,11 +523,24 @@ pub(super) fn render_todo_panel(frame: &mut Frame, state: &mut AppState, area: R
     state.scrolls.todos.scroll(0);
 
     if visible_height > 0 {
+        // Auto-scroll to keep the selected item visible — only while
+        // the viewport follows the selection (a wheel scroll hands the
+        // viewport to the user; audit B-17). A wrapped item taller
+        // than the viewport cannot satisfy both anchors: the old
+        // two-branch logic alternated top- and bottom-anchoring on
+        // every 200ms redraw, shaking the panel at ~5 Hz (audit
+        // B-18) — it now only re-anchors when the item is completely
+        // off-screen, the same rule `compute_scroll_offset` lives by.
         if panel_focused
+            && state.scrolls.todos.follow_selection
             && let Some((_, start, end)) = ranges.iter().find(|(i, _, _)| *i == selected)
         {
             let offset = state.scrolls.todos.offset;
-            if *start < offset {
+            if end - start + 1 > visible_height {
+                if *end < offset || *start >= offset + visible_height {
+                    state.scrolls.todos.offset = *start;
+                }
+            } else if *start < offset {
                 state.scrolls.todos.offset = *start;
             } else if *end >= offset + visible_height {
                 state.scrolls.todos.offset = (end + 1).saturating_sub(visible_height);
@@ -559,30 +605,35 @@ pub(super) fn render_todo_panel(frame: &mut Frame, state: &mut AppState, area: R
     // covers the marker column of the item's first wrapped line only; a
     // scrolled-away first line (or a continuation line) leaves the whole
     // visible rect as the text target, where a click selects instead of
-    // toggling. Rows are offset one below the pinned header.
-    for (index, start, end) in ranges {
-        let first = start.max(offset);
-        let last = end.min(offset + visible_height.saturating_sub(1));
-        if first > last {
-            continue;
-        }
-        state.layout.todo_row_targets.push(TodoRowTarget {
-            rect: Rect::new(
-                area.x,
-                area.y + 1 + (first - offset) as u16,
-                area.width,
-                (last - first + 1) as u16,
-            ),
-            checkbox_rect: (start >= offset).then(|| {
-                Rect::new(
+    // toggling. Rows are offset one below the pinned header. A
+    // zero-height viewport (header-only panel) renders nothing — pushing
+    // targets at `area.y + 1` registered clicks on a row the panel does
+    // not own (audit B-62).
+    if visible_height > 0 {
+        for (index, start, end) in ranges {
+            let first = start.max(offset);
+            let last = end.min(offset + visible_height - 1);
+            if first > last {
+                continue;
+            }
+            state.layout.todo_row_targets.push(TodoRowTarget {
+                rect: Rect::new(
                     area.x,
-                    area.y + 1 + (start - offset) as u16,
-                    CHECKBOX_WIDTH as u16,
-                    1,
-                )
-            }),
-            index,
-        });
+                    area.y + 1 + (first - offset) as u16,
+                    area.width,
+                    (last - first + 1) as u16,
+                ),
+                checkbox_rect: (start >= offset).then(|| {
+                    Rect::new(
+                        area.x,
+                        area.y + 1 + (start - offset) as u16,
+                        CHECKBOX_WIDTH as u16,
+                        1,
+                    )
+                }),
+                index,
+            });
+        }
     }
 
     if let Some(index) = input_line
@@ -643,6 +694,9 @@ mod tests {
         ];
         state.todos.visible = true;
         state.focus_state.focus = Focus::Todos;
+        // The focused-panel chrome also requires the sidebar to hold the
+        // keyboard (audit B-17) — the fixtures render focused panels.
+        state.focus_state.sidebar_focused = true;
         state
     }
 
@@ -801,6 +855,9 @@ mod tests {
         }];
         state.todos.visible = true;
         state.focus_state.focus = Focus::Todos;
+        // The focused-panel chrome also requires the sidebar to hold the
+        // keyboard (audit B-17) — the fixtures render focused panels.
+        state.focus_state.sidebar_focused = true;
         state.begin_todo_add();
         for c in "hello".chars() {
             state.todo_input_push_char(c);
@@ -818,11 +875,17 @@ mod tests {
     fn add_line_keeps_the_cursor_visible_when_the_input_overflows() {
         // The single add row shows a window of an input wider than the
         // panel: the tail plus `…`, with the end cursor after it. Then
-        // arrowing into the hidden head slides the window so it ends at
-        // the cursor, keeping the caret on screen.
+        // arrowing into the hidden head slides the window so it contains
+        // the cursor's char — extending left first, then filling the row
+        // with the text ahead, each clipped side marked (audit B-35: the
+        // old slide dropped the cursor's char and showed only `…` at
+        // Home).
         let mut state = AppState::new("%99".into());
         state.todos.visible = true;
         state.focus_state.focus = Focus::Todos;
+        // The focused-panel chrome also requires the sidebar to hold the
+        // keyboard (audit B-17) — the fixtures render focused panels.
+        state.focus_state.sidebar_focused = true;
         state.begin_todo_add();
         for c in "the quick brown fox jumps".chars() {
             state.todo_input_push_char(c);
@@ -837,8 +900,46 @@ mod tests {
         let output = render_panel(&mut state, 20, 4);
         insta::assert_snapshot!(output, @"
         ─ □ todos · 0/0─────
-        + …the █
+        + the quick brown …
         ");
+    }
+
+    // ─── fit_input_window ────────────────────────────────────────────
+
+    #[test]
+    fn fit_input_window_tail_window_and_slide() {
+        let input = "the quick brown fox jumps";
+        // End cursor: the tail window, head marked, block cursor after
+        // the text.
+        let (visible, cursor) = fit_input_window(input, 25, 17);
+        assert_eq!(visible, "… brown fox jumps");
+        assert_eq!(cursor, visible.chars().count());
+
+        // Home (audit B-35): the window reaches the string's head — no
+        // head marker — fills the row with the text ahead of the caret,
+        // marks the clipped tail, and the cursor covers the input's
+        // first char instead of showing `…` alone.
+        let (visible, cursor) = fit_input_window(input, 0, 17);
+        assert_eq!(visible, "the quick brown …");
+        assert_eq!(cursor, 0);
+        assert_eq!(visible.chars().nth(cursor), Some('t'));
+
+        // Mid-string, close to the head: the left run still fits, so
+        // only the tail is clipped.
+        let (visible, cursor) = fit_input_window(input, 4, 17);
+        assert_eq!(visible, "the quick brown …");
+        assert_eq!(visible.chars().nth(cursor), Some('q'));
+
+        // Deep in a longer string: both sides clipped, the cursor's
+        // char inside the window, the row exactly filled.
+        let long = "aaa bbb ccc ddd eee fff ggg hhh iii jjj";
+        let (visible, cursor) = fit_input_window(long, 20, 17);
+        assert!(
+            visible.starts_with('…') && visible.ends_with('…'),
+            "both sides clipped: {visible:?}"
+        );
+        assert_eq!(visible.chars().nth(cursor), Some('f'));
+        assert_eq!(display_width(&visible), 17);
     }
 
     #[test]
@@ -943,6 +1044,9 @@ mod tests {
         let mut state = AppState::new("%99".into());
         state.todos.visible = true;
         state.focus_state.focus = Focus::Todos;
+        // The focused-panel chrome also requires the sidebar to hold the
+        // keyboard (audit B-17) — the fixtures render focused panels.
+        state.focus_state.sidebar_focused = true;
         let output = render_panel(&mut state, 40, 4);
         insta::assert_snapshot!(output, @"─ □ todos · 0/0─────────────────────────");
     }
@@ -957,6 +1061,9 @@ mod tests {
         state.todos.visible = true;
         state.global.todo_hide_completed = true;
         state.focus_state.focus = Focus::Todos;
+        // The focused-panel chrome also requires the sidebar to hold the
+        // keyboard (audit B-17) — the fixtures render focused panels.
+        state.focus_state.sidebar_focused = true;
         let output = render_panel(&mut state, 40, 4);
         insta::assert_snapshot!(output, @"─ □ todos · 0/1─────────────────────────");
     }
@@ -983,6 +1090,9 @@ mod tests {
         ];
         state.todos.visible = true;
         state.focus_state.focus = Focus::Todos;
+        // The focused-panel chrome also requires the sidebar to hold the
+        // keyboard (audit B-17) — the fixtures render focused panels.
+        state.focus_state.sidebar_focused = true;
         state.todos.selected = 1;
         let output = render_panel(&mut state, 72, 8);
         insta::assert_snapshot!(output, @"
@@ -1009,6 +1119,9 @@ mod tests {
         }];
         state.todos.visible = true;
         state.focus_state.focus = Focus::Todos;
+        // The focused-panel chrome also requires the sidebar to hold the
+        // keyboard (audit B-17) — the fixtures render focused panels.
+        state.focus_state.sidebar_focused = true;
         state.todos.selected = 0;
         let output = render_panel_styled(&mut state, 40, 6);
         insta::assert_snapshot!(output, @"

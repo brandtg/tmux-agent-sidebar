@@ -210,9 +210,6 @@ fn claude_settings_has_residual_hooks_at(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     // ─── EMBEDDED_PLUGIN_FILES shape ─────────────────────────────────
     //
@@ -284,20 +281,52 @@ mod tests {
         );
     }
 
-    fn unique_dir(label: &str) -> PathBuf {
-        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("tmux-as-plugin-state-{label}-{id}"));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    /// A temp fixture path backed by a [`tempfile::TempDir`] that removes
+    /// itself on drop. Deref-coerces to `&Path` so the old `PathBuf`
+    /// call sites keep working unchanged (audit B-64: the previous
+    /// `std::env::temp_dir` helpers leaked a file or directory into
+    /// `/tmp` on every test run).
+    struct TempPath {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
     }
 
-    fn unique_registry(label: &str) -> PathBuf {
-        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path =
-            std::env::temp_dir().join(format!("tmux-as-installed-plugins-{label}-{id}.json"));
-        let _ = fs::remove_file(&path);
-        path
+    impl TempPath {
+        /// A uniquely named file inside a fresh temp dir.
+        fn file(name: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            Self { _dir: dir, path }
+        }
+
+        /// The temp dir itself, as the fixture root.
+        fn dir() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_path_buf();
+            Self { _dir: dir, path }
+        }
+    }
+
+    impl std::ops::Deref for TempPath {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TempPath {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    fn unique_dir(_label: &str) -> TempPath {
+        TempPath::dir()
+    }
+
+    fn unique_registry(label: &str) -> TempPath {
+        TempPath::file(&format!("tmux-as-installed-plugins-{label}.json"))
     }
 
     fn write_registry(path: &Path, body: &str) {
@@ -306,7 +335,7 @@ mod tests {
 
     /// Write a fake Claude plugin cache with a `hooks/hooks.json` file
     /// containing `body`, and return its root path.
-    fn write_cache_with_hooks(label: &str, body: &str) -> PathBuf {
+    fn write_cache_with_hooks(label: &str, body: &str) -> TempPath {
         let root = unique_dir(label);
         fs::create_dir_all(root.join("hooks")).unwrap();
         fs::write(root.join("hooks/hooks.json"), body).unwrap();
@@ -595,11 +624,8 @@ mod tests {
 
     // ─── claude_settings_has_residual_hooks_at ───────────────────────
 
-    fn unique_settings(label: &str) -> PathBuf {
-        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!("tmux-as-claude-settings-{label}-{id}.json"));
-        let _ = fs::remove_file(&path);
-        path
+    fn unique_settings(label: &str) -> TempPath {
+        TempPath::file(&format!("tmux-as-claude-settings-{label}.json"))
     }
 
     #[test]

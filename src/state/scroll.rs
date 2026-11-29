@@ -1,8 +1,28 @@
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ScrollState {
     pub offset: usize,
     pub total_lines: usize,
     pub visible_height: usize,
+    /// Render-time auto-scroll only re-anchors the viewport while this
+    /// is set. Keyboard / focus / click selection moves set it; a
+    /// mouse-wheel scroll clears it — the wheel used to fight the next
+    /// frame's auto-scroll, which snapped the viewport back to the
+    /// selection as soon as it reached the edge (audit B-17).
+    pub follow_selection: bool,
+}
+
+impl Default for ScrollState {
+    fn default() -> Self {
+        Self {
+            offset: 0,
+            total_lines: 0,
+            visible_height: 0,
+            // Follow until the user wheel-scrolls: the pre-flag
+            // behavior (auto-scroll keeps the selection in view) is
+            // the right default before any input.
+            follow_selection: true,
+        }
+    }
 }
 
 impl ScrollState {
@@ -55,6 +75,9 @@ impl super::AppState {
             .position(|target| target.pane_id == pane_id)
         {
             self.global.selected_pane_row = index;
+            // A focus selection move: the render's auto-scroll follows
+            // again (a wheel scroll in between must have cleared it).
+            self.scrolls.panes.follow_selection = true;
             return true;
         }
         false
@@ -79,6 +102,7 @@ mod tests {
             offset: 0,
             total_lines: 20,
             visible_height: 5,
+            follow_selection: true,
         };
         state.scroll(3);
         assert_eq!(state.offset, 3);
@@ -91,6 +115,7 @@ mod tests {
             offset: 10,
             total_lines: 20,
             visible_height: 5,
+            follow_selection: true,
         };
         state.scroll(100);
         assert_eq!(
@@ -105,6 +130,7 @@ mod tests {
             offset: 2,
             total_lines: 20,
             visible_height: 5,
+            follow_selection: true,
         };
         state.scroll(-50);
         assert_eq!(state.offset, 0);
@@ -118,6 +144,7 @@ mod tests {
             offset: 0,
             total_lines: 3,
             visible_height: 10,
+            follow_selection: true,
         };
         state.scroll(5);
         assert_eq!(state.offset, 0);

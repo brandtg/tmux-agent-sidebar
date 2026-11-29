@@ -1007,6 +1007,18 @@ fn run_tui(interval: Duration) -> io::Result<i32> {
                                     KeyCode::Left | KeyCode::BackTab | KeyCode::Char('k') => {
                                         selected = step_selection(&panes, selected, -1);
                                     }
+                                    // Up/Down move the grid selection too —
+                                    // a row-major walk (the grid orders panes
+                                    // in cells left-to-right, top-to-bottom),
+                                    // so they step like j/k instead of
+                                    // jumping rows; the old dead arrows just
+                                    // did nothing (audit B-59).
+                                    KeyCode::Down => {
+                                        selected = step_selection(&panes, selected, 1);
+                                    }
+                                    KeyCode::Up => {
+                                        selected = step_selection(&panes, selected, -1);
+                                    }
                                     _ => {}
                                 }
                             }
@@ -1659,6 +1671,7 @@ fn header_line(
         " ".repeat(COLLAPSE_BUTTON_WIDTH as usize - 1),
         muted,
     ));
+    let mut counts_shown = false;
     for status in [
         PaneStatus::Waiting,
         PaneStatus::Error,
@@ -1669,24 +1682,36 @@ fn header_line(
     ] {
         let count = panes.iter().filter(|p| p.info.status == status).count();
         if count > 0 {
+            counts_shown = true;
             spans.push(Span::styled(
                 format!(" {}{count}", status.icon()),
                 Style::default().fg(theme.status_color(&status)),
             ));
         }
     }
-    // Key hints degrade by dropping whole segments when the row gets tight;
-    // `q quit` is the one everyone needs (except while prompting — see the
-    // doc), so it survives even when the rest is squeezed out, and the `✕`
-    // keeps its pinned columns at any width.
+    // Key hints degrade by dropping whole segments when the row gets
+    // tight; `q quit` is the one everyone needs (except while prompting
+    // — see the doc), so it claims its budget up front and renders last,
+    // dropping only when the row is too tight for even it — the old
+    // unconditional push overflowed past the `✕` on narrow rows (audit
+    // B-59). Each extra segment's cost includes the ` · ` separator it
+    // joins with, and the separator between the counts and the first
+    // hint is part of the hints' cost too (the counts used to jam
+    // straight into them).
     const REQUIRED: &str = "q quit";
     use unicode_width::UnicodeWidthStr as _;
     let used_prefix: usize = spans.iter().map(|s| s.width()).sum();
+    let counts_separator = usize::from(counts_shown) * 3;
     let hint_budget = (width as usize)
         .saturating_sub(used_prefix)
-        .saturating_sub(" ✕".width());
+        .saturating_sub(" ✕".width())
+        .saturating_sub(counts_separator);
     let mut shown: Vec<&str> = Vec::new();
     let mut hints_width = if quit_hint { REQUIRED.width() } else { 0 };
+    let required_dropped = hints_width > hint_budget;
+    if required_dropped {
+        hints_width = 0;
+    }
     for hint in optional_hints {
         // Each extra segment costs its own width plus the " · " separator.
         let cost = hint.width() + 3;
@@ -1696,10 +1721,14 @@ fn header_line(
         shown.push(hint);
         hints_width += cost;
     }
-    if quit_hint {
+    if quit_hint && !required_dropped {
         shown.push(REQUIRED);
     }
-    spans.push(Span::styled(shown.join(" · "), muted));
+    let mut hints_text = shown.join(" · ");
+    if counts_shown && !hints_text.is_empty() {
+        hints_text = format!(" · {hints_text}");
+    }
+    spans.push(Span::styled(hints_text, muted));
     // The close button owns the row's last two columns in every state —
     // the same contract the mouse handler uses for its hit zone.
     let used: usize = spans.iter().map(|s| s.width()).sum();
@@ -2054,7 +2083,7 @@ mod tests {
             err: None,
         };
         insta::assert_snapshot!(render_frame(&[pane], None, None, SortMode::Sidebar, 40, 10), @"
-        «   ●1tab move · enter zoom · q quit   ✕
+        «   ●1 · tab move · q quit             ✕
         ┌ ● claude · project───────────────────┐
         │ Editing src/main.rs …                │
         │                                      │
@@ -2089,7 +2118,7 @@ mod tests {
         let mut panes = panes;
         sort_for_grid(&mut panes);
         insta::assert_snapshot!(render_frame(&panes, Some(0), None, SortMode::Status, 80, 12), @"
-        «   ◐1 ●1tab move · enter zoom · p prompt · f go · s sidebar · q quit          ✕
+        «   ◐1 ●1 · tab move · enter zoom · p prompt · f go · s sidebar · q quit       ✕
         ┏ ◐ claude · project━━━━━━━━━━━━━━━━━━━┓┌ ● claude · project───────────────────┐
         ┃ Waiting · permission                 ┃│ Reviewing the diff …                 │
         ┃                                      ┃│                                      │
@@ -2112,7 +2141,7 @@ mod tests {
             err: Some("pane vanished".into()),
         };
         insta::assert_snapshot!(render_frame(&[pane], None, None, SortMode::Sidebar, 40, 6), @"
-        «   ✕1tab move · enter zoom · q quit   ✕
+        «   ✕1 · tab move · q quit             ✕
         ┌ ✕ hermes · project───────────────────┐
         │ Error · failed                       │
         │pane vanished                         │
@@ -2131,7 +2160,7 @@ mod tests {
             err: None,
         };
         insta::assert_snapshot!(render_zoom(&[pane], 0, None, 40, 12), @"
-        «   ●1esc grid · enter go · q quit     ✕
+        «   ●1 · esc grid · enter go · q quit  ✕
         ┏ ● codex · project━━━━━━━━━━━━━━━━━━━━┓
         ┃ Refactoring the export path …        ┃
         ┃                                      ┃
@@ -2269,6 +2298,73 @@ mod tests {
         let line = header_line(&panes, &theme, ZOOM_HINTS, true, 60);
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.contains("q quit"), "{text:?}");
+    }
+
+    #[test]
+    fn header_separates_counts_from_hints_and_never_overflows() {
+        // Audit B-59: the status counts jammed straight into the hints
+        // ("●1tab move"), and `q quit` overflowed tight widths. Every
+        // width renders exactly `width` columns, with the ` · `
+        // separator between the counts and the first hint.
+        use unicode_width::UnicodeWidthStr as _;
+        let panes = [OverviewPane {
+            info: make_pane(AgentType::Claude, PaneStatus::Running, "%1"),
+            grid: None,
+            err: None,
+        }];
+        let theme = ColorTheme::default();
+        for width in [8u16, 12, 16, 20, 24, 28, 32, 40, 60, 80] {
+            let line = header_line(&panes, &theme, grid_hints(SortMode::Sidebar), true, width);
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            assert_eq!(
+                text.width(),
+                width as usize,
+                "header at width {width} overflowed: {text:?}"
+            );
+            assert!(text.ends_with(" ✕"), "close button pinned: {text:?}");
+            // Wherever hints render, they never touch the counts.
+            if let Some(start) = text.find("tab move") {
+                assert!(
+                    text[..start].ends_with(" · "),
+                    "counts and hints are separated: {text:?}"
+                );
+            }
+        }
+        // A row too tight for even `q quit` drops the hints entirely
+        // instead of overflowing.
+        let line = header_line(&panes, &theme, grid_hints(SortMode::Sidebar), true, 8);
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(!text.contains("tab move"), "{text:?}");
+        assert!(!text.contains("q quit"), "{text:?}");
+    }
+
+    #[test]
+    fn up_and_down_arrows_move_the_grid_selection() {
+        // Audit B-59: the arrows did nothing in grid mode. The key arms
+        // route to the same `step_selection` the Right/Left keys use;
+        // this locks the stepping semantics they share.
+        let panes = vec![
+            OverviewPane {
+                info: make_pane(AgentType::Claude, PaneStatus::Running, "%1"),
+                grid: None,
+                err: None,
+            },
+            OverviewPane {
+                info: make_pane(AgentType::Codex, PaneStatus::Idle, "%2"),
+                grid: None,
+                err: None,
+            },
+        ];
+        let selected = step_selection(&panes, None, 1);
+        assert_eq!(selected, Some("%1".into()));
+        // Down from %1 lands on %2 (the same cell step Right makes);
+        // Up walks back, and off the top deselects.
+        assert_eq!(step_selection(&panes, selected, 1), Some("%2".into()));
+        assert_eq!(
+            step_selection(&panes, Some("%2".into()), -1),
+            Some("%1".into())
+        );
+        assert_eq!(step_selection(&panes, Some("%1".into()), -1), None);
     }
 
     #[test]
@@ -2561,7 +2657,7 @@ mod tests {
         insta::assert_snapshot!(
             render_zoom(&[pane], 0, Some(&make_drive(None)), 40, 12),
             @"
-        «   ●1ctrl-g leave                     ✕
+        «   ●1 · ctrl-g leave                  ✕
         ┏ ● claude · project━━━━━━━━━━━━━━━━━━━┓
         ┃ Editing src/main.rs …                ┃
         ┃                                      ┃
@@ -2588,7 +2684,7 @@ mod tests {
         insta::assert_snapshot!(
             render_zoom(&[pane], 0, Some(&drive), 100, 7),
             @"
-        «   ◐1ctrl-g leave                                                                                 ✕
+        «   ◐1 · ctrl-g leave                                                                              ✕
         ┏ ◐ claude · project━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
         ┃ Waiting · input                                                                                  ┃
         ┃(pane gone)                                                                                       ┃
@@ -2837,7 +2933,7 @@ mod tests {
         // for sources that cannot reach the popup's width even zoomed
         // (multi-client setups).
         insta::assert_snapshot!(render_zoom(&[pane], 0, None, 60, 12), @"
-        «   ●1esc grid · enter go · p prompt · q quit              ✕
+        «   ●1 · esc grid · enter go · p prompt · q quit           ✕
         ┏ ● codex · project━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
         ┃ Refactoring the export path …                            ┃
         ┃                                                          ┃

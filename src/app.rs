@@ -11,8 +11,6 @@ use std::time::Duration;
 use crossterm::event::{self};
 use ratatui::{Terminal, backend::CrosstermBackend};
 
-use crate::SPINNER_PULSE;
-
 mod input;
 mod render;
 mod setup;
@@ -298,7 +296,11 @@ pub fn run(
         if last_spinner.elapsed() >= spinner_interval {
             let animating = state.has_active_animation();
             if animating {
-                state.spinner_frame = (state.spinner_frame + 1) % SPINNER_PULSE.len();
+                // Wrap at the least common multiple of the pulse tables'
+                // lengths, so every consumer's `% len` cycle is seamless
+                // (wrapping at SPINNER_PULSE.len() double-blinked the
+                // 6-step done pulse — audit B-49).
+                state.spinner_frame = (state.spinner_frame + 1) % crate::SPINNER_FRAME_PERIOD;
                 needs_redraw = true;
             } else if last_animating {
                 // An animation (spinner, chyron, flash, working modal)

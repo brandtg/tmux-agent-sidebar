@@ -110,8 +110,10 @@ pub struct GlobalState {
     /// Hide completed TODO items in the manual TODO panel. Toggleable at
     /// runtime with `H` while the panel has focus; shared across open
     /// sidebars via `@sidebar_todo_hide_completed` and seeded by
-    /// `@sidebar_default_todo_hide_completed` (default off: completed
-    /// items stay visible, struck through).
+    /// `@sidebar_default_todo_hide_completed`, which the conf seeds `on`
+    /// and whose unset fallback is `on` too: the panel starts with the
+    /// completed block collapsed (audit B-63 — the parser used to fall
+    /// back to `off`, contradicting its own doc).
     pub todo_hide_completed: bool,
     /// Whether the manual TODO panel is open. Shared across open sidebars
     /// via `@sidebar_todo_visible` when [`Self::todo_scope`] is
@@ -216,9 +218,9 @@ impl GlobalState {
             repo_filter: RepoFilter::All,
             compact: false,
             show_windows: false,
-            // Google Tasks shows completed items at the bottom, struck
-            // through; `H` (or `@sidebar_default_todo_hide_completed`)
-            // opts into the collapsed view.
+            // The pre-sync in-memory value: the shared option (or the
+            // `on` seeded/fallback default) lands at the first option
+            // sync. `H` flips it at runtime.
             todo_hide_completed: false,
             todo_visible: false,
             todo_scope: TodoScope::default(),
@@ -706,13 +708,14 @@ impl GlobalState {
     /// Parse `@sidebar_default_todo_hide_completed` into the landing
     /// "hide completed TODOs" mode for a newly opened sidebar. Same
     /// accepted values as [`Self::default_compact_view_from_options`],
-    /// but unset means `true`: the default is to hide finished items.
+    /// but unset means `true`: the conf seeds the option `on` and the
+    /// collapsed view is the documented default (audit B-63 — the
+    /// parser used to fall back to `false`, contradicting both).
     pub fn default_todo_hide_completed_from_options(opts: &HashMap<String, String>) -> bool {
         opts.get(tmux::SIDEBAR_DEFAULT_TODO_HIDE_COMPLETED)
             .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1"))
-            // Google Tasks shows completed items struck at the bottom;
-            // collapsing is the opt-in.
-            .unwrap_or(false)
+            // The completed block starts collapsed; `H` expands it.
+            .unwrap_or(true)
     }
 
     /// Parse `@sidebar_default_todo_visible` into the landing panel

@@ -186,6 +186,7 @@ impl AppState {
         if next >= 0 && next < len {
             self.global.selected_pane_row = next as usize;
             self.supersede_pre_search_cursor();
+            self.scrolls.panes.follow_selection = true;
             true
         } else {
             false
@@ -212,6 +213,7 @@ impl AppState {
         }
         self.global.selected_pane_row = next as usize;
         self.supersede_pre_search_cursor();
+        self.scrolls.panes.follow_selection = true;
         true
     }
 
@@ -220,7 +222,7 @@ impl AppState {
     /// where the user most recently stood rather than to a position they
     /// have since walked away from. Moves while the input owns the
     /// keyboard are search navigation and keep the restore point.
-    fn supersede_pre_search_cursor(&mut self) {
+    pub(crate) fn supersede_pre_search_cursor(&mut self) {
         if !self.search.is_active() {
             self.search.pre_search_row = None;
             self.search.pre_search_pane_id = None;

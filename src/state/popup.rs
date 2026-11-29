@@ -1040,29 +1040,48 @@ impl AppState {
         });
     }
 
+    /// The working label a remove confirm shows for `mode`: a
+    /// folder-spawned pane has no worktree to remove, so the dialog reads
+    /// as a plain window close even on the Enter/y path (audit B-58 — it
+    /// used to say "removing worktree…" there).
+    fn remove_confirm_status(
+        mode: crate::worktree::RemoveMode,
+        has_worktree: bool,
+    ) -> &'static str {
+        match (mode, has_worktree) {
+            (crate::worktree::RemoveMode::WindowOnly, _)
+            | (crate::worktree::RemoveMode::WindowAndWorktree, false) => "closing window…",
+            (crate::worktree::RemoveMode::WindowAndWorktree, true) => "removing worktree…",
+        }
+    }
+
     /// Run the remove flow for the pane stored in the confirmation
     /// popup, on a worker thread (same reasoning as the spawn path —
     /// the git steps can hang the render loop). Success closes the
     /// popup when the result arrives; failures are surfaced inside the
     /// popup so the user can retry.
     pub fn confirm_remove(&mut self, mode: crate::worktree::RemoveMode) {
-        let pane_id = match &self.popup {
+        let (pane_id, has_worktree) = match &self.popup {
             PopupState::RemoveConfirm {
-                pane_id, working, ..
+                pane_id,
+                has_worktree,
+                working,
+                ..
             } => {
                 // A second confirm while an op is in flight must not
                 // remove twice.
                 if working.is_some() {
                     return;
                 }
-                pane_id.clone()
+                (pane_id.clone(), *has_worktree)
             }
             _ => return,
         };
-        let status = match mode {
-            crate::worktree::RemoveMode::WindowOnly => "closing window…",
-            crate::worktree::RemoveMode::WindowAndWorktree => "removing worktree…",
-        };
+        // A folder-spawned pane has no worktree to remove: the dialog is
+        // a plain window close, and the working label must say so even
+        // on the Enter/y path (it read "removing worktree…" — audit
+        // B-58).
+        let status = Self::remove_confirm_status(mode, has_worktree);
         self.start_popup_op(status, move || PopupOpResult::Remove {
             op: 0,
             result: crate::worktree::remove(&pane_id, mode),
@@ -1111,6 +1130,25 @@ mod tests {
     }
 
     // ─── SpawnField cycle ────────────────────────────────────────────
+
+    #[test]
+    fn remove_confirm_status_names_a_folder_close_a_window_close() {
+        // Audit B-58: a folder-spawned pane (no worktree) showed
+        // "removing worktree…" on the Enter/y path though nothing but
+        // the window closes.
+        use crate::worktree::RemoveMode;
+        let status = AppState::remove_confirm_status;
+        assert_eq!(status(RemoveMode::WindowOnly, true), "closing window…");
+        assert_eq!(status(RemoveMode::WindowOnly, false), "closing window…");
+        assert_eq!(
+            status(RemoveMode::WindowAndWorktree, true),
+            "removing worktree…"
+        );
+        assert_eq!(
+            status(RemoveMode::WindowAndWorktree, false),
+            "closing window…"
+        );
+    }
 
     #[test]
     fn spawn_field_next_and_prev_cycle_with_name() {
