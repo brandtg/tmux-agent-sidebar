@@ -1,18 +1,20 @@
 use crate::state::AppState;
 use crate::state::debug_forced_display;
-use crate::tmux::CODEX_AGENT;
+use crate::tmux::{ANTIGRAVITY_AGENT, CODEX_AGENT, HERMES_AGENT};
 
 /// Whether the missing-hooks section should render a `[copy]` button
-/// next to `agent`. Only Codex qualifies — Claude's setup story is
-/// owned by the dedicated `Plugin / claude` section (which has its own
-/// `[prompt]` button), so adding a second clickable copy target on the
-/// Claude row would race with it and flip the shared `[copied]` feedback
-/// state for both buttons at once.
+/// next to `agent`. Codex, Hermes, and Antigravity qualify — their
+/// setup story is a copyable prompt (`prompt_for_agent`), and their
+/// rows have no competing button. Claude is excluded: its setup story
+/// is owned by the dedicated `Plugin / claude` section (which has its
+/// own `[prompt]` button), so adding a second clickable copy target on
+/// the Claude row would race with it and flip the shared `[copied]`
+/// feedback state for both buttons at once.
 ///
 /// Kept as a pure check so layout calculations do not pay the cost of
 /// resolving the running binary path on every frame.
 pub(super) fn missing_hooks_has_copy_button(agent: &str) -> bool {
-    agent == CODEX_AGENT
+    matches!(agent, CODEX_AGENT | HERMES_AGENT | ANTIGRAVITY_AGENT)
 }
 
 /// Whether the header menu should show the notices section (and the
@@ -46,11 +48,16 @@ mod tests {
     }
 
     #[test]
-    fn missing_hooks_has_copy_button_only_for_codex() {
-        // Claude is excluded because the Plugin / claude section owns
-        // its own [prompt] button — leaving a [copy] on the Claude row
-        // would race with it on the shared `[copied]` feedback state.
+    fn missing_hooks_has_copy_button_agents_with_a_copyable_prompt() {
+        // Codex, Hermes, and Antigravity get the [copy] slot that makes
+        // `prompt_for_agent` reachable (audit B-25) — their rows have no
+        // competing button. Claude is excluded because the Plugin /
+        // claude section owns its own [prompt] button — leaving a
+        // [copy] on the Claude row would race with it on the shared
+        // `[copied]` feedback state.
         assert!(missing_hooks_has_copy_button("codex"));
+        assert!(missing_hooks_has_copy_button("hermes"));
+        assert!(missing_hooks_has_copy_button("antigravity"));
         assert!(!missing_hooks_has_copy_button("claude"));
         assert!(!missing_hooks_has_copy_button("gemini"));
         assert!(!missing_hooks_has_copy_button(""));

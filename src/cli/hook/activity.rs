@@ -152,10 +152,11 @@ pub(super) fn handle_activity_log(
         });
     }
 
-    // One batched read for the five options the resume/plan gates inspect
+    // One batched read for the six options the resume/plan gates inspect
     // (audit 2026-11-19 C2): status, wait reason, the run clock, the
-    // subagent guard, and the session binding the post-turn guard compares
-    // against used to be separate spawns per tool event.
+    // subagent guard, the session binding the post-turn guard compares
+    // against, and the permission mode the plan gates read used to be
+    // separate spawns per tool event.
     let Some(reads) = tmux::get_pane_options(
         pane,
         &[
@@ -287,10 +288,13 @@ pub(super) fn handle_activity_log(
             "ExitPlanMode" => {
                 // The tool payload carries no mode change (audit B-58):
                 // writing a hardcoded `default` clobbered hook-reported
-                // auto/acceptEdits/bypassPermissions badges. Only a pane
-                // this hook flipped into `plan` returns to `default`;
-                // every other mode is preserved (the next hook event
-                // carrying a real mode rewrites it anyway).
+                // auto/acceptEdits/bypassPermissions badges. Gate on the
+                // badge reading `plan`. That covers a pane this hook
+                // flipped into `plan` via EnterPlanMode, but also a pane
+                // whose `plan` badge was hook-reported from a real
+                // user-entered plan mode — for those, `default` is
+                // transiently wrong until the next mode-carrying event
+                // rewrites it. Any other mode is preserved.
                 if reads.get(5).map(String::as_str).unwrap_or_default() == "plan" {
                     tmux::set_pane_option(pane, tmux::PANE_PERMISSION_MODE, "default");
                 }

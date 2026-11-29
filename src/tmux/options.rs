@@ -5,9 +5,10 @@ use super::commands::run_tmux;
 // Single source of truth for every `@pane_*` tmux option the sidebar
 // writes or reads. Hooks, the TUI refresh path, and the query layer
 // all go through these constants so a typo can't silently corrupt
-// pane state. Keep `clear_agent_pane_state` in `tmux/query.rs` and
-// `clear_all_meta` in `cli/hook/context/meta.rs` in sync with this
-// list — both sweep the full set on teardown.
+// pane state. The hook-side sweeps (`clear_agent_pane_state` in
+// `tmux/query.rs`, `clear_all_meta` in `cli/hook/context/meta.rs`)
+// clear overlapping but narrower subsets of this list — see
+// `AGENT_PANE_META_KEYS` for exactly what each leaves out.
 
 /// Agent name the hooks identified for the pane (`claude` / `codex`
 /// / `opencode` / `hermes` / `antigravity`). Drives the sidebar's per-row icon.
@@ -137,9 +138,17 @@ pub const PANE_LAST_EXIT: &str = "@pane_last_exit";
 /// here: the shell-integration keys ([`PANE_LAST_CMD`] /
 /// [`PANE_LAST_EXIT`]) and the user's own pin ([`PANE_FLAGGED`]) — they
 /// belong to the shell and the user, not to the agent session.
-/// Hook-side sweeps (`clear_all_meta` in `cli/hook/context/meta.rs`,
-/// `clear_agent_pane_state` in `tmux/query.rs`) mirror this list; keep
-/// them in sync when a new key is added.
+/// Hook-side sweeps clear overlapping but narrower subsets of this
+/// list, so they deliberately do NOT mirror it:
+/// `clear_all_meta` (`cli/hook/context/meta.rs`, SessionEnd teardown)
+/// omits PANE_STATUS / PANE_ATTENTION — its caller
+/// `run_session_end_teardown` clears both around it — plus the four
+/// notification keys; `clear_agent_pane_state` (`tmux/query.rs`,
+/// shell-drop reaping) omits the four notification keys too. This
+/// list is the canonical full teardown (dead-pane reaping in
+/// `state/refresh.rs`), which is also what reaps the notification
+/// keys for a pane's next occupant. When adding a key: add it here,
+/// then check whether either sweep needs it too.
 pub const AGENT_PANE_META_KEYS: &[&str] = &[
     PANE_AGENT,
     PANE_STATUS,

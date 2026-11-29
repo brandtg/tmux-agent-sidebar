@@ -8,7 +8,7 @@ Origin: 2026-11-18 review of the 3.8 CHANGES against the codebase's tmux
 integration inventory. Every claim below was checked against current source.
 
 Status: **partially shipped** — the sidebar-aware builtin layouts
-(src/cli/layouts.rs, agent-sidebar.conf:399-400) already emit 3.8's JSON
+(src/cli/layouts.rs, agent-sidebar.conf:428-429) already emit 3.8's JSON
 layout trees behind a version gate, and the overview/switcher popups rely
 on 3.8's two-positional `display-popup` exec. Batches T1-T5 below remain
 open.
@@ -23,7 +23,7 @@ No work needed — recorded so nobody re-investigates:
 - `show -g` decoding covers 3.8's single-quoted values, `\$`, backtick, `\t`,
   doubled backslashes, with verbatim fixtures (src/tmux/options.rs:369-439).
 - Version gating exists twice over: the conf gates 3.2-only hooks with an
-  `if-shell 'tmux -V | awk …'` probe on every load (agent-sidebar.conf:273-291),
+  `if-shell 'tmux -V | awk …'` probe on every load (agent-sidebar.conf:399-400),
   and Rust has a probe-once-remember pattern in clipboard.rs
   (`static W_SUPPORTED: OnceLock<bool>`, src/clipboard.rs:39-63, remembering
   `set-buffer -w` capability for the process lifetime). New 3.8-gated features
@@ -144,7 +144,7 @@ rough on light terminals.
 ## Constraints
 
 - Every feature gated on tmux >= 3.8 must leave the < 3.8 behavior intact and
-  tested; the conf gate pattern (agent-sidebar.conf:273-291) is the template.
+  tested; the conf gate pattern (agent-sidebar.conf:399-400) is the template.
 - Live tmux server safety: all probes in scoped servers only (`tmux -L` or
   private-dir socket), per the HARD RULE in AGENTS.md.
 - Update this doc's progress log as batches land; move per-item findings from

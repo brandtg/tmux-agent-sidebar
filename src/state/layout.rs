@@ -1,5 +1,8 @@
 use super::{AppState, Focus, RepoFilter};
 use crate::tmux::PaneAttention;
+// Shared with the render side so the animation gate and the `[copied]`
+// render window can never drift apart.
+use crate::ui::notices::COPIED_FEEDBACK_DURATION;
 
 /// Columns reserved at the header row's left edge for the `☰`
 /// overview-grid button: the glyph itself is East-Asian-Wide (two cells
@@ -153,12 +156,6 @@ pub struct FrameLayout {
 pub(super) fn point_in_rect(row: u16, col: u16, rect: ratatui::layout::Rect) -> bool {
     rect.contains(ratatui::layout::Position { x: col, y: row })
 }
-
-/// How long the notices popup's `[copied]` label stays on screen.
-/// Mirrors the render-side constant in `ui/notices/section.rs` — the
-/// animation gate below must agree with it, or the label either freezes
-/// mid-display or outlives its window.
-const COPIED_FEEDBACK_DURATION: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl AppState {
     /// Whether anything on screen is mid-animation and needs the 200ms

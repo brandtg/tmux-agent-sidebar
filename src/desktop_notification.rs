@@ -266,7 +266,17 @@ fn encode_stamp(timestamp: u64, fingerprint: &str) -> String {
 }
 
 fn parse_stamp(raw: &str) -> Option<NotificationStamp> {
-    let (ts, fingerprint) = raw.split_once(':').or_else(|| raw.split_once('|'))?;
+    // `:` is the current separator (encode_stamp); `|` is the legacy one,
+    // kept for stamps written by a pre-upgrade binary. The `|` fallback
+    // must only run when the `:` split did not yield a parseable
+    // timestamp: legacy run-scoped stamps are `{ts}|{run_id}:{task…}` —
+    // their fingerprint already contains a colon, so a bare
+    // `split_once(':')` succeeds with a non-numeric `ts` and would
+    // discard the stamp before the legacy path could run.
+    let (ts, fingerprint) = raw
+        .split_once(':')
+        .filter(|(ts, _)| ts.parse::<u64>().is_ok())
+        .or_else(|| raw.split_once('|'))?;
     Some(NotificationStamp {
         timestamp: ts.parse().ok()?,
         fingerprint: fingerprint.to_string(),
@@ -458,6 +468,16 @@ mod tests {
         let parsed = parse_stamp(&stamp).unwrap();
         assert_eq!(parsed.timestamp, 123);
         assert_eq!(parsed.fingerprint, "foo bar");
+    }
+
+    #[test]
+    fn parse_stamp_pipe_fallback_covers_legacy_run_scoped_stamps() {
+        // Pre-`:`-separator stamps are `{ts}|{run_id}:{task…}` — the
+        // fingerprint itself contains a colon, so the `:` split succeeds
+        // with a non-numeric timestamp and the `|` fallback must win.
+        let parsed = parse_stamp("1700000042|1700000000000:task:summary").unwrap();
+        assert_eq!(parsed.timestamp, 1_700_000_042);
+        assert_eq!(parsed.fingerprint, "1700000000000:task:summary");
     }
 
     #[test]

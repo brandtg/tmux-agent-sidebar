@@ -234,12 +234,13 @@ fn env_value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
 
 /// The tmux socket path this process's `tmux` CLI calls would resolve
 /// to: the socket embedded in `$TMUX` when inside tmux, otherwise
-/// `$TMUX_TMPDIR` (or `$TMPDIR`, or `/tmp`) plus the `tmux-<uid>`
-/// directory tmux actually creates, plus the default socket name — the
-/// same resolution tmux's client performs (audit B-28: the missing
+/// `$TMUX_TMPDIR` (or `/tmp`) plus the `tmux-<uid>` directory tmux
+/// actually creates, plus the default socket name — the same resolution
+/// tmux's client performs. Tmux consults only `TMUX_TMPDIR`, then
+/// `/tmp`; it never reads `$TMPDIR` (audit B-28: the missing
 /// `/tmux-<uid>` component made the ancestor-socket verification for
 /// env-scrubbed Claude `bg-pty-host` continuation hooks fail on any
-/// host that sets `TMUX_TMPDIR`/`TMPDIR`).
+/// host that sets `TMUX_TMPDIR`).
 #[cfg(target_os = "linux")]
 fn own_tmux_socket() -> Option<String> {
     if let Ok(tmux) = std::env::var("TMUX")
@@ -249,10 +250,7 @@ fn own_tmux_socket() -> Option<String> {
     }
     let base = match std::env::var("TMUX_TMPDIR") {
         Ok(dir) if !dir.is_empty() => dir,
-        _ => match std::env::var("TMPDIR") {
-            Ok(dir) if !dir.is_empty() => dir,
-            _ => "/tmp".to_string(),
-        },
+        _ => "/tmp".to_string(),
     };
     Some(format!("{base}/tmux-{}/default", real_uid()?))
 }
@@ -556,11 +554,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn own_tmux_socket_resolves_tmux_real_uid_and_fallbacks() {
         // Audit B-28: tmux lays its socket out at
-        // `$TMUX_TMPDIR/tmux-<uid>/default` (falling back to `$TMPDIR`,
-        // then `/tmp`) — the bare `$TMUX_TMPDIR/default` the old code
-        // computed matches no real socket, so the ancestry walk's
-        // same-server verification failed on every host that sets
-        // TMUX_TMPDIR.
+        // `$TMUX_TMPDIR/tmux-<uid>/default` (falling back to `/tmp` when
+        // `TMUX_TMPDIR` is unset) — the bare `$TMUX_TMPDIR/default` the
+        // old code computed matches no real socket, so the ancestry
+        // walk's same-server verification failed on every host that sets
+        // TMUX_TMPDIR. Note `$TMPDIR` is deliberately NOT in the chain:
+        // tmux's client consults only `TMUX_TMPDIR`, then `/tmp`.
         //
         // SAFETY: env saved and restored immediately around the reads.
         // This test owns ALL of own_tmux_socket's env mutation: it also
@@ -586,12 +585,15 @@ mod tests {
                 Some(format!("/tmp/own-socket-test/tmux-{uid}/default").as_str())
             );
 
-            // `$TMUX_TMPDIR` unset: `$TMPDIR` is honored next.
+            // `$TMUX_TMPDIR` unset: `$TMPDIR` is NOT honored — tmux's
+            // socket base is `TMUX_TMPDIR` or `/tmp` only, so a host
+            // with a redirected `TMPDIR` still resolves the stock
+            // `/tmp/tmux-<uid>/default`.
             std::env::remove_var("TMUX_TMPDIR");
             std::env::set_var("TMPDIR", "/tmp/tmpdir-fallback");
             assert_eq!(
                 own_tmux_socket().as_deref(),
-                Some(format!("/tmp/tmpdir-fallback/tmux-{uid}/default").as_str())
+                Some(format!("/tmp/tmux-{uid}/default").as_str())
             );
 
             // Neither set: `/tmp`.

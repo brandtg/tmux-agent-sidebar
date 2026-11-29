@@ -71,7 +71,7 @@ use crossterm::{
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
-    buffer::Buffer,
+    buffer::{Buffer, CellDiffOption},
     layout::{Constraint, Direction, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -1880,8 +1880,23 @@ fn paint_grid(buf: &mut Buffer, area: Rect, grid: &[Vec<StyledCell>], center: bo
             }
             let pos = Position::new(area.x + x_off + x as u16, area.y + y as u16);
             if let Some(target) = buf.cell_mut(pos) {
-                target.set_char(cell.ch);
-                target.set_style(sgr_style(cell));
+                // Reset first so a skip flag (or style) left over from a
+                // previous frame's wide glyph cannot leak into this
+                // frame's cell: `set_char`/`set_style` never clear it.
+                target.reset();
+                if cell.continuation {
+                    // Trailing half of a wide glyph: the leading cell's
+                    // symbol already covers both terminal columns, so
+                    // mark the cell skip — ratatui's diff never emits it
+                    // and the wide glyph's column advance keeps the row
+                    // aligned (the `parse_ansi` continuation contract).
+                    // Writing a normal char here would clear the skip
+                    // state and shift everything after it right by one.
+                    target.set_diff_option(CellDiffOption::Skip);
+                } else {
+                    target.set_char(cell.ch);
+                    target.set_style(sgr_style(cell));
+                }
             }
         }
     }
@@ -2917,6 +2932,38 @@ mod tests {
         paint_grid(&mut buf, Rect::new(0, 0, 10, 1), &grid, false);
         let line: String = (0..10).map(|x| buf[(x, 0)].symbol().to_string()).collect();
         assert_eq!(line, "abcd      ");
+    }
+
+    #[test]
+    fn paint_grid_marks_wide_glyph_continuation_cells_skip() {
+        // `日` occupies two columns: the leading cell carries the glyph,
+        // the trailing cell is the parser's continuation placeholder. The
+        // trailing cell must be marked skip so ratatui's diff never emits
+        // it — writing a normal char there would shift the rest of the
+        // row right by one against the wide glyph's two-column advance
+        // (the `parse_ansi` continuation contract).
+        let grid = ansi::parse_ansi("a日b".as_bytes(), 4, 1);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 4, 1));
+        paint_grid(&mut buf, Rect::new(0, 0, 4, 1), &grid, false);
+        assert_eq!(buf[(0, 0)].symbol(), "a");
+        assert_eq!(buf[(1, 0)].symbol(), "日");
+        assert_eq!(buf[(3, 0)].symbol(), "b");
+        let empty = Buffer::empty(Rect::new(0, 0, 4, 1));
+        let emitted: Vec<(u16, u16)> = empty.diff_iter(&buf).map(|(x, y, _)| (x, y)).collect();
+        assert!(
+            !emitted.contains(&(2, 0)),
+            "continuation cell must not be emitted: {emitted:?}"
+        );
+        // A following frame that repaints the position with a normal
+        // char clears the stale skip state: the cell is emitted again.
+        let grid = ansi::parse_ansi(b"abcd", 4, 1);
+        paint_grid(&mut buf, Rect::new(0, 0, 4, 1), &grid, false);
+        let emitted: Vec<(u16, u16)> = empty.diff_iter(&buf).map(|(x, y, _)| (x, y)).collect();
+        assert!(
+            emitted.contains(&(2, 0)),
+            "repaint must clear the stale skip: {emitted:?}"
+        );
+        assert_eq!(buf[(2, 0)].symbol(), "c");
     }
 
     #[test]

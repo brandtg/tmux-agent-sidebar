@@ -22,7 +22,7 @@ const PROMPT_LABEL: &str = "[prompt]";
 
 /// How long the `[copied]` label remains after a successful copy before
 /// reverting to `[copy]`.
-const COPIED_FEEDBACK_DURATION: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const COPIED_FEEDBACK_DURATION: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Maximum display width of any clickable label
 /// (`[copy]` / `[copied]` / `[prompt]`). Used to reserve constant space

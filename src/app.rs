@@ -547,6 +547,15 @@ pub fn run(
                     last_globals_sync = std::time::Instant::now();
                     if state.global.group_by != previous_group_by {
                         reconcile_group_by_change(&mut state);
+                        // `rebuild_row_targets` below only re-plans rows
+                        // over the previous mode's `repo_groups` /
+                        // `other_windows` buckets — regrouping is the
+                        // fold's job (see the `s` handler). Latch a
+                        // forced snapshot so the next fold re-buckets
+                        // with the adopted mode instead of leaving
+                        // mixed-mode group headers and dropped window
+                        // rows on screen for up to a refresh tick.
+                        state.snapshot_now = true;
                     }
                     state.rebuild_row_targets();
                     state.global.flush_pending_repo_filter_reset();

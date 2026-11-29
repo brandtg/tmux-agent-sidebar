@@ -197,12 +197,20 @@ fn hermes_state_db() -> Option<PathBuf> {
 /// Returns `None` only when the probe itself failed (missing `sqlite3`
 /// binary, timeout, or a nonzero exit — `SQLITE_BUSY` under writer
 /// contention): the caller then keeps the last successful titles instead
-/// of wiping them (audit B-29). A successful query that parses to an
-/// empty/degraded map returns `Some` — that is the store's real answer.
-/// `-readonly` keeps the probe from taking write locks on the live WAL
-/// database, and `.timeout 1000` rides out brief writer locks.
+/// of wiping them (audit B-29). A missing store is not a failure — the
+/// agent is uninstalled or its state was deleted, which is the store's
+/// real answer — so it returns a successful empty scan and the caller's
+/// cache clears instead of retaining ghost titles. A successful query
+/// that parses to an empty/degraded map returns `Some` for the same
+/// reason. `-readonly` keeps the probe from taking write locks on the
+/// live WAL database, and `.timeout 1000` rides out brief writer locks.
 fn scan_hermes_session_titles() -> Option<HashMap<String, String>> {
-    let db = hermes_state_db()?;
+    let Some(db) = hermes_state_db() else {
+        // Store genuinely gone (uninstalled / state deleted): report a
+        // successful empty scan so the cache clears rather than
+        // retaining the deleted titles until process exit.
+        return Some(HashMap::new());
+    };
     let mut command = Command::new("sqlite3");
     command
         .arg("-json")
@@ -276,11 +284,18 @@ fn antigravity_summaries_db() -> Option<PathBuf> {
 ///
 /// `None` on probe failure (missing binary, timeout, nonzero exit —
 /// `SQLITE_BUSY` under writer contention): the caller keeps the last
-/// successful titles (audit B-29). `-readonly` keeps the probe from taking
-/// write locks on the live WAL database, and `.timeout 1000` rides out
-/// brief writer locks.
+/// successful titles (audit B-29). A missing store is not a failure —
+/// it returns a successful empty scan so the caller's cache clears
+/// instead of retaining ghost titles. `-readonly` keeps the probe from
+/// taking write locks on the live WAL database, and `.timeout 1000`
+/// rides out brief writer locks.
 fn scan_antigravity_session_titles() -> Option<(HashMap<String, String>, HashSet<String>)> {
-    let db = antigravity_summaries_db()?;
+    let Some(db) = antigravity_summaries_db() else {
+        // Store genuinely gone (uninstalled / state deleted): report a
+        // successful empty scan so the cache clears rather than
+        // retaining the deleted titles until process exit.
+        return Some((HashMap::new(), HashSet::new()));
+    };
     let mut command = Command::new("sqlite3");
     command
         .arg("-json")
@@ -390,12 +405,19 @@ fn opencode_db_path(xdg_data_home: Option<&str>, home: Option<&str>) -> Option<P
 ///
 /// v2.1.x keeps sessions in `session_v2`; the legacy `session` table is no
 /// longer written and holds only pre-upgrade rows, so it is ignored. A
-/// missing table (older/never-installed versions) just errors the probe
-/// into a `None` (retained cache). `-readonly` keeps the probe from taking
-/// write locks on the live WAL database, and `.timeout 1000` rides out
-/// brief writer locks (audit B-29).
+/// missing store is not a failure — it returns a successful empty scan so
+/// the caller's cache clears instead of retaining ghost titles; a missing
+/// `session_v2` table in an existing store (older/never-migrated versions)
+/// just errors the probe into a `None` (retained cache). `-readonly` keeps
+/// the probe from taking write locks on the live WAL database, and
+/// `.timeout 1000` rides out brief writer locks (audit B-29).
 fn scan_opencode_session_titles() -> Option<HashMap<String, String>> {
-    let db = opencode_session_db()?;
+    let Some(db) = opencode_session_db() else {
+        // Store genuinely gone (uninstalled / data dir deleted): report
+        // a successful empty scan so the cache clears rather than
+        // retaining the deleted titles until process exit.
+        return Some(HashMap::new());
+    };
     let mut command = Command::new("sqlite3");
     command
         .arg("-json")
