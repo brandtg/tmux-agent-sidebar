@@ -73,6 +73,7 @@ fn format_hook_command(hook_script: &str, agent: &str, event: &str) -> String {
 /// (top-level keys are hook names), so [`build_antigravity_snippet`]
 /// returns the file root directly.
 pub(crate) fn build_agent_snippet(agent: &str, hook_script: &str) -> Option<serde_json::Value> {
+    let agent = crate::event::canonical_agent_name(agent).unwrap_or(agent);
     let table: &[HookRegistration] = match agent {
         "claude" => ClaudeAdapter::HOOK_REGISTRATIONS,
         "codex" => CodexAdapter::HOOK_REGISTRATIONS,
@@ -231,6 +232,86 @@ fn collect_hook_specs(config: &serde_json::Value) -> Vec<HookSpec> {
     specs
 }
 
+#[allow(dead_code)]
+fn collect_antigravity_hook_specs(config: &serde_json::Value) -> Vec<HookSpec> {
+    let Some(root) = config.as_object() else {
+        return Vec::new();
+    };
+    let mut specs = Vec::new();
+    for (_hook_name, hook_cfg) in root {
+        let Some(events) = hook_cfg.as_object() else {
+            continue;
+        };
+        if events.get("enabled").and_then(serde_json::Value::as_bool) == Some(false) {
+            continue;
+        }
+        for (trigger, entries) in events {
+            let Some(entries) = entries.as_array() else {
+                continue;
+            };
+            if is_antigravity_matcher_trigger(trigger) {
+                for entry in entries {
+                    let matcher = normalize_matcher(entry.get("matcher"));
+                    let Some(actions) = entry.get("hooks").and_then(serde_json::Value::as_array)
+                    else {
+                        continue;
+                    };
+                    for action in actions {
+                        let is_command = action
+                            .get("type")
+                            .and_then(serde_json::Value::as_str)
+                            .is_none_or(|t| t == "command");
+                        if !is_command {
+                            continue;
+                        }
+                        let command = action
+                            .get("command")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        specs.push(HookSpec {
+                            trigger: trigger.clone(),
+                            matcher: matcher.clone(),
+                            command,
+                        });
+                    }
+                }
+            } else {
+                for action in entries {
+                    let is_command = action
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none_or(|t| t == "command");
+                    if !is_command {
+                        continue;
+                    }
+                    let command = action
+                        .get("command")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    specs.push(HookSpec {
+                        trigger: trigger.clone(),
+                        matcher: String::new(),
+                        command,
+                    });
+                }
+            }
+        }
+    }
+    specs
+}
+
+#[allow(dead_code)]
+fn collect_hook_specs_for_agent(agent: &str, config: &serde_json::Value) -> Vec<HookSpec> {
+    let canonical = crate::event::canonical_agent_name(agent).unwrap_or(agent);
+    if canonical == ANTIGRAVITY_AGENT {
+        collect_antigravity_hook_specs(config)
+    } else {
+        collect_hook_specs(config)
+    }
+}
+
 /// Return the trigger names that are required by `agent` but missing from
 /// `current_config`.
 ///
@@ -251,11 +332,12 @@ pub(crate) fn missing_hooks(
         return Vec::new();
     };
 
-    let expected = collect_hook_specs(&expected);
-    let actual: std::collections::HashSet<HookSpec> = collect_hook_specs(current_config)
-        .into_iter()
-        .map(normalize_hook_spec)
-        .collect();
+    let expected = collect_hook_specs_for_agent(agent, &expected);
+    let actual: std::collections::HashSet<HookSpec> =
+        collect_hook_specs_for_agent(agent, current_config)
+            .into_iter()
+            .map(normalize_hook_spec)
+            .collect();
 
     let mut missing = Vec::new();
     let mut seen_triggers = std::collections::BTreeSet::new();
@@ -524,6 +606,7 @@ where
 pub(crate) fn config_path_for_agent(agent: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let home = PathBuf::from(home);
+    let agent = crate::event::canonical_agent_name(agent).unwrap_or(agent);
     match agent {
         "claude" => Some(home.join(".claude/settings.json")),
         "codex" => Some(home.join(".codex/hooks.json")),
@@ -599,19 +682,6 @@ pub(crate) fn cmd_setup(args: &[String]) -> i32 {
         );
         return 0;
     }
-    // Antigravity's snippet is a whole-file shape (hook-name keys) rather
-    // than a mergeable `hooks` object, and agy parses hook stdout as the
-    // response — point the user at the file and the workspace-level
-    // alternative before the JSON prints.
-    if args.len() == 1 && args[0] == ANTIGRAVITY_AGENT {
-        eprint!(
-            "\n# Paste the object above into ~/.gemini/config/hooks.json (merge with\n\
-             # existing hook-name keys if the file is not empty), or into\n\
-             # <workspace>/.agents/hooks.json for a workspace-local install.\n\
-             # Antigravity reloads hooks on workspace change; restart a running\n\
-             # session to pick up a global edit.\n"
-        );
-    }
     let (code, json) = run_setup(args, &resolved.path);
     if let Some(v) = json {
         match serde_json::to_string_pretty(&v) {
@@ -621,6 +691,22 @@ pub(crate) fn cmd_setup(args: &[String]) -> i32 {
                 return 1;
             }
         }
+    }
+    // Antigravity's snippet is a whole-file shape (hook-name keys) rather
+    // than a mergeable `hooks` object, and agy parses hook stdout as the
+    // response — print the paste instructions after the JSON (matching
+    // Hermes, L-agy-1).
+    if code == 0
+        && args.len() == 1
+        && crate::event::canonical_agent_name(&args[0]) == Some(ANTIGRAVITY_AGENT)
+    {
+        eprint!(
+            "\n# Paste the object above into ~/.gemini/config/hooks.json (merge with\n\
+             # existing hook-name keys if the file is not empty), or into\n\
+             # <workspace>/.agents/hooks.json for a workspace-local install.\n\
+             # Antigravity reloads hooks on workspace change; restart a running\n\
+             # session to pick up a global edit.\n"
+        );
     }
     code
 }

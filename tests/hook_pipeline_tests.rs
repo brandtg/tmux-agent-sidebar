@@ -601,7 +601,7 @@ fn hook_sh_agy_alias_routes_to_the_bound_pane_without_tmux_pane() {
         plugin.path(),
         "agy",
         "activity-log",
-        r#"{"session_id":"e2e-agy-session","toolCall":{"name":"run_command","args":{"command":"ls"}}}"#,
+        r#"{"conversationId":"e2e-agy-session","toolCall":{"name":"run_command","args":{"CommandLine":"ls"}}}"#,
     );
     assert_eq!(code, 0, "{out}");
     assert_eq!(

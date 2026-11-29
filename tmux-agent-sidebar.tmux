@@ -67,13 +67,18 @@ AGY_PLUGINS_DIR="$HOME/.gemini/config/plugins"
 AGY_RUNTIME_PLUGIN="${XDG_CACHE_HOME:-$HOME/.cache}/tmux-agent-sidebar/agy-plugin"
 AGY_PLUGIN_LINK="$AGY_PLUGINS_DIR/tmux-agent-sidebar"
 if AGY_HOOKS_JSON=$("$SIDEBAR_BINARY" setup antigravity 2>/dev/null) && [[ -n "$AGY_HOOKS_JSON" ]]; then
-    mkdir -p "$AGY_RUNTIME_PLUGIN"
+    ensure_dir "$AGY_RUNTIME_PLUGIN"
     printf '%s\n' "$AGY_HOOKS_JSON" > "$AGY_RUNTIME_PLUGIN/hooks.json"
     cat > "$AGY_RUNTIME_PLUGIN/plugin.json" <<'AGY_MANIFEST'
 { "name": "tmux-agent-sidebar", "description": "tmux-agent-sidebar lifecycle hooks for the Antigravity CLI. Originally by Yuta Hiroto." }
 AGY_MANIFEST
     ensure_dir "$AGY_PLUGINS_DIR"
-    ln -sfn "$AGY_RUNTIME_PLUGIN" "$AGY_PLUGIN_LINK"
+    # Skip symlinking if a real (non-symlink) directory already occupies the
+    # target path (e.g. a manual plugin install): `ln -sfn` would otherwise
+    # nest a symlink inside it instead of replacing it (L-agy-3).
+    if [[ -L "$AGY_PLUGIN_LINK" || ! -d "$AGY_PLUGIN_LINK" ]]; then
+        ln -sfn "$AGY_RUNTIME_PLUGIN" "$AGY_PLUGIN_LINK"
+    fi
 fi
 
 tmux source-file "$PLUGIN_DIR/agent-sidebar.conf"

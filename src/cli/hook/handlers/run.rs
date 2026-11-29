@@ -100,8 +100,12 @@ pub(in crate::cli::hook) fn on_user_prompt_submit(
     // on *every* model call — the row would show elapsed-since-last-model-
     // call instead of turn length. While the turn is already running, only
     // a missing clock (recovery) stamps; a present clock keeps running.
+    // Background calls (boot title-gen on an idle pane, or a model call
+    // racing an open permission/question wait) must never stamp at all:
+    // stamping on idle leaves a forever-ticking timer at the input box,
+    // and stamping on waiting resets the turn clock mid-wait (H-agy-3).
     let agy_running = ctx.agent == crate::tmux::ANTIGRAVITY_AGENT && current_status == "running";
-    let started_stamp = if agy_running && !existing_started.is_empty() {
+    let started_stamp = if agy_background_call || (agy_running && !existing_started.is_empty()) {
         None
     } else if !prompt.is_empty() || existing_started.is_empty() {
         Some(now_epoch_secs().to_string())
@@ -553,6 +557,7 @@ mod tests {
         let pane = "%AGY_PROMPT_STICKY";
         tmux::test_mock::set(pane, tmux::PANE_STATUS, "waiting");
         tmux::test_mock::set(pane, tmux::PANE_WAIT_REASON, "permission");
+        tmux::test_mock::set(pane, tmux::PANE_STARTED_AT, "1700000000");
         let ctx = AgentContext {
             agent: "antigravity",
             cwd: "/repo",
@@ -570,6 +575,11 @@ mod tests {
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_WAIT_REASON).as_deref(),
             Some("permission")
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STARTED_AT).as_deref(),
+            Some("1700000000"),
+            "H-agy-3: a model call during a pending wait must not reset the run clock"
         );
     }
 
@@ -632,6 +642,10 @@ mod tests {
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
             Some("idle"),
             "agy's boot model call must not show the pane as working"
+        );
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_STARTED_AT),
+            "H-agy-3: agy's boot model call must not stamp a ticking run clock on an idle pane"
         );
     }
 

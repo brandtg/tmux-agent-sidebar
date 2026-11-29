@@ -70,6 +70,7 @@ pub fn run(
         port_scan_tx,
         port_scan_rx,
         approval_tx,
+        approval_in_flight,
     } = workers;
 
     let mut last_refresh = std::time::Instant::now();
@@ -335,8 +336,13 @@ pub fn run(
             }
             // Hand the queued approval scan (if due) to its worker, which
             // writes the waiting state onto the pane options directly.
-            if let Some(pane_ids) = state.take_pending_approval_scan() {
-                let _ = approval_tx.send(pane_ids);
+            // Coalesce onto one in-flight batch (M-agy-4) so slow captures
+            // cannot pile up stale work on the channel.
+            if let Some(pane_ids) = state.take_pending_approval_scan()
+                && !approval_in_flight.swap(true, Ordering::AcqRel)
+                && approval_tx.send(pane_ids).is_err()
+            {
+                approval_in_flight.store(false, Ordering::Release);
             }
             // Keep the git-info resolver fed with the current grouping
             // anchors (launch cwd when captured, else live cwd — the same

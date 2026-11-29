@@ -1304,3 +1304,58 @@ fn hermes_yaml_snippet_quotes_paths_with_spaces() {
         yaml.contains("    - command: \"bash '/path with spaces/hook.sh' hermes session-start\"")
     );
 }
+
+// ─── antigravity ─────────────────────────────────────────────────────────────
+
+#[test]
+fn missing_hooks_understands_antigravity_root_hook_name_schema() {
+    // L-agy-1: Antigravity's hooks.json maps hook names directly at the
+    // root (no top-level "hooks" wrapper). Matching configs must report
+    // zero missing hooks, while empty/partial/disabled configs report the
+    // missing triggers.
+    let full = build_agent_snippet("antigravity", FAKE_HOOK).unwrap();
+    assert!(missing_hooks("antigravity", &full, FAKE_HOOK).is_empty());
+
+    let empty_missing = missing_hooks("antigravity", &Value::Null, FAKE_HOOK);
+    assert_eq!(
+        empty_missing,
+        vec![
+            "PostToolUse".to_string(),
+            "PreInvocation".to_string(),
+            "SessionStart".to_string(),
+            "Stop".to_string(),
+        ]
+    );
+
+    let mut partial = full.clone();
+    partial
+        .get_mut(ANTIGRAVITY_HOOK_NAME)
+        .and_then(Value::as_object_mut)
+        .unwrap()
+        .remove("Stop");
+    assert_eq!(
+        missing_hooks("antigravity", &partial, FAKE_HOOK),
+        vec!["Stop".to_string()]
+    );
+
+    // A disabled hook block must not satisfy required triggers.
+    let mut disabled = full;
+    disabled
+        .get_mut(ANTIGRAVITY_HOOK_NAME)
+        .and_then(Value::as_object_mut)
+        .unwrap()
+        .insert("enabled".to_string(), json!(false));
+    assert_eq!(
+        missing_hooks("antigravity", &disabled, FAKE_HOOK).len(),
+        AntigravityAdapter::HOOK_REGISTRATIONS.len()
+    );
+}
+
+#[test]
+fn run_setup_accepts_agy_alias() {
+    let (code_canon, canon) = run_setup(&["antigravity".to_string()], FAKE_HOOK);
+    let (code_alias, alias) = run_setup(&["agy".to_string()], FAKE_HOOK);
+    assert_eq!(code_canon, 0);
+    assert_eq!(code_alias, 0);
+    assert_eq!(alias, canon);
+}

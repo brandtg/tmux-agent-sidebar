@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
@@ -57,11 +59,14 @@ pub(super) struct Workers {
     pub port_scan_tx: mpsc::Sender<Vec<PaneScanTarget>>,
     pub port_scan_rx: Receiver<Option<PaneProcessSnapshot>>,
     /// Requests the approval-scan worker: the Antigravity pane ids whose
-    /// status is `running` or `waiting` (its own flagged set is merged in
-    /// worker-side), each with the pane's snapshot-time status (`true` =
-    /// was waiting). Fire-and-forget — the worker writes pane options
-    /// directly.
+    /// status is `running` or `waiting`, each with the pane's snapshot-time
+    /// status (`true` = was waiting). Fire-and-forget — the worker writes
+    /// pane options directly.
     pub approval_tx: mpsc::Sender<Vec<(String, bool)>>,
+    /// Coalescing flag paired with `approval_tx`: `true` while the worker
+    /// owns a batch so slow `capture-pane` calls cannot pile up an
+    /// unbounded backlog on the channel (M-agy-4).
+    pub approval_in_flight: Arc<AtomicBool>,
 }
 
 /// One snapshot refresh request. `include_globals` asks the worker to also
@@ -115,6 +120,8 @@ pub(super) fn spawn(_state: &crate::state::AppState) -> Workers {
     let (port_scan_tx, port_scan_req_rx) = mpsc::channel::<Vec<PaneScanTarget>>();
     let (port_scan_res_tx, port_scan_rx) = mpsc::channel::<Option<PaneProcessSnapshot>>();
     let (approval_tx, approval_req_rx) = mpsc::channel::<Vec<(String, bool)>>();
+    let approval_in_flight = Arc::new(AtomicBool::new(false));
+    let approval_in_flight_worker = Arc::clone(&approval_in_flight);
     std::thread::spawn(move || {
         snapshot_poll_loop(&snapshot_req_rx, &snapshot_res_tx);
     });
@@ -133,7 +140,7 @@ pub(super) fn spawn(_state: &crate::state::AppState) -> Workers {
         port_scan_loop(&port_scan_req_rx, &port_scan_res_tx);
     });
     std::thread::spawn(move || {
-        approval_scan_loop(&approval_req_rx);
+        approval_scan_loop(&approval_req_rx, &approval_in_flight_worker);
     });
 
     Workers {
@@ -146,6 +153,7 @@ pub(super) fn spawn(_state: &crate::state::AppState) -> Workers {
         port_scan_tx,
         port_scan_rx,
         approval_tx,
+        approval_in_flight,
     }
 }
 
@@ -255,10 +263,13 @@ pub(super) fn port_scan_loop(
 /// - prompt gone → back to `running` with the wait reason and attention
 ///   cleared
 ///
-/// The worker remembers which panes it flagged so a waiting pane keeps
-/// being rescanned until the prompt is answered even though its status is
-/// no longer `running` (the TUI queues running and waiting panes — the
-/// latter so a restart mid-prompt, which loses this set, still heals).
+/// The worker is stateless: the TUI queues both `running` and `waiting`
+/// Antigravity panes with each pane's snapshot-time status (`was_waiting`),
+/// and both state transitions (`flag_waiting`, `clear_waiting`) re-check the
+/// live `@pane_status` before writing so a racing `Stop`, `StopFailure`, or
+/// agent exit is never clobbered back to `running` or `waiting` (H-agy-1).
+/// Keeping a local `flagged` set used to resurrect panes that had already
+/// stopped whenever another Antigravity pane triggered a later scan.
 /// agy's own hook events leave the state alone: `handle_activity_log`
 /// treats an agy permission/question wait as a pending action and refuses
 /// to promote over it, since its PostToolUse churn (parallel sibling
@@ -266,79 +277,74 @@ pub(super) fn port_scan_loop(
 /// Writes are fire-and-forget: the next `list-panes` parse reads the
 /// options like any hook-written state, and `notify_sidebars_of_pane`
 /// pokes the sidebar for an instant repaint.
-pub(super) fn approval_scan_loop(rx: &mpsc::Receiver<Vec<(String, bool)>>) {
-    let mut flagged: HashSet<String> = HashSet::new();
-    while let Ok(targets) = rx.recv() {
-        // Rescan running panes plus every pane this worker flagged, so the
-        // clear is observed even though a flagged pane reads as `waiting`.
-        let mut panes = targets;
-        for pane_id in &flagged {
-            if !panes.iter().any(|(id, _)| id == pane_id) {
-                panes.push((pane_id.clone(), false));
-            }
+pub(super) fn approval_scan_loop(rx: &mpsc::Receiver<Vec<(String, bool)>>, in_flight: &AtomicBool) {
+    while let Ok(mut targets) = rx.recv() {
+        // Coalesce any queued batches down to the freshest snapshot before
+        // running capture-pane (M-agy-4).
+        while let Ok(newer) = rx.try_recv() {
+            targets = newer;
         }
+        process_approval_batch(&targets, capture_pane_tail, |pane_id| {
+            crate::cli::notify_focus::notify_sidebars_of_pane(pane_id);
+        });
+        in_flight.store(false, Ordering::Release);
+    }
+}
 
-        let mut still_flagged = HashSet::new();
-        for (pane_id, was_waiting) in panes {
-            let capture = capture_pane_tail(&pane_id);
-            let prompt_reason = detect_prompt_reason(&capture);
+/// Pure-seam batch processor for [`approval_scan_loop`], split out so unit
+/// tests can inject capture results and observe notifications without a
+/// live tmux server.
+fn process_approval_batch(
+    targets: &[(String, bool)],
+    mut capture_fn: impl FnMut(&str) -> Option<Vec<String>>,
+    mut notify_fn: impl FnMut(&str),
+) {
+    for (pane_id, was_waiting) in targets {
+        let Some(capture) = capture_fn(pane_id) else {
+            // H-agy-2: a failed capture carries no evidence that a prompt
+            // disappeared — hold the existing state and retry next cycle.
             crate::debug::log(&format!(
-                "approval-scan: pane {pane_id} captured {} line(s), prompt={prompt_reason:?}",
-                capture.len()
+                "approval-scan: pane {pane_id} capture failed; holding state"
             ));
-            match (prompt_reason, flagged.contains(&pane_id)) {
-                (Some(reason), false) => {
-                    flag_waiting(&pane_id, reason);
-                    still_flagged.insert(pane_id.clone());
-                    crate::cli::notify_focus::notify_sidebars_of_pane(&pane_id);
-                }
-                (None, true) => {
-                    clear_waiting(&pane_id);
-                    crate::cli::notify_focus::notify_sidebars_of_pane(&pane_id);
-                }
-                (Some(_), true) => {
-                    still_flagged.insert(pane_id.clone());
-                }
-                (None, false) => {
-                    // Heal a stale flag the worker doesn't remember (the
-                    // TUI restarted mid-prompt, losing `flagged`): only
-                    // panes that read `waiting` in the queueing parse are
-                    // healed — the queue carries each pane's snapshot-time
-                    // status, so the per-pane `show -v @pane_status` probe
-                    // this arm used to spawn for every queued pane every
-                    // 2s was re-reading data the parse already had
-                    // (audit 2026-11-25 M-state-4). agy hooks never write
-                    // `waiting` themselves, so the flag is unambiguously
-                    // this worker's to clear.
-                    if was_waiting {
-                        clear_waiting(&pane_id);
-                        crate::cli::notify_focus::notify_sidebars_of_pane(&pane_id);
-                    }
+            continue;
+        };
+        let prompt_reason = detect_prompt_reason(&capture);
+        crate::debug::log(&format!(
+            "approval-scan: pane {pane_id} captured {} line(s), prompt={prompt_reason:?}",
+            capture.len()
+        ));
+        match (prompt_reason, *was_waiting) {
+            (Some(reason), false) => {
+                if flag_waiting(pane_id, reason) {
+                    notify_fn(pane_id);
                 }
             }
+            (None, true) => {
+                if clear_waiting(pane_id) {
+                    notify_fn(pane_id);
+                }
+            }
+            (Some(_), true) | (None, false) => {}
         }
-        flagged = still_flagged;
     }
 }
 
 /// Capture the visible pane content and reduce it to the tail lines the
-/// approval matcher inspects. Empty on any failure — a failed capture must
+/// approval matcher inspects. `None` on any failure — a failed capture must
 /// never flip state (the next cycle retries).
-fn capture_pane_tail(pane_id: &str) -> Vec<String> {
+fn capture_pane_tail(pane_id: &str) -> Option<Vec<String>> {
     // Through the shared exec path: the IPC gate keeps test builds from
     // probing a live server, and failures land in the debug trace (audit
     // 2026-11-19 C3). The deadline is the shared TMUX_TIMEOUT now — this
     // runs on the approval-scan worker, so the render path never waits
     // on it.
-    let Ok(text) = tmux::run_tmux_capture(&["capture-pane", "-p", "-t", pane_id]) else {
-        return Vec::new();
-    };
+    let text = tmux::run_tmux_capture(&["capture-pane", "-p", "-t", pane_id]).ok()?;
     // Blank rows are dropped before slicing: capture-pane pads to the full
     // pane height, so on a mostly-empty screen the prompt block would sit
     // entirely above a tail of blank padding lines.
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let start = lines.len().saturating_sub(APPROVAL_TAIL_LINES);
-    lines[start..].iter().map(|l| l.to_string()).collect()
+    Some(lines[start..].iter().map(|l| l.to_string()).collect())
 }
 
 /// Classify a prompt block in the pane tail: `Some(wait_reason)` while a
@@ -382,23 +388,68 @@ fn is_question_header(line: &str) -> bool {
 }
 
 /// Write the waiting state for a blocking prompt (`permission` or
-/// `question` wait reason).
-fn flag_waiting(pane_id: &str, reason: &str) {
-    tmux::set_pane_option(pane_id, tmux::PANE_STATUS, "waiting");
-    tmux::set_pane_option(pane_id, tmux::PANE_WAIT_REASON, reason);
-    tmux::set_pane_option(pane_id, tmux::PANE_ATTENTION, "notification");
+/// `question` wait reason). Only transitions out of `running` so a racing
+/// `Stop`, `StopFailure`, or pane teardown cannot be clobbered (H-agy-1).
+/// Returns `true` when the transition was written.
+fn flag_waiting(pane_id: &str, reason: &str) -> bool {
+    let Some(reads) = tmux::get_pane_options(pane_id, &[tmux::PANE_STATUS]) else {
+        return false;
+    };
+    if reads.first().map(String::as_str) != Some("running") {
+        return false;
+    }
+    tmux::apply_pane_options(
+        pane_id,
+        &[
+            tmux::PaneOptionWrite::Set {
+                key: tmux::PANE_STATUS,
+                value: "waiting",
+            },
+            tmux::PaneOptionWrite::Set {
+                key: tmux::PANE_WAIT_REASON,
+                value: reason,
+            },
+            tmux::PaneOptionWrite::Set {
+                key: tmux::PANE_ATTENTION,
+                value: "notification",
+            },
+        ],
+    );
+    true
 }
 
-/// Clear the waiting state once the prompt is answered.
-fn clear_waiting(pane_id: &str) {
-    tmux::set_pane_option(pane_id, tmux::PANE_STATUS, "running");
-    tmux::unset_pane_option(pane_id, tmux::PANE_WAIT_REASON);
-    // Unset, not write "clear": a non-empty unknown @pane_attention value
-    // parses as attention-set (PaneAttention::from_label), so the literal
-    // re-lights the flag it is trying to clear until the turn's Stop
-    // (audit 2026-11-25 M-tmux-1). Hook-side set_attention unsets the
-    // option for "clear" — mirror that convention.
-    tmux::unset_pane_option(pane_id, tmux::PANE_ATTENTION);
+/// Clear the waiting state once the prompt is answered. Only transitions
+/// out of `waiting` so a pane that already finished (`idle`), failed
+/// (`error`), or exited (unset) is never resurrected back to `running`
+/// (H-agy-1). Returns `true` when the transition was written.
+fn clear_waiting(pane_id: &str) -> bool {
+    let Some(reads) = tmux::get_pane_options(pane_id, &[tmux::PANE_STATUS]) else {
+        return false;
+    };
+    if reads.first().map(String::as_str) != Some("waiting") {
+        return false;
+    }
+    tmux::apply_pane_options(
+        pane_id,
+        &[
+            tmux::PaneOptionWrite::Set {
+                key: tmux::PANE_STATUS,
+                value: "running",
+            },
+            tmux::PaneOptionWrite::Unset {
+                key: tmux::PANE_WAIT_REASON,
+            },
+            // Unset, not write "clear": a non-empty unknown @pane_attention value
+            // parses as attention-set (PaneAttention::from_label), so the literal
+            // re-lights the flag it is trying to clear until the turn's Stop
+            // (audit 2026-11-25 M-tmux-1). Hook-side set_attention unsets the
+            // option for "clear" — mirror that convention.
+            tmux::PaneOptionWrite::Unset {
+                key: tmux::PANE_ATTENTION,
+            },
+        ],
+    );
+    true
 }
 
 /// Session name polling thread. Refreshes the `session_id → name` map every
@@ -588,7 +639,7 @@ mod approval_tests {
         tmux::test_mock::set(pane, tmux::PANE_WAIT_REASON, "permission");
         tmux::test_mock::set(pane, tmux::PANE_ATTENTION, "notification");
 
-        clear_waiting(pane);
+        assert!(clear_waiting(pane));
 
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
@@ -602,5 +653,182 @@ mod approval_tests {
             !tmux::test_mock::contains(pane, tmux::PANE_ATTENTION),
             "attention must be unset, not written as \"clear\""
         );
+    }
+
+    #[test]
+    fn clear_waiting_does_not_overwrite_idle_error_or_exited_panes() {
+        // H-agy-1: a Stop, StopFailure, or pane teardown racing ahead of
+        // the approval scan must never be overwritten back to `running`
+        // (and its `done` attention / error wait_reason must stay intact).
+        let _guard = tmux::test_mock::install();
+
+        let idle_pane = "%CLEAR_IDLE";
+        tmux::test_mock::set(idle_pane, tmux::PANE_STATUS, "idle");
+        tmux::test_mock::set(idle_pane, tmux::PANE_ATTENTION, "done");
+        assert!(!clear_waiting(idle_pane));
+        assert_eq!(
+            tmux::test_mock::get(idle_pane, tmux::PANE_STATUS).as_deref(),
+            Some("idle")
+        );
+        assert_eq!(
+            tmux::test_mock::get(idle_pane, tmux::PANE_ATTENTION).as_deref(),
+            Some("done")
+        );
+
+        let err_pane = "%CLEAR_ERR";
+        tmux::test_mock::set(err_pane, tmux::PANE_STATUS, "error");
+        tmux::test_mock::set(err_pane, tmux::PANE_WAIT_REASON, "boom");
+        assert!(!clear_waiting(err_pane));
+        assert_eq!(
+            tmux::test_mock::get(err_pane, tmux::PANE_STATUS).as_deref(),
+            Some("error")
+        );
+        assert_eq!(
+            tmux::test_mock::get(err_pane, tmux::PANE_WAIT_REASON).as_deref(),
+            Some("boom")
+        );
+
+        let shell_pane = "%CLEAR_SHELL";
+        assert!(!clear_waiting(shell_pane));
+        assert!(!tmux::test_mock::contains(shell_pane, tmux::PANE_STATUS));
+    }
+
+    #[test]
+    fn flag_waiting_only_transitions_from_running() {
+        // H-agy-1: if Stop landed between capture-pane and flag_waiting,
+        // the finished pane must stay `idle` + `done`.
+        let _guard = tmux::test_mock::install();
+
+        let idle_pane = "%FLAG_IDLE";
+        tmux::test_mock::set(idle_pane, tmux::PANE_STATUS, "idle");
+        tmux::test_mock::set(idle_pane, tmux::PANE_ATTENTION, "done");
+        assert!(!flag_waiting(idle_pane, "permission"));
+        assert_eq!(
+            tmux::test_mock::get(idle_pane, tmux::PANE_STATUS).as_deref(),
+            Some("idle")
+        );
+        assert_eq!(
+            tmux::test_mock::get(idle_pane, tmux::PANE_ATTENTION).as_deref(),
+            Some("done")
+        );
+
+        let running_pane = "%FLAG_RUN";
+        tmux::test_mock::set(running_pane, tmux::PANE_STATUS, "running");
+        assert!(flag_waiting(running_pane, "permission"));
+        assert_eq!(
+            tmux::test_mock::get(running_pane, tmux::PANE_STATUS).as_deref(),
+            Some("waiting")
+        );
+        assert_eq!(
+            tmux::test_mock::get(running_pane, tmux::PANE_WAIT_REASON).as_deref(),
+            Some("permission")
+        );
+        assert_eq!(
+            tmux::test_mock::get(running_pane, tmux::PANE_ATTENTION).as_deref(),
+            Some("notification")
+        );
+    }
+
+    #[test]
+    fn failed_capture_holds_waiting_state_without_clearing() {
+        // H-agy-2: capture-pane failure returns None and must never flip
+        // a live waiting prompt back to running.
+        let _guard = tmux::test_mock::install();
+        let pane = "%CAP_FAIL";
+        tmux::test_mock::set(pane, tmux::PANE_STATUS, "waiting");
+        tmux::test_mock::set(pane, tmux::PANE_WAIT_REASON, "permission");
+        tmux::test_mock::set(pane, tmux::PANE_ATTENTION, "notification");
+
+        let mut notified = Vec::new();
+        process_approval_batch(
+            &[(pane.to_string(), true)],
+            |_| None,
+            |id| notified.push(id.to_string()),
+        );
+
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("waiting"),
+            "a failed capture must hold the waiting status"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_WAIT_REASON).as_deref(),
+            Some("permission")
+        );
+        assert!(notified.is_empty());
+    }
+
+    #[test]
+    fn batch_transitions_prompt_open_keep_clear_and_stop_race() {
+        // End-to-end state machine checks for process_approval_batch:
+        // 1. running + prompt visible -> flags waiting and notifies
+        // 2. waiting + prompt still visible -> no-op (does not re-light cleared attention)
+        // 3. waiting + prompt gone -> clears back to running and notifies
+        // 4. waiting snapshot + racing Stop (live idle) + prompt gone -> no-op
+        let _guard = tmux::test_mock::install();
+        let pane = "%BATCH_FLOW";
+        tmux::test_mock::set(pane, tmux::PANE_STATUS, "running");
+
+        let mut notified = Vec::new();
+        process_approval_batch(
+            &[(pane.to_string(), false)],
+            |_| Some(vec!["Run this command?".into()]),
+            |id| notified.push(id.to_string()),
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("waiting")
+        );
+        assert_eq!(notified, vec![pane]);
+
+        // User focused the pane, clearing attention; prompt is still visible.
+        tmux::unset_pane_option(pane, tmux::PANE_ATTENTION);
+        notified.clear();
+        process_approval_batch(
+            &[(pane.to_string(), true)],
+            |_| Some(vec!["Run this command?".into()]),
+            |id| notified.push(id.to_string()),
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("waiting")
+        );
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_ATTENTION),
+            "a still-visible prompt must not re-light cleared attention"
+        );
+        assert!(notified.is_empty());
+
+        // Prompt answered: clears back to running.
+        process_approval_batch(
+            &[(pane.to_string(), true)],
+            |_| Some(vec!["● Running command".into()]),
+            |id| notified.push(id.to_string()),
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("running")
+        );
+        assert_eq!(notified, vec![pane]);
+
+        // Racing Stop: snapshot saw waiting, but Stop already set idle+done.
+        tmux::test_mock::set(pane, tmux::PANE_STATUS, "idle");
+        tmux::test_mock::set(pane, tmux::PANE_ATTENTION, "done");
+        notified.clear();
+        process_approval_batch(
+            &[(pane.to_string(), true)],
+            |_| Some(vec!["❯".into()]),
+            |id| notified.push(id.to_string()),
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("idle"),
+            "a racing Stop must not be overwritten back to running"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_ATTENTION).as_deref(),
+            Some("done")
+        );
+        assert!(notified.is_empty());
     }
 }

@@ -33,13 +33,15 @@ pub struct ScannedNames {
 }
 
 pub fn scan_session_names() -> ScannedNames {
-    let (mut map, derived) = scan_claude_session_names();
+    let (mut map, mut derived) = scan_claude_session_names();
     for (session_id, name) in scan_hermes_session_titles() {
         map.insert(session_id, name);
     }
-    for (session_id, name) in scan_antigravity_session_titles() {
+    let (agy_names, agy_derived) = scan_antigravity_session_titles();
+    for (session_id, name) in agy_names {
         map.insert(session_id, name);
     }
+    derived.extend(agy_derived);
     for (session_id, name) in scan_opencode_session_titles() {
         map.insert(session_id, name);
     }
@@ -164,9 +166,9 @@ fn antigravity_summaries_db() -> Option<PathBuf> {
 /// Missing `sqlite3` binary, unreadable DB, or any query failure yields an
 /// empty map: Antigravity rows then keep the plain agent label. `-readonly`
 /// keeps the probe from taking write locks on the live WAL database.
-fn scan_antigravity_session_titles() -> HashMap<String, String> {
+fn scan_antigravity_session_titles() -> (HashMap<String, String>, HashSet<String>) {
     let Some(db) = antigravity_summaries_db() else {
-        return HashMap::new();
+        return (HashMap::new(), HashSet::new());
     };
     let mut command = Command::new("sqlite3");
     command.arg("-json").arg("-readonly").arg(&db).arg(format!(
@@ -174,27 +176,37 @@ fn scan_antigravity_session_titles() -> HashMap<String, String> {
               ORDER BY last_modified_time DESC LIMIT {HERMES_TITLE_LIMIT}"
     ));
     let Ok(output) = subprocess::run_with_timeout(&mut command, HERMES_QUERY_TIMEOUT) else {
-        return HashMap::new();
+        return (HashMap::new(), HashSet::new());
     };
     if !output.status.success() {
-        return HashMap::new();
+        return (HashMap::new(), HashSet::new());
     }
     parse_antigravity_titles(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Collapse internal newlines and whitespace runs into single spaces so a
+/// multi-line preview cannot corrupt single-line sidebar row rendering.
+fn normalize_single_line(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Parse `sqlite3 -json` output
 /// (`[{"conversation_id": "...", "title": "...", "preview": "..."}, ...]`).
 /// Same degradation rules as [`parse_hermes_titles`]: a row with no usable
 /// name is skipped, never an error. `title` wins over `preview` because a
-/// user-set `/title` label should not be masked by the auto-title.
-fn parse_antigravity_titles(json: &str) -> HashMap<String, String> {
+/// user-set `/title` label should not be masked by the auto-title. Rows
+/// that fall back to `preview` are recorded in the returned `derived` set
+/// so `@sidebar_worktree_titles` prefers worktree names over auto-generated
+/// previews (L-agy-2).
+fn parse_antigravity_titles(json: &str) -> (HashMap<String, String>, HashSet<String>) {
     let Ok(rows) = serde_json::from_str::<serde_json::Value>(json.trim()) else {
-        return HashMap::new();
+        return (HashMap::new(), HashSet::new());
     };
     let Some(rows) = rows.as_array() else {
-        return HashMap::new();
+        return (HashMap::new(), HashSet::new());
     };
     let mut map = HashMap::new();
+    let mut derived = HashSet::new();
     for row in rows {
         let Some(id) = row
             .get("conversation_id")
@@ -206,23 +218,23 @@ fn parse_antigravity_titles(json: &str) -> HashMap<String, String> {
         if id.is_empty() {
             continue;
         }
-        let title = row
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        let preview = row
-            .get("preview")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        let name = if title.is_empty() { preview } else { title };
+        let title = normalize_single_line(row.get("title").and_then(|v| v.as_str()).unwrap_or(""));
+        let preview =
+            normalize_single_line(row.get("preview").and_then(|v| v.as_str()).unwrap_or(""));
+        let (name, is_derived) = if title.is_empty() {
+            (preview, true)
+        } else {
+            (title, false)
+        };
         if name.is_empty() {
             continue;
         }
-        map.insert(id.to_string(), name.to_string());
+        if is_derived {
+            derived.insert(id.to_string());
+        }
+        map.insert(id.to_string(), name);
     }
-    map
+    (map, derived)
 }
 
 /// Return the path to OpenCode's session store, when present.
@@ -292,33 +304,38 @@ mod tests {
     fn parse_antigravity_titles_reads_rows() {
         // Real row shape from conversation_summaries.db: the auto-title is
         // in `preview` and `title` is the (usually empty) /title column.
-        let map = parse_antigravity_titles(
+        let (map, derived) = parse_antigravity_titles(
             r#"[{"conversation_id":"b1d69df5-58e7","title":"","preview":"Migrating Inference To Uv"},
-                {"conversation_id":"39d1b6d7-7983","title":"","preview":"Creating Makefile For Inference"},
+                {"conversation_id":"39d1b6d7-7983","title":"","preview":"Creating Makefile\nFor Inference"},
                 {"conversation_id":"6b5ea64f-27f8","title":"Renamed by /title","preview":"Auto Title"}]"#,
         );
         assert_eq!(map.len(), 3);
         assert_eq!(map["b1d69df5-58e7"], "Migrating Inference To Uv");
+        // L-agy-2: embedded newlines in preview collapse to single spaces.
         assert_eq!(map["39d1b6d7-7983"], "Creating Makefile For Inference");
         // A user-set title wins over the auto-generated preview.
         assert_eq!(map["6b5ea64f-27f8"], "Renamed by /title");
+        // Preview fallbacks are marked derived; explicit /title labels are not.
+        assert!(derived.contains("b1d69df5-58e7"));
+        assert!(derived.contains("39d1b6d7-7983"));
+        assert!(!derived.contains("6b5ea64f-27f8"));
     }
 
     #[test]
     fn parse_antigravity_titles_empty_output_is_empty_map() {
-        assert!(parse_antigravity_titles("").is_empty());
-        assert!(parse_antigravity_titles("[]").is_empty());
+        assert!(parse_antigravity_titles("").0.is_empty());
+        assert!(parse_antigravity_titles("[]").0.is_empty());
     }
 
     #[test]
     fn parse_antigravity_titles_malformed_output_is_empty_map() {
-        assert!(parse_antigravity_titles("not json").is_empty());
-        assert!(parse_antigravity_titles("{\"id\":\"x\"}").is_empty());
+        assert!(parse_antigravity_titles("not json").0.is_empty());
+        assert!(parse_antigravity_titles("{\"id\":\"x\"}").0.is_empty());
     }
 
     #[test]
     fn parse_antigravity_titles_skips_unnamed_and_incomplete_rows() {
-        let map = parse_antigravity_titles(
+        let (map, derived) = parse_antigravity_titles(
             r#"[{"conversation_id":"a","title":"","preview":""},
                 {"conversation_id":"","title":"empty id"},
                 {"preview":"no id"},
@@ -326,6 +343,7 @@ mod tests {
         );
         assert_eq!(map.len(), 1);
         assert_eq!(map["b"], "spaced");
+        assert!(derived.is_empty());
     }
 
     #[test]

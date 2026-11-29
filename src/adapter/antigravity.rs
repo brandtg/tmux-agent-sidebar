@@ -89,9 +89,9 @@ impl AntigravityAdapter {
 fn normalize_tool_name(raw: &str) -> String {
     let canonical = match raw {
         "run_command" => CanonicalTool::Bash,
-        "view_file" => CanonicalTool::Read,
-        "write_to_file" => CanonicalTool::Write,
-        "replace_file_content" | "multi_replace_file_content" => CanonicalTool::Edit,
+        "view_file" | "read_file" => CanonicalTool::Read,
+        "write_to_file" | "write_file" => CanonicalTool::Write,
+        "replace_file_content" | "multi_replace_file_content" | "edit_file" => CanonicalTool::Edit,
         "find_by_name" => CanonicalTool::Glob,
         "grep_search" => CanonicalTool::Grep,
         "search_web" => CanonicalTool::WebSearch,
@@ -105,7 +105,7 @@ fn normalize_tool_name(raw: &str) -> String {
 }
 
 /// Antigravity tool arguments use PascalCase keys (`CommandLine`,
-/// `TargetFile`, …); the label extractor wants Claude-style lowercase
+/// `TargetFile`, `Path`, …); the label extractor wants Claude-style lowercase
 /// keys. Canonical keys are added alongside the originals so raw-payload
 /// consumers still see them (same convention as the Hermes adapter).
 fn normalize_tool_input(tool_name: &str, input: Value) -> Value {
@@ -126,10 +126,15 @@ fn normalize_tool_input(tool_name: &str, input: Value) -> Value {
         "write_to_file" | "replace_file_content" | "multi_replace_file_content" => {
             alias(map, "TargetFile", "file_path");
         }
+        "read_file" | "write_file" | "edit_file" => alias(map, "Path", "file_path"),
         "find_by_name" => alias(map, "Pattern", "pattern"),
         "grep_search" => alias(map, "Query", "pattern"),
-        "search_web" => {}
+        "search_web" => alias(map, "Query", "query"),
         "read_url_content" => alias(map, "Url", "url"),
+        "invoke_subagent" => {
+            alias(map, "Role", "description");
+            alias(map, "TypeName", "description");
+        }
         "send_message" => alias(map, "Recipient", "to"),
         "ask_question" => {}
         _ => {}
@@ -195,24 +200,32 @@ fn transcript_tail(path: &str) -> String {
     tail
 }
 
-/// Content of the last transcript step whose `type` matches, parsed
-/// line-by-line from the tail. Lines that fail to parse, name a different
-/// step type, or carry no content are skipped — the transcript is an
+/// Content of the last explicit user prompt step in `tail`.
+///
+/// Lines that fail to parse, name a different step type, come from a
+/// non-user source (e.g. `SYSTEM` task/timer notifications that also land
+/// as `USER_INPUT`), or carry no content are skipped — the transcript is an
 /// upstream implementation detail and must degrade, never error.
-fn last_step_content(tail: &str, step_type: &str) -> Option<String> {
+fn last_user_prompt_content(tail: &str) -> Option<String> {
     let mut found = None;
     for line in tail.lines() {
         // Cheap pre-filter: one substring check per line instead of a JSON
-        // parse per line on transcripts with hundreds of steps. The bare
-        // type name is enough of a filter — false positives only cost a
-        // failed parse + type check.
-        if !line.contains(step_type) {
+        // parse per line on transcripts with hundreds of steps.
+        if !line.contains("USER_INPUT") {
             continue;
         }
         let Ok(step) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if step.get("type").and_then(|v| v.as_str()) != Some(step_type) {
+        if step.get("type").and_then(|v| v.as_str()) != Some("USER_INPUT") {
+            continue;
+        }
+        // Skip system/model-injected USER_INPUT records (timers, background
+        // task notifications, subagent replies); accept USER_EXPLICIT or
+        // records without a source field (minimal fixtures).
+        if let Some(source) = step.get("source").and_then(|v| v.as_str())
+            && source != "USER_EXPLICIT"
+        {
             continue;
         }
         let content = step.get("content").and_then(|v| v.as_str()).unwrap_or("");
@@ -224,16 +237,45 @@ fn last_step_content(tail: &str, step_type: &str) -> Option<String> {
     found
 }
 
+/// Content of the last `PLANNER_RESPONSE` step belonging to the current
+/// turn (i.e., after the newest `USER_INPUT` step in `tail`).
+///
+/// Bounding at `USER_INPUT` prevents a turn that ends without a text
+/// response (`USER_CANCELED`, `MAX_INVOCATIONS`, tool-only turn, or flush
+/// lag) from leaking the previous turn's assistant message into
+/// `@pane_prompt` and desktop notifications.
+fn last_turn_response_content(tail: &str) -> Option<String> {
+    let mut found = None;
+    for line in tail.lines() {
+        if !line.contains("PLANNER_RESPONSE") && !line.contains("USER_INPUT") {
+            continue;
+        }
+        let Ok(step) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match step.get("type").and_then(|v| v.as_str()) {
+            Some("USER_INPUT") => {
+                found = None;
+            }
+            Some("PLANNER_RESPONSE") => {
+                let content = step.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                if !content.is_empty() {
+                    found = Some(content.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 /// The user's prompt for the turn, from the newest `USER_INPUT` transcript
 /// step. agy wraps it in a `<USER_REQUEST>` envelope followed by an
 /// `<ADDITIONAL_METADATA>` block (timestamp, cwd, …) — only the envelope's
 /// inner text is the prompt as typed.
 fn transcript_prompt(input: &Value) -> String {
-    let raw = last_step_content(
-        &transcript_tail(json_str(input, "transcriptPath")),
-        "USER_INPUT",
-    )
-    .unwrap_or_default();
+    let raw = last_user_prompt_content(&transcript_tail(json_str(input, "transcriptPath")))
+        .unwrap_or_default();
     match raw.split_once("<USER_REQUEST>\n") {
         Some((_, rest)) => match rest.split_once("\n</USER_REQUEST>") {
             Some((prompt, _)) => prompt.to_string(),
@@ -244,15 +286,13 @@ fn transcript_prompt(input: &Value) -> String {
 }
 
 /// The final assistant response, from the last `PLANNER_RESPONSE` step with
-/// content. `GENERIC` steps are tool-result renderings, and tool-call turns
-/// carry `tool_calls` without content — both are skipped, leaving the last
-/// visible model message, which is what the response preview shows.
+/// content in the current turn. `GENERIC` steps are tool-result renderings,
+/// and tool-call turns carry `tool_calls` without content — both are
+/// skipped, leaving the last visible model message, which is what the
+/// response preview shows.
 fn transcript_response(input: &Value) -> String {
-    last_step_content(
-        &transcript_tail(json_str(input, "transcriptPath")),
-        "PLANNER_RESPONSE",
-    )
-    .unwrap_or_default()
+    last_turn_response_content(&transcript_tail(json_str(input, "transcriptPath")))
+        .unwrap_or_default()
 }
 
 impl EventAdapter for AntigravityAdapter {
@@ -265,11 +305,12 @@ impl EventAdapter for AntigravityAdapter {
             "stop" => {
                 // Normal completions end with e.g. `model_stop` /
                 // `NO_TOOL_CALL`; a turn that died from a system error
-                // carries reason `error` and/or a populated `error` field.
-                // Anything else is a completed turn.
+                // carries reason `ERROR` (protojson enum) / `error` and/or
+                // a populated `error` field. Anything else is a completed
+                // turn.
                 let reason = json_str(input, "terminationReason");
                 let error = json_str(input, "error");
-                if reason == "error" || !error.is_empty() {
+                if reason.eq_ignore_ascii_case("error") || !error.is_empty() {
                     let detail = if error.is_empty() { reason } else { error };
                     return Some(base(input).stop_failure(detail.to_string()));
                 }
@@ -293,7 +334,9 @@ impl EventAdapter for AntigravityAdapter {
                         json_value_or_null(&tool_call, "args"),
                     ),
                     tool_response: tool_response(input),
-                    session_id: optional_str(input, "session_id"),
+                    // Antigravity payloads carry `conversationId` (protojson
+                    // camelCase), matching `base()` above.
+                    session_id: optional_str(input, "conversationId"),
                 })
             }
             _ => None,
@@ -834,6 +877,206 @@ mod tests {
                 .parse("notification", &json!({}))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn stop_with_uppercase_error_reason_and_empty_error_maps_to_stop_failure() {
+        // H-agy-4: upstream protojson ExecutorTerminationReason enum emits
+        // uppercase "ERROR" (not lowercase "error"). Even when `error` is
+        // empty, the turn must land as StopFailure instead of a plain Stop.
+        let event = AntigravityAdapter
+            .parse(
+                "stop",
+                &json!({
+                    "terminationReason": "ERROR",
+                    "error": "",
+                    "conversationId": "conv-err",
+                    "workspacePaths": ["/tmp/w"]
+                }),
+            )
+            .unwrap();
+        match event {
+            AgentEvent::StopFailure { error, .. } => assert_eq!(error, "ERROR"),
+            other => panic!("expected StopFailure, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn activity_log_extracts_conversation_id_as_session_id() {
+        // H-agy-5: Antigravity PostToolUse payloads use camelCase
+        // `conversationId`, not snake_case `session_id`.
+        let event = AntigravityAdapter
+            .parse(
+                "activity-log",
+                &json!({
+                    "conversationId": "conv-post-tool",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}
+                }),
+            )
+            .unwrap();
+        match event {
+            AgentEvent::ActivityLog { session_id, .. } => {
+                assert_eq!(session_id.as_deref(), Some("conv-post-tool"));
+            }
+            other => panic!("expected ActivityLog, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn activity_log_normalizes_cli_file_and_subagent_tools() {
+        // M-agy-1: current agy CLI tools (`read_file`, `write_file`,
+        // `edit_file` with `Path`) and `invoke_subagent` (`Role`/`TypeName`)
+        // plus `search_web` (`Query`) normalize onto canonical vocabulary.
+        for (raw, canonical) in [
+            ("read_file", "Read"),
+            ("write_file", "Write"),
+            ("edit_file", "Edit"),
+        ] {
+            let event = AntigravityAdapter
+                .parse(
+                    "activity-log",
+                    &json!({
+                        "toolCall": {"name": raw, "args": {"Path": "/tmp/w/src/lib.rs"}},
+                        "error": ""
+                    }),
+                )
+                .unwrap();
+            match event {
+                AgentEvent::ActivityLog {
+                    tool_name,
+                    tool_input,
+                    ..
+                } => {
+                    assert_eq!(tool_name, canonical, "{raw}");
+                    assert_eq!(
+                        tool_input.get("file_path").and_then(|v| v.as_str()),
+                        Some("/tmp/w/src/lib.rs"),
+                        "{raw}"
+                    );
+                }
+                other => panic!("expected ActivityLog, got {:?}", other),
+            }
+        }
+
+        let sub = AntigravityAdapter
+            .parse(
+                "activity-log",
+                &json!({
+                    "toolCall": {
+                        "name": "invoke_subagent",
+                        "args": {"Role": "Codebase Researcher", "TypeName": "research", "Prompt": "audit"}
+                    }
+                }),
+            )
+            .unwrap();
+        match sub {
+            AgentEvent::ActivityLog {
+                tool_name,
+                tool_input,
+                ..
+            } => {
+                assert_eq!(tool_name, "Agent");
+                assert_eq!(
+                    tool_input.get("description").and_then(|v| v.as_str()),
+                    Some("Codebase Researcher")
+                );
+            }
+            other => panic!("expected ActivityLog, got {:?}", other),
+        }
+
+        let search = AntigravityAdapter
+            .parse(
+                "activity-log",
+                &json!({
+                    "toolCall": {"name": "search_web", "args": {"Query": "ratatui docs"}}
+                }),
+            )
+            .unwrap();
+        match search {
+            AgentEvent::ActivityLog {
+                tool_name,
+                tool_input,
+                ..
+            } => {
+                assert_eq!(tool_name, "WebSearch");
+                assert_eq!(
+                    tool_input.get("query").and_then(|v| v.as_str()),
+                    Some("ratatui docs")
+                );
+            }
+            other => panic!("expected ActivityLog, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn stop_does_not_leak_previous_turns_response() {
+        // M-agy-2: a turn that stops without emitting a text
+        // PLANNER_RESPONSE (USER_CANCELED, MAX_INVOCATIONS, tool-only turn)
+        // must not leak Turn 1's response into Turn 2's Stop event.
+        let dir = std::env::temp_dir().join("agy_adapter_stop_turn_bound");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("transcript.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"content\":\"<USER_REQUEST>\\nturn 1\\n</USER_REQUEST>\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Turn 1 final reply\"}\n",
+                "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"content\":\"<USER_REQUEST>\\nturn 2\\n</USER_REQUEST>\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"run_command\"}]}\n"
+            ),
+        )
+        .unwrap();
+        let event = AntigravityAdapter
+            .parse(
+                "stop",
+                &json!({
+                    "terminationReason": "USER_CANCELED",
+                    "error": "",
+                    "transcriptPath": path.to_string_lossy()
+                }),
+            )
+            .unwrap();
+        match event {
+            AgentEvent::Stop { last_message, .. } => {
+                assert_eq!(
+                    last_message, "",
+                    "a turn with no text response must not reuse the prior turn's reply"
+                );
+            }
+            other => panic!("expected Stop, got {:?}", other),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn user_prompt_submit_skips_system_sourced_user_input() {
+        // M-agy-2: SYSTEM-sourced USER_INPUT records (timers, background
+        // task notifications, subagent messages) must not overwrite the
+        // user's explicit prompt.
+        let dir = std::env::temp_dir().join("agy_adapter_prompt_system_source");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("transcript.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"content\":\"<USER_REQUEST>\\nreal user prompt\\n</USER_REQUEST>\"}\n",
+                "{\"type\":\"USER_INPUT\",\"source\":\"SYSTEM\",\"content\":\"background task completed\"}\n"
+            ),
+        )
+        .unwrap();
+        let event = AntigravityAdapter
+            .parse(
+                "user-prompt-submit",
+                &json!({"transcriptPath": path.to_string_lossy()}),
+            )
+            .unwrap();
+        match event {
+            AgentEvent::UserPromptSubmit { prompt, .. } => {
+                assert_eq!(prompt, "real user prompt");
+            }
+            other => panic!("expected UserPromptSubmit, got {:?}", other),
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
