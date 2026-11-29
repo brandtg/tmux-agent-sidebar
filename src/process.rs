@@ -495,14 +495,7 @@ pub(crate) fn process_matches_agent(info: &ProcessInfo, agent_name: &str) -> boo
     if agent_name == HERMES_AGENT && process_matches_hermes_launcher(info) {
         return true;
     }
-    // Antigravity's executable is `agy` (see `AGY_BIN`), so its process
-    // `comm` never equals the "antigravity" agent label. Match the binary
-    // name explicitly or the stale-state sweep reads live panes as dead.
-    if agent_name == ANTIGRAVITY_AGENT && strip_exe_suffix(command_basename(&info.comm)) == AGY_BIN
-    {
-        return true;
-    }
-    if strip_exe_suffix(command_basename(&info.comm)) == agent_name {
+    if basename_matches_agent(command_basename(&info.comm), agent_name) {
         return true;
     }
 
@@ -513,6 +506,29 @@ pub(crate) fn process_matches_agent(info: &ProcessInfo, agent_name: &str) -> boo
     // as "agent dead" by the port-scan sweep (which would wipe their
     // metadata mid-session).
     argv_tokens_match_agent(&info.args, agent_name)
+}
+
+/// Whether an executable basename names `agent_name`.
+///
+/// Antigravity's executable is `agy` (see `AGY_BIN`) rather than its
+/// `"antigravity"` label, and its in-place self-updater renames the live
+/// binary on disk to `agy.<timestamp>.old` while the session keeps running
+/// (M-agy-3). Matching both here keeps `comm` and `argv` checks in sync.
+fn basename_matches_agent(basename: &str, agent_name: &str) -> bool {
+    let base = strip_exe_suffix(basename);
+    if base == agent_name {
+        return true;
+    }
+    agent_name == ANTIGRAVITY_AGENT && is_agy_binary_name(base)
+}
+
+fn is_agy_binary_name(base: &str) -> bool {
+    if base == AGY_BIN {
+        return true;
+    }
+    base.strip_prefix("agy.")
+        .and_then(|rest| rest.strip_suffix(".old"))
+        .is_some_and(|digits| !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// Package runners whose argv carries the agent as a bare package name
@@ -531,7 +547,7 @@ fn argv_tokens_match_agent(args: &str, agent_name: &str) -> bool {
     let tokens: Vec<&str> = args.split_whitespace().collect();
     tokens.iter().enumerate().any(|(index, raw_token)| {
         let token = raw_token.trim_matches('"');
-        if command_basename(token) != agent_name {
+        if !basename_matches_agent(command_basename(token), agent_name) {
             return false;
         }
         if token.contains('/') {
@@ -646,6 +662,44 @@ mod tests {
                 args: "agy".to_string(),
             },
             "claude",
+        ));
+        // M-agy-3: wrapper/shim launches, macOS 16-byte truncated comm,
+        // and self-updated `agy.<timestamp>.old` binaries must match via
+        // argv while still rejecting bare data mentions (`grep agy ...`).
+        assert!(process_matches_agent(
+            &ProcessInfo {
+                comm: "/Users/greg-bran".to_string(),
+                args: "/Users/greg-brandt/.local/bin/agy".to_string(),
+            },
+            "antigravity",
+        ));
+        assert!(process_matches_agent(
+            &ProcessInfo {
+                comm: "exe".to_string(),
+                args: "/home/u/.local/bin/agy.1795915964896271128.old".to_string(),
+            },
+            "antigravity",
+        ));
+        assert!(process_matches_agent(
+            &ProcessInfo {
+                comm: "node".to_string(),
+                args: "npx agy".to_string(),
+            },
+            "antigravity",
+        ));
+        assert!(!process_matches_agent(
+            &ProcessInfo {
+                comm: "grep".to_string(),
+                args: "grep agy notes.txt".to_string(),
+            },
+            "antigravity",
+        ));
+        assert!(!process_matches_agent(
+            &ProcessInfo {
+                comm: "exe".to_string(),
+                args: "/home/u/.local/bin/agy.notdigits.old".to_string(),
+            },
+            "antigravity",
         ));
     }
 
