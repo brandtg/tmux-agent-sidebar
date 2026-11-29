@@ -90,6 +90,9 @@ pub fn run(
     // overwrite fresher state — only one request is outstanding at a time
     // (audit 2026-11-25 M-state-3).
     let mut git_info_in_flight = false;
+    // Same single-in-flight coalescing for the port-scan worker so slow
+    // `ps`/`lsof` subprocesses cannot build an unbounded backlog.
+    let mut port_scan_in_flight = false;
 
     loop {
         if needs_redraw {
@@ -330,9 +333,14 @@ pub fn run(
             // `setup::init_state` and this never fires there.
             let sidebar_gained_focus =
                 !previous_sidebar_focused && state.focus_state.sidebar_focused;
-            // Hand the queued port scan (if due) to its worker.
-            if let Some(targets) = state.take_pending_port_scan() {
-                let _ = port_scan_tx.send(targets);
+            // Hand the queued port scan (if due) to its worker, coalescing
+            // onto one in-flight request so slow `ps`/`lsof` subprocesses
+            // cannot pile up stale work on the channel.
+            if let Some(targets) = state.take_pending_port_scan()
+                && !port_scan_in_flight
+                && port_scan_tx.send(targets).is_ok()
+            {
+                port_scan_in_flight = true;
             }
             // Hand the queued approval scan (if due) to its worker, which
             // writes the waiting state onto the pane options directly.
@@ -465,9 +473,12 @@ pub fn run(
             needs_redraw = true;
         }
 
-        while let Some(scanned) = port_scan_rx.try_recv().ok().flatten() {
-            state.apply_process_snapshot(scanned);
-            needs_redraw = true;
+        while let Ok(maybe_scanned) = port_scan_rx.try_recv() {
+            port_scan_in_flight = false;
+            if let Some(scanned) = maybe_scanned {
+                state.apply_process_snapshot(scanned);
+                needs_redraw = true;
+            }
         }
 
         while let Ok(result) = popup_op_rx.try_recv() {

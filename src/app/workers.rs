@@ -238,8 +238,23 @@ pub(super) fn port_scan_loop(
     rx: &mpsc::Receiver<Vec<PaneScanTarget>>,
     tx: &mpsc::Sender<Option<PaneProcessSnapshot>>,
 ) {
-    while let Ok(targets) = rx.recv() {
-        let scanned = port::scan_pane_processes(&targets);
+    port_scan_loop_with(rx, tx, port::scan_pane_processes);
+}
+
+fn port_scan_loop_with<F>(
+    rx: &mpsc::Receiver<Vec<PaneScanTarget>>,
+    tx: &mpsc::Sender<Option<PaneProcessSnapshot>>,
+    mut scan: F,
+) where
+    F: FnMut(&[PaneScanTarget]) -> Option<PaneProcessSnapshot>,
+{
+    while let Ok(mut targets) = rx.recv() {
+        // Drain any fresher target sets queued while the previous scan was
+        // running so the worker always scans the latest pane set.
+        while let Ok(newer) = rx.try_recv() {
+            targets = newer;
+        }
+        let scanned = scan(&targets);
         if tx.send(scanned).is_err() {
             return;
         }
@@ -830,5 +845,36 @@ mod approval_tests {
             Some("done")
         );
         assert!(notified.is_empty());
+    }
+
+    #[test]
+    fn port_scan_loop_coalesces_queued_target_sets_to_latest() {
+        let (req_tx, req_rx) = mpsc::channel();
+        let (res_tx, res_rx) = mpsc::channel();
+        let target = |id: &str| PaneScanTarget {
+            pane_id: id.into(),
+            pane_pid: Some(1),
+            agent: crate::tmux::AgentType::Claude,
+            kind: crate::port::PaneKind::Agent,
+        };
+        req_tx.send(vec![target("%1")]).unwrap();
+        req_tx.send(vec![target("%2")]).unwrap();
+        req_tx.send(vec![target("%3")]).unwrap();
+        drop(req_tx);
+
+        let mut seen = Vec::new();
+        port_scan_loop_with(&req_rx, &res_tx, |targets| {
+            seen.push(
+                targets
+                    .iter()
+                    .map(|t| t.pane_id.clone())
+                    .collect::<Vec<_>>(),
+            );
+            None
+        });
+
+        assert_eq!(seen, vec![vec!["%3".to_string()]]);
+        assert!(matches!(res_rx.try_recv(), Ok(None)));
+        assert!(res_rx.try_recv().is_err());
     }
 }

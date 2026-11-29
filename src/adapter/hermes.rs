@@ -235,6 +235,7 @@ impl EventAdapter for HermesAdapter {
                 Some(AgentEvent::SubagentStart {
                     agent_type: role.into(),
                     agent_id: optional_str(&extra(input), "child_subagent_id"),
+                    session_id: optional_str(input, "session_id"),
                 })
             }
             "subagent-stop" => {
@@ -250,6 +251,7 @@ impl EventAdapter for HermesAdapter {
                     agent_id: optional_str(&extra(input), "child_subagent_id"),
                     last_message: json_str(&extra(input), "child_summary").into(),
                     transcript_path: String::new(),
+                    session_id: optional_str(input, "session_id"),
                 })
             }
             "activity-log" => {
@@ -646,9 +648,11 @@ mod tests {
             AgentEvent::SubagentStart {
                 agent_type,
                 agent_id,
+                session_id,
             } => {
                 assert_eq!(agent_type, "leaf");
                 assert_eq!(agent_id, Some("sa-1".into()));
+                assert_eq!(session_id, Some("sess_h1".into()));
             }
             other => panic!("expected SubagentStart, got {:?}", other),
         }
@@ -666,10 +670,12 @@ mod tests {
             AgentEvent::SubagentStop {
                 agent_type,
                 last_message,
+                session_id,
                 ..
             } => {
                 assert_eq!(agent_type, "leaf");
                 assert_eq!(last_message, "done");
+                assert_eq!(session_id, Some("sess_h1".into()));
             }
             other => panic!("expected SubagentStop, got {:?}", other),
         }

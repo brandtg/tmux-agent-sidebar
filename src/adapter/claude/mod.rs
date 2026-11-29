@@ -229,6 +229,7 @@ impl EventAdapter for ClaudeAdapter {
                 Some(AgentEvent::SubagentStart {
                     agent_type: agent_type.into(),
                     agent_id: optional_str(input, "agent_id"),
+                    session_id: optional_str(input, "session_id"),
                 })
             }
             "subagent-stop" => {
@@ -241,6 +242,7 @@ impl EventAdapter for ClaudeAdapter {
                     agent_id: optional_str(input, "agent_id"),
                     last_message: json_str(input, "last_assistant_message").into(),
                     transcript_path: json_str(input, "agent_transcript_path").into(),
+                    session_id: optional_str(input, "session_id"),
                 })
             }
             "tool-start" => Some(base(input).tool_start(json_str(input, "tool_name").into())),
@@ -266,15 +268,18 @@ impl EventAdapter for ClaudeAdapter {
             "task-created" => Some(AgentEvent::TaskCreated {
                 task_id: json_str(input, "task_id").into(),
                 task_subject: json_str(input, "task_subject").into(),
+                session_id: optional_str(input, "session_id"),
             }),
             "task-completed" => Some(AgentEvent::TaskCompleted {
                 task_id: json_str(input, "task_id").into(),
                 task_subject: json_str(input, "task_subject").into(),
+                session_id: optional_str(input, "session_id"),
             }),
             "teammate-idle" => Some(AgentEvent::TeammateIdle {
                 teammate_name: json_str(input, "teammate_name").into(),
                 team_name: json_str(input, "team_name").into(),
                 idle_reason: json_str(input, "idle_reason").into(),
+                session_id: optional_str(input, "session_id"),
             }),
             _ => None,
         }

@@ -130,16 +130,17 @@ fn parse_hermes_titles(json: &str) -> HashMap<String, String> {
     };
     let mut map = HashMap::new();
     for row in rows {
-        let (Some(id), Some(title)) = (
+        let (Some(id), Some(raw_title)) = (
             row.get("id").and_then(|v| v.as_str()).map(str::trim),
-            row.get("title").and_then(|v| v.as_str()).map(str::trim),
+            row.get("title").and_then(|v| v.as_str()),
         ) else {
             continue;
         };
+        let title = normalize_single_line(raw_title);
         if id.is_empty() || title.is_empty() {
             continue;
         }
-        map.insert(id.to_string(), title.to_string());
+        map.insert(id.to_string(), title);
     }
     map
 }
@@ -287,12 +288,12 @@ fn parse_session_file(path: &std::path::Path) -> Option<(String, String, bool)> 
     let content = std::fs::read_to_string(path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&content).ok()?;
     let session_id = val.get("sessionId")?.as_str()?.trim();
-    let name = val.get("name")?.as_str()?.trim();
+    let name = normalize_single_line(val.get("name")?.as_str()?);
     if session_id.is_empty() || name.is_empty() {
         return None;
     }
     let derived = val.get("nameSource").and_then(|v| v.as_str()) == Some("derived");
-    Some((session_id.to_string(), name.to_string(), derived))
+    Some((session_id.to_string(), name, derived))
 }
 
 #[cfg(test)]
@@ -474,5 +475,30 @@ mod tests {
         );
         assert_eq!(map.len(), 1);
         assert_eq!(map["b"], "padded");
+    }
+
+    #[test]
+    fn parse_hermes_titles_collapses_embedded_newlines() {
+        let map = parse_hermes_titles(r#"[{"id":"h1","title":"Fix\n  the\tlogin\r\nflow"}]"#);
+        assert_eq!(map["h1"], "Fix the login flow");
+    }
+
+    #[test]
+    fn parse_session_file_collapses_embedded_newlines() {
+        let dir = std::env::temp_dir().join("session_test_multiline_name");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("12345.json");
+        fs::write(
+            &path,
+            r#"{"pid":12345,"sessionId":"abc-multiline","name":"Line one\n  line\ttwo","cwd":"/tmp"}"#,
+        )
+        .unwrap();
+
+        let parsed = parse_session_file(&path);
+        assert_eq!(
+            parsed,
+            Some(("abc-multiline".into(), "Line one line two".into(), false))
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

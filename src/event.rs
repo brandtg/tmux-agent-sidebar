@@ -90,12 +90,14 @@ pub enum AgentEvent {
     SubagentStart {
         agent_type: String,
         agent_id: Option<String>,
+        session_id: Option<String>,
     },
     SubagentStop {
         agent_type: String,
         agent_id: Option<String>,
         last_message: String,
         transcript_path: String,
+        session_id: Option<String>,
     },
     /// A tool call is about to execute (Claude `PreToolUse`). Carries only
     /// identity fields plus the tool name — it is the earliest "the agent
@@ -150,35 +152,46 @@ pub enum AgentEvent {
     TaskCreated {
         task_id: String,
         task_subject: String,
+        session_id: Option<String>,
     },
     TaskCompleted {
         task_id: String,
         task_subject: String,
+        session_id: Option<String>,
     },
     TeammateIdle {
         teammate_name: String,
         team_name: String,
         idle_reason: String,
+        session_id: Option<String>,
     },
 }
 
 impl AgentEvent {
     /// The session the event belongs to, when the agent's payload carries
-    /// one. Used by the hook dispatch trace to attribute debug lines.
+    /// one. Used by pane resolution (for environment-scrubbed hook processes
+    /// lacking `$TMUX_PANE`) and the hook dispatch trace. Exhaustive over
+    /// every variant so newly added events cannot silently drop session-id
+    /// routing.
     pub fn session_id(&self) -> Option<&str> {
         match self {
             Self::SessionStart { session_id, .. }
             | Self::SessionTitle { session_id, .. }
+            | Self::SessionEnd { session_id, .. }
             | Self::UserPromptSubmit { session_id, .. }
             | Self::Notification { session_id, .. }
             | Self::Stop { session_id, .. }
             | Self::StopFailure { session_id, .. }
+            | Self::SubagentStart { session_id, .. }
+            | Self::SubagentStop { session_id, .. }
             | Self::PermissionDenied { session_id, .. }
             | Self::ToolStart { session_id, .. }
             | Self::ToolFailure { session_id, .. }
             | Self::ActivityLog { session_id, .. }
-            | Self::CwdChanged { session_id, .. } => session_id.as_deref(),
-            _ => None,
+            | Self::CwdChanged { session_id, .. }
+            | Self::TaskCreated { session_id, .. }
+            | Self::TaskCompleted { session_id, .. }
+            | Self::TeammateIdle { session_id, .. } => session_id.as_deref(),
         }
     }
 
@@ -258,6 +271,55 @@ mod tests {
                 assert_eq!(agent_id.unwrap(), "abc-123");
             }
             _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn session_id_accessor_covers_session_end_and_subagent_and_task_events() {
+        let cases: &[AgentEvent] = &[
+            AgentEvent::SessionEnd {
+                end_reason: "exit".into(),
+                session_id: Some("s-end".into()),
+            },
+            AgentEvent::SubagentStart {
+                agent_type: "Explore".into(),
+                agent_id: Some("sub-1".into()),
+                session_id: Some("s-sub-start".into()),
+            },
+            AgentEvent::SubagentStop {
+                agent_type: "Explore".into(),
+                agent_id: Some("sub-1".into()),
+                last_message: String::new(),
+                transcript_path: String::new(),
+                session_id: Some("s-sub-stop".into()),
+            },
+            AgentEvent::TaskCreated {
+                task_id: "1".into(),
+                task_subject: "Work".into(),
+                session_id: Some("s-task-created".into()),
+            },
+            AgentEvent::TaskCompleted {
+                task_id: "1".into(),
+                task_subject: "Work".into(),
+                session_id: Some("s-task-completed".into()),
+            },
+            AgentEvent::TeammateIdle {
+                teammate_name: "rev".into(),
+                team_name: "dev".into(),
+                idle_reason: String::new(),
+                session_id: Some("s-teammate".into()),
+            },
+        ];
+        let expected = [
+            Some("s-end"),
+            Some("s-sub-start"),
+            Some("s-sub-stop"),
+            Some("s-task-created"),
+            Some("s-task-completed"),
+            Some("s-teammate"),
+        ];
+        for (event, want) in cases.iter().zip(expected) {
+            assert_eq!(event.session_id(), want, "event {:?}", event.kind());
         }
     }
 }

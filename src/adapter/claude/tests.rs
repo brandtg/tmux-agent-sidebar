@@ -363,6 +363,7 @@ fn subagent_start() {
         AgentEvent::SubagentStart {
             agent_type: "Explore".into(),
             agent_id: None,
+            session_id: None,
         }
     );
 }
@@ -370,12 +371,13 @@ fn subagent_start() {
 #[test]
 fn subagent_start_captures_agent_id() {
     let adapter = ClaudeAdapter;
-    let input = json!({"agent_type": "Explore", "agent_id": "sub-42"});
+    let input = json!({"agent_type": "Explore", "agent_id": "sub-42", "session_id": "sess-9"});
     assert_eq!(
         adapter.parse("subagent-start", &input).unwrap(),
         AgentEvent::SubagentStart {
             agent_type: "Explore".into(),
             agent_id: Some("sub-42".into()),
+            session_id: Some("sess-9".into()),
         }
     );
 }
@@ -397,6 +399,7 @@ fn subagent_stop() {
             agent_id: None,
             last_message: "".into(),
             transcript_path: "".into(),
+            session_id: None,
         }
     );
 }
@@ -408,7 +411,8 @@ fn subagent_stop_captures_full_payload() {
         "agent_type": "Explore",
         "agent_id": "sub-42",
         "last_assistant_message": "Found the bug at main.rs:42",
-        "agent_transcript_path": "/tmp/sub-transcript.json"
+        "agent_transcript_path": "/tmp/sub-transcript.json",
+        "session_id": "sess-9"
     });
     assert_eq!(
         adapter.parse("subagent-stop", &input).unwrap(),
@@ -417,6 +421,7 @@ fn subagent_stop_captures_full_payload() {
             agent_id: Some("sub-42".into()),
             last_message: "Found the bug at main.rs:42".into(),
             transcript_path: "/tmp/sub-transcript.json".into(),
+            session_id: Some("sess-9".into()),
         }
     );
 }
@@ -468,6 +473,7 @@ fn task_created() {
         AgentEvent::TaskCreated {
             task_id: "42".into(),
             task_subject: "Fix bug".into(),
+            session_id: None,
         }
     );
 }
@@ -481,6 +487,7 @@ fn task_completed() {
         AgentEvent::TaskCompleted {
             task_id: "42".into(),
             task_subject: "Fix bug".into(),
+            session_id: None,
         }
     );
 }
@@ -495,6 +502,7 @@ fn teammate_idle() {
             teammate_name: "reviewer".into(),
             team_name: "dev".into(),
             idle_reason: "".into(),
+            session_id: None,
         }
     );
 }
@@ -513,6 +521,7 @@ fn teammate_idle_with_reason() {
             teammate_name: "reviewer".into(),
             team_name: "dev".into(),
             idle_reason: "tokens_exhausted".into(),
+            session_id: None,
         }
     );
 }
@@ -525,6 +534,7 @@ fn task_created_empty_fields() {
         AgentEvent::TaskCreated {
             task_id: "".into(),
             task_subject: "".into(),
+            session_id: None,
         }
     );
 }
@@ -537,6 +547,7 @@ fn task_completed_empty_fields() {
         AgentEvent::TaskCompleted {
             task_id: "".into(),
             task_subject: "".into(),
+            session_id: None,
         }
     );
 }
@@ -550,6 +561,7 @@ fn teammate_idle_empty_fields() {
             teammate_name: "".into(),
             team_name: "".into(),
             idle_reason: "".into(),
+            session_id: None,
         }
     );
 }
@@ -575,6 +587,7 @@ fn task_created_full_upstream_payload() {
         AgentEvent::TaskCreated {
             task_id: "99".into(),
             task_subject: "Deploy to staging".into(),
+            session_id: Some("sess-1".into()),
         }
     );
 }
@@ -599,6 +612,7 @@ fn task_completed_full_upstream_payload() {
         AgentEvent::TaskCompleted {
             task_id: "99".into(),
             task_subject: "Deploy to staging".into(),
+            session_id: Some("sess-1".into()),
         }
     );
 }
@@ -622,6 +636,7 @@ fn teammate_idle_full_upstream_payload() {
             teammate_name: "code-reviewer".into(),
             team_name: "review-team".into(),
             idle_reason: "".into(),
+            session_id: Some("sess-1".into()),
         }
     );
 }

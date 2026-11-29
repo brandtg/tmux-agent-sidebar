@@ -209,6 +209,7 @@ fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> i32 {
         AgentEvent::SubagentStart {
             agent_type,
             agent_id,
+            ..
         } => handlers::on_subagent_start(pane, &agent_type, agent_id.as_deref()),
         AgentEvent::SubagentStop { agent_id, .. } => {
             handlers::on_subagent_stop(pane, agent_id.as_deref())
@@ -266,6 +267,7 @@ fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> i32 {
         AgentEvent::TaskCompleted {
             task_id,
             task_subject,
+            ..
         } => {
             super::set_attention(pane, "notification");
             handlers::on_task_completed(pane, agent_name, &task_id, &task_subject, None)

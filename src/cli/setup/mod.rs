@@ -616,11 +616,243 @@ pub(crate) fn config_path_for_agent(agent: &str) -> Option<PathBuf> {
     }
 }
 
+/// Split a trimmed YAML mapping line into `(key, raw_value)` on the first `:`
+/// that terminates the line or is followed by ASCII whitespace.
+#[allow(dead_code)]
+fn parse_yaml_mapping_key(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' && (idx + 1 == bytes.len() || bytes[idx + 1].is_ascii_whitespace()) {
+            let key = line[..idx].trim();
+            if key.is_empty() {
+                return None;
+            }
+            let val = line[idx + 1..].trim();
+            return Some((key, val));
+        }
+    }
+    None
+}
+
+/// Strip a YAML list item prefix (`-` alone or `- <rest>`).
+#[allow(dead_code)]
+fn strip_yaml_list_marker(trimmed: &str) -> Option<&str> {
+    if trimmed == "-" {
+        Some("")
+    } else {
+        trimmed.strip_prefix("- ").map(str::trim_start)
+    }
+}
+
+/// Parse a YAML scalar (double-quoted, single-quoted, or unquoted with
+/// optional `#` inline comment) into its string value.
+#[allow(dead_code)]
+fn parse_yaml_scalar(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => break,
+                },
+                '"' => break,
+                other => out.push(other),
+            }
+        }
+        return out;
+    }
+    if let Some(rest) = s.strip_prefix('\'') {
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    break;
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+    if s.starts_with('#') {
+        return String::new();
+    }
+    // Strip an inline YAML comment (`#` preceded by whitespace).
+    let mut prev_ws = false;
+    for (idx, c) in s.char_indices() {
+        if c == '#' && prev_ws {
+            return s[..idx].trim_end().to_string();
+        }
+        prev_ws = c.is_whitespace();
+    }
+    s.to_string()
+}
+
+#[allow(dead_code)]
+fn apply_hermes_item_field(
+    key: &str,
+    raw_val: &str,
+    command: &mut Option<String>,
+    matcher: &mut String,
+) {
+    match parse_yaml_scalar(key).as_str() {
+        "command" => *command = Some(parse_yaml_scalar(raw_val)),
+        "matcher" => *matcher = parse_yaml_scalar(raw_val),
+        _ => {}
+    }
+}
+
+/// Parse the `hooks:` block from Hermes' YAML config (`~/.hermes/config.yaml`)
+/// into the JSON shape [`collect_hook_specs`] expects so [`missing_hooks`] can
+/// inspect real Hermes configs without pulling in a YAML dependency.
+///
+/// Handles the YAML subset Hermes configs use: a top-level `hooks:` mapping,
+/// trigger keys at arbitrary indentation, single-line and multi-line list
+/// entries (`- command: ...`, optional `matcher: ...`), double-quoted (with
+/// `\"` / `\\` escapes), single-quoted (with `''` escapes), and unquoted
+/// scalars, plus full-line and inline `#` comments. Returns `Value::Null` when
+/// no `hooks:` block is present.
+#[allow(dead_code)]
+pub(crate) fn parse_hermes_yaml_config(yaml: &str) -> serde_json::Value {
+    let mut in_hooks = false;
+    let mut trigger_indent: Option<usize> = None;
+    let mut current_trigger: Option<String> = None;
+    let mut current_command: Option<String> = None;
+    let mut current_matcher = String::new();
+    let mut hooks = serde_json::Map::new();
+
+    let flush_item = |hooks: &mut serde_json::Map<String, serde_json::Value>,
+                      trigger: &Option<String>,
+                      command: &mut Option<String>,
+                      matcher: &mut String| {
+        let Some(cmd) = command.take() else {
+            matcher.clear();
+            return;
+        };
+        let Some(trig) = trigger.as_ref() else {
+            matcher.clear();
+            return;
+        };
+        let entry = serde_json::json!({
+            "matcher": std::mem::take(matcher),
+            "hooks": [
+                { "type": "command", "command": cmd }
+            ],
+        });
+        hooks
+            .entry(trig.clone())
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+            .as_array_mut()
+            .expect("trigger entry must be an array")
+            .push(entry);
+    };
+
+    for raw_line in yaml.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+
+        if !in_hooks {
+            if indent == 0
+                && let Some((key, val)) = parse_yaml_mapping_key(trimmed)
+                && parse_yaml_scalar(key) == "hooks"
+                && parse_yaml_scalar(val).is_empty()
+            {
+                in_hooks = true;
+            }
+            continue;
+        }
+
+        // Left the top-level `hooks:` block.
+        if indent == 0 {
+            flush_item(
+                &mut hooks,
+                &current_trigger,
+                &mut current_command,
+                &mut current_matcher,
+            );
+            break;
+        }
+
+        let t_indent = *trigger_indent.get_or_insert(indent);
+        // A list item under the active trigger (`- ...` is legal at either the
+        // trigger's own indent or deeper in YAML).
+        if let Some(after_dash) = strip_yaml_list_marker(trimmed) {
+            if current_trigger.is_some() {
+                flush_item(
+                    &mut hooks,
+                    &current_trigger,
+                    &mut current_command,
+                    &mut current_matcher,
+                );
+                if let Some((key, val)) = parse_yaml_mapping_key(after_dash) {
+                    apply_hermes_item_field(key, val, &mut current_command, &mut current_matcher);
+                }
+            }
+            continue;
+        }
+
+        // Trigger header at `t_indent`.
+        if indent == t_indent {
+            flush_item(
+                &mut hooks,
+                &current_trigger,
+                &mut current_command,
+                &mut current_matcher,
+            );
+            current_trigger = parse_yaml_mapping_key(trimmed)
+                .map(|(key, _)| parse_yaml_scalar(key))
+                .filter(|k| !k.is_empty());
+            continue;
+        }
+
+        // Continuation field inside the current list item (e.g. `command:` or
+        // `matcher:` on a subsequent line after `-`).
+        if indent > t_indent
+            && current_trigger.is_some()
+            && let Some((key, val)) = parse_yaml_mapping_key(trimmed)
+        {
+            apply_hermes_item_field(key, val, &mut current_command, &mut current_matcher);
+        }
+    }
+
+    flush_item(
+        &mut hooks,
+        &current_trigger,
+        &mut current_command,
+        &mut current_matcher,
+    );
+
+    if !in_hooks {
+        return serde_json::Value::Null;
+    }
+    serde_json::json!({ "hooks": serde_json::Value::Object(hooks) })
+}
+
 /// Load the current config for `agent`.
 ///
-/// Missing files, unreadable files, or invalid JSON all map to `Value::Null`
+/// Missing files, unreadable files, or invalid configs all map to `Value::Null`
 /// so callers can still use `missing_hooks()` and surface the full expected
-/// hook set.
+/// hook set. Hermes stores its config as YAML (`~/.hermes/config.yaml`), so it
+/// routes through [`parse_hermes_yaml_config`] instead of `serde_json`.
 #[allow(dead_code)]
 pub(crate) fn load_current_config(agent: &str) -> serde_json::Value {
     let Some(path) = config_path_for_agent(agent) else {
@@ -629,7 +861,12 @@ pub(crate) fn load_current_config(agent: &str) -> serde_json::Value {
     let Ok(text) = std::fs::read_to_string(path) else {
         return serde_json::Value::Null;
     };
-    serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+    let canonical = crate::event::canonical_agent_name(agent).unwrap_or(agent);
+    if canonical == crate::tmux::HERMES_AGENT {
+        parse_hermes_yaml_config(&text)
+    } else {
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+    }
 }
 
 /// Pure dispatch core. Returns the exit code and the JSON to print

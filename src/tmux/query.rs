@@ -252,7 +252,10 @@ fn collect_other_panes(
         }
         let agent_field = &pane_fields[pane_line_field::AGENT];
         let command = &pane_fields[pane_line_field::PANE_CURRENT_COMMAND];
-        if AgentType::from_label(agent_field).is_some() || AgentType::from_label(command).is_some()
+        if AgentType::from_label(agent_field).is_some()
+            || AgentType::from_label(command).is_some()
+            || AgentType::from_label(strip_exe_suffix(command)).is_some()
+            || detect_shimmed_agent(pane_fields, process_snapshot).is_some()
         {
             continue;
         }
@@ -901,7 +904,9 @@ fn pane_line_is_other_pane(parts: &[String]) -> bool {
     }
     let agent_field = &pane_fields[pane_line_field::AGENT];
     let command = &pane_fields[pane_line_field::PANE_CURRENT_COMMAND];
-    AgentType::from_label(agent_field).is_none() && AgentType::from_label(command).is_none()
+    AgentType::from_label(agent_field).is_none()
+        && AgentType::from_label(command).is_none()
+        && AgentType::from_label(strip_exe_suffix(command)).is_none()
 }
 
 /// Batched arming predicate — production uses the single combined pass in
@@ -2558,6 +2563,43 @@ mod tests {
         // Without tree backing, the same pane classifies as idle shell.
         let panes = collect_other_panes(&shell, None);
         assert_eq!(panes[0].status, WindowStatus::Idle);
+    }
+
+    #[test]
+    fn collect_other_panes_excludes_unhooked_exe_and_shimmed_agents() {
+        // An unhooked macOS `opencode.exe` pane and an unhooked shimmed
+        // Hermes (`python3` running `hermes`) pane are promoted to agent rows
+        // by `parse_pane_fields_with_processes`, so they must not also appear
+        // as non-agent `OtherPane` rows.
+        let opencode_exe = other_pane_line("@5", "0", "%10", "0", "opencode.exe", "/repo");
+        let hermes_shim = other_pane_line("@5", "1", "%11", "0", "python3", "/repo");
+        let regular_python = other_pane_line("@5", "2", "%12", "0", "python3", "/repo");
+        // Give `%11` and `%12` distinct PIDs so only `%11` resolves as Hermes.
+        let hermes_shim = hermes_shim.replace("|12345|", "|20001|");
+        let regular_python = regular_python.replace("|12345|", "|20002|");
+        let listing = format!("{opencode_exe}\n{hermes_shim}\n{regular_python}");
+        let ps_out = "\
+20001 1 zsh -zsh\n\
+20010 20001 python3 /opt/hermes/venv/bin/python3 /opt/hermes/venv/bin/hermes\n\
+20002 1 zsh -zsh\n\
+20020 20002 python3 /usr/bin/python3 server.py\n";
+        let snapshot = ProcessSnapshot::from_ps_output(ps_out);
+
+        let others = collect_other_panes(&listing, Some(&snapshot));
+        let other_ids: Vec<&str> = others.iter().map(|p| p.pane_id.as_str()).collect();
+        assert_eq!(
+            other_ids,
+            vec!["%12"],
+            "unhooked opencode.exe and shimmed hermes must be excluded from other_panes",
+        );
+
+        // `pane_output_has_other_panes` must also recognize `.exe`-suffixed
+        // agent commands so a server with only `opencode.exe` does not arm
+        // an unnecessary `ps` scan.
+        assert!(
+            !pane_output_has_other_panes(&opencode_exe),
+            "opencode.exe must not count as an other-pane",
+        );
     }
 
     // ─── classify_window_status ─────────────────────────────────────
