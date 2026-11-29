@@ -32,11 +32,21 @@ impl Drop for ScopedServer {
 }
 
 impl ScopedServer {
-    /// Path of the scoped server's socket (`$TMUX_TMPDIR/default`) — what
-    /// a `TMUX=...` env var must embed for the hook-side ancestry walk to
-    /// accept the chain as same-server.
+    /// Path of the scoped server's socket (`$TMUX_TMPDIR/tmux-<uid>/default`)
+    /// — what a `TMUX=...` env var must embed for the hook-side ancestry
+    /// walk to accept the chain as same-server. Queried from tmux itself
+    /// (`#{socket_path}`, audit B-28): assuming `$TMUX_TMPDIR/default`
+    /// breaks on any tmux that lays the socket out differently, and the
+    /// assumption is exactly what `own_tmux_socket` got wrong.
     fn socket(&self) -> String {
-        format!("{}/default", self._dir.path().display())
+        let output = Command::new("tmux")
+            .args(["display-message", "-p", "#{socket_path}"])
+            .output()
+            .expect("tmux display-message #{socket_path}");
+        assert!(output.status.success(), "socket_path query failed");
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        assert!(!path.is_empty(), "empty socket_path");
+        path
     }
 
     fn spawn() -> Self {

@@ -141,10 +141,18 @@ impl AppState {
         // — skip the check unless detection succeeded (debug overrides
         // still force the warning so the popup remains testable).
         self.notices.missing_hook_groups = if force_missing || resolved_hook.detected {
+            // Hermes and Antigravity have parsers in `cli::setup` too
+            // (audit B-25): their hook configs are checked alongside
+            // Claude/Codex so a hand-wired install missing hooks is
+            // surfaced instead of silently unmonitored. OpenCode is
+            // deliberately absent — its hooks arrive through the plugin
+            // bridge, not a hand-edited config file.
             let agents = apply_agent_allowlist(
                 vec![
                     crate::tmux::CLAUDE_AGENT.to_string(),
                     crate::tmux::CODEX_AGENT.to_string(),
+                    crate::tmux::HERMES_AGENT.to_string(),
+                    crate::tmux::ANTIGRAVITY_AGENT.to_string(),
                 ],
                 &self.notices.enabled_agents,
             );
@@ -247,9 +255,12 @@ fn apply_agent_allowlist(all: Vec<String>, enabled: &[String]) -> Vec<String> {
 
 /// Parse the raw `@sidebar_agents` tmux option value into an agent
 /// allow-list. `None` / empty means "no restriction". Values are
-/// trimmed, case-folded, and matched against the supported agent set so
-/// a typo degrades to "agent ignored" (falling back to no restriction
-/// when nothing valid remains) instead of disabling every notice.
+/// trimmed, case-folded, normalized through `canonical_agent_name` (so
+/// the `agy` alias behaves exactly like `antigravity` — a raw string
+/// match used to drop it and fall back to unrestricted), and matched
+/// against the supported agent set so a typo degrades to "agent
+/// ignored" (falling back to no restriction when nothing valid remains)
+/// instead of disabling every notice.
 pub(crate) fn parse_enabled_agents(raw: Option<&str>) -> Vec<String> {
     const SUPPORTED: [&str; 5] = [
         crate::tmux::CLAUDE_AGENT,
@@ -267,9 +278,10 @@ pub(crate) fn parse_enabled_agents(raw: Option<&str>) -> Vec<String> {
             if name.is_empty() {
                 return None;
             }
+            let canonical = crate::event::canonical_agent_name(&name).unwrap_or(&name);
             SUPPORTED
                 .iter()
-                .find(|candidate| name == **candidate)
+                .find(|candidate| **candidate == canonical)
                 .map(|candidate| (*candidate).to_string())
         })
         .collect()

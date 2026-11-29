@@ -26,7 +26,7 @@ After implementation is complete, run `cargo build --release`. The running plugi
 
 The binary has two modes controlled by CLI args (`src/cli/mod.rs`):
 1. **TUI mode** — default. `src/main.rs` handles CLI arg parsing, SIGUSR1 signal wiring, and TUI session setup, then delegates to `app::run` (`src/app.rs`) for the event loop.
-2. **CLI subcommands** — `setup`, `hook`, `toggle`, `toggle-all`, `auto-close`, `set-status`, `spawn`, `capture`, `--version` / `version`.
+2. **CLI subcommands** — `setup`, `hook`, `toggle`, `toggle-all`, `auto-close`, `set-status`, `spawn`, `capture`, `layouts`, `maintain-width`, `todo`, `overview`, `switch`, `notify-focus`, `--version` / `version`.
 
 ### Core Data Flow
 

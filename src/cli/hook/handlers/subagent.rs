@@ -1,6 +1,10 @@
+use crate::cli::set_attention;
+use crate::desktop_notification;
+use crate::desktop_notification::DesktopNotificationKind;
 use crate::tmux;
 
 use super::super::context::{clear_run_state, remove_subagent};
+use super::super::notifications::{NotifyLabels, NotifyPayload, notify_lifecycle, stop_body};
 
 /// Run `f` while holding the pane's subagent lock. Fail-open (see
 /// `paths::with_pane_lock`): if the lockfile cannot be opened or
@@ -61,7 +65,11 @@ pub(in crate::cli::hook) fn on_subagent_start(
     0
 }
 
-pub(in crate::cli::hook) fn on_subagent_stop(pane: &str, agent_id: Option<&str>) -> i32 {
+pub(in crate::cli::hook) fn on_subagent_stop(
+    pane: &str,
+    agent_id: Option<&str>,
+    notifications: Option<desktop_notification::DesktopNotificationSettings>,
+) -> i32 {
     let Some(id) = agent_id.filter(|s| !s.is_empty()) else {
         return 0;
     };
@@ -99,6 +107,58 @@ pub(in crate::cli::hook) fn on_subagent_stop(pane: &str, agent_id: Option<&str>)
                 {
                     clear_run_state(pane);
                     tmux::set_pane_option(pane, tmux::PANE_STATUS, "idle");
+                    // The parent's Stop resolved to `background` and
+                    // skipped its TaskCompleted notification because these
+                    // children were still running (audit B-27): the drain
+                    // is the real completion, so fire the deferred
+                    // notification here — deduped by the same run-scoped
+                    // stamp the Stop path checks, so a racing Stop (or a
+                    // later duplicate SubagentStop) cannot double-notify.
+                    let (run_id, already_notified) = match tmux::get_pane_options(
+                        pane,
+                        &[
+                            tmux::PANE_NOTIFICATION_RUN_ID,
+                            desktop_notification::task_completed_stamp_key(),
+                        ],
+                    ) {
+                        Some(reads) => {
+                            let run_id = reads
+                                .first()
+                                .map(String::as_str)
+                                .and_then(|s| s.parse::<u64>().ok());
+                            let already = desktop_notification::stamp_matches_run(
+                                reads.get(1).map(String::as_str).unwrap_or_default(),
+                                run_id,
+                            );
+                            (run_id, already)
+                        }
+                        // A failed read is no evidence of "not notified":
+                        // skip the deferred notification rather than risk a
+                        // duplicate (mirrors `on_stop`).
+                        None => (None, true),
+                    };
+                    if !already_notified {
+                        let agent = tmux::get_pane_option_value(pane, tmux::PANE_AGENT);
+                        let _ = notify_lifecycle(
+                            pane,
+                            NotifyLabels::FromPane { agent: &agent },
+                            notifications,
+                            run_id,
+                            NotifyPayload {
+                                kind: DesktopNotificationKind::TaskCompleted,
+                                event: desktop_notification::DesktopNotificationEvent::Stop,
+                                fingerprint_suffix: "stop",
+                                body: &stop_body(""),
+                            },
+                        );
+                    }
+                    // The idle status write above cleared attention;
+                    // re-raise the done flag after it (same order as
+                    // `on_stop`) so the drained pane still flashes the
+                    // finished state until the user focuses it. The
+                    // sidebar clears the flag on focus; a new prompt or
+                    // activity clears it hook-side.
+                    set_attention(pane, "done");
                 }
             }
             Some(new_val) => {
@@ -270,13 +330,13 @@ mod tests {
         let pane = "%SUB_COMMA";
         on_subagent_start(pane, "Explore", Some("sub-1"));
         on_subagent_start(pane, "Plan", Some("sub-2"));
-        on_subagent_stop(pane, Some("sub-1"));
+        on_subagent_stop(pane, Some("sub-1"), Some(default_notifications()));
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_SUBAGENTS).as_deref(),
             Some("Plan:sub-2"),
             "stop must rewrite the list without the empty leading entry"
         );
-        on_subagent_stop(pane, Some("sub-2"));
+        on_subagent_stop(pane, Some("sub-2"), Some(default_notifications()));
         assert!(
             !tmux::test_mock::contains(pane, tmux::PANE_SUBAGENTS),
             "drained list must be unset"
@@ -295,7 +355,7 @@ mod tests {
         let _guard = tmux::test_mock::install();
         let pane = "%SUB_ROUTES_SURVIVE";
         on_subagent_start(pane, "claude", Some("host-1"));
-        on_subagent_stop(pane, Some("host-1"));
+        on_subagent_stop(pane, Some("host-1"), Some(default_notifications()));
         assert!(
             !tmux::test_mock::contains(pane, tmux::PANE_SUBAGENTS),
             "the liveness guard must drain"
@@ -333,7 +393,7 @@ mod tests {
         tmux::test_mock::set(pane, tmux::PANE_STARTED_AT, "1700000000");
         tmux::test_mock::set(pane, tmux::PANE_WAIT_REASON, "permission");
 
-        on_subagent_stop(pane, Some("child-1"));
+        on_subagent_stop(pane, Some("child-1"), Some(default_notifications()));
 
         assert!(!tmux::test_mock::contains(pane, tmux::PANE_SUBAGENTS));
         assert_eq!(
@@ -360,7 +420,7 @@ mod tests {
         tmux::test_mock::set(pane, tmux::PANE_STATUS, "background");
         tmux::test_mock::set(pane, tmux::PANE_BG_CMD, "npm run dev");
 
-        on_subagent_stop(pane, Some("child-1"));
+        on_subagent_stop(pane, Some("child-1"), Some(default_notifications()));
 
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
@@ -377,12 +437,38 @@ mod tests {
         tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, ",leaf:child-1");
         tmux::test_mock::set(pane, tmux::PANE_STATUS, "running");
 
-        on_subagent_stop(pane, Some("child-1"));
+        on_subagent_stop(pane, Some("child-1"), Some(default_notifications()));
 
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
             Some("running"),
             "the downgrade is scoped to the children-live background state"
+        );
+        fs::remove_file(crate::paths::pane_lock_path("subagent", pane)).ok();
+    }
+
+    #[test]
+    fn on_subagent_stop_re_raises_done_attention_on_drain() {
+        // The parent's Stop skipped its done flag (children were live, so
+        // the drain was still pending); the drain's idle write clears
+        // attention, and the finished pane must re-raise it — same order
+        // as `on_stop`'s status-then-done sequence (audit B-27).
+        let _guard = tmux::test_mock::install();
+        let pane = "%SUB_DRAIN_ATTENTION";
+        tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, ",leaf:child-1");
+        tmux::test_mock::set(pane, tmux::PANE_STATUS, "background");
+        tmux::test_mock::set(pane, tmux::PANE_AGENT, "hermes");
+
+        on_subagent_stop(pane, Some("child-1"), Some(default_notifications()));
+
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("idle")
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_ATTENTION).as_deref(),
+            Some("done"),
+            "the drained completion must re-raise the done flag after the idle write"
         );
         fs::remove_file(crate::paths::pane_lock_path("subagent", pane)).ok();
     }
@@ -425,7 +511,7 @@ mod tests {
         assert!(log_path.exists());
 
         // Subsequent subagent stop must not trigger a teardown either.
-        on_subagent_stop(pane, Some("sub-1"));
+        on_subagent_stop(pane, Some("sub-1"), Some(default_notifications()));
         assert!(
             tmux::test_mock::contains(pane, tmux::PANE_AGENT),
             "SubagentStop draining an empty list must not tear down a live parent"

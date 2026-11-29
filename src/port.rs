@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::process::{ProcessSnapshot, command_basename};
 use crate::subprocess;
+use crate::tmux;
 
 /// Deadline for the `lsof` listening-port probe; it runs on the port-scan
 /// worker thread (every 10s) and must never hang there.
@@ -163,6 +164,42 @@ fn parse_lsof_listening_ports(lsof_output: &str) -> Vec<(u32, u16)> {
     out
 }
 
+/// Detached background shells (Hermes' `terminal(background=true)` forks
+/// reparent away from the pane's process tree) are only reachable through
+/// the `@pane_bg_pid` the hook recorded (audit B-58): [`PaneScanTarget`]
+/// carries just the pane's own pid, so their dev servers never showed
+/// port badges. One batched `list-panes` read per scan cycle — the scan
+/// already runs `ps` + `lsof` on the worker thread — maps pane ids to
+/// the recorded pids. Failure (including the test-build IPC gate)
+/// degrades to an empty map: the pane's own tree is still scanned.
+fn bg_pids_for_panes(targets: &[PaneScanTarget]) -> HashMap<String, u32> {
+    let wanted: HashSet<&str> = targets.iter().map(|t| t.pane_id.as_str()).collect();
+    let Ok(out) = tmux::run_tmux_capture(&["list-panes", "-a", "-F", "#{pane_id}|#{@pane_bg_pid}"])
+    else {
+        return HashMap::new();
+    };
+    parse_bg_pids(&out, &wanted)
+}
+
+/// Parse the batched `list-panes` output into `(pane_id, bg_pid)` pairs,
+/// keeping only panes this scan targets and only usable pids. Split from
+/// [`bg_pids_for_panes`] so tests can drive it without tmux.
+fn parse_bg_pids(raw: &str, wanted: &HashSet<&str>) -> HashMap<String, u32> {
+    raw.lines()
+        .filter_map(|line| {
+            let (pane_id, pid) = line.split_once('|')?;
+            if !wanted.contains(pane_id) {
+                return None;
+            }
+            let pid: u32 = pid.trim().parse().ok()?;
+            if pid == 0 {
+                return None;
+            }
+            Some((pane_id.to_string(), pid))
+        })
+        .collect()
+}
+
 /// Scan per-pane process state for the provided pane targets.
 /// The lookup starts from each pane's PID and walks the process tree, so it can
 /// pick up child dev servers spawned by an agent shell and detect when the
@@ -179,7 +216,31 @@ pub(crate) fn scan_pane_processes(targets: &[PaneScanTarget]) -> Option<PaneProc
     // transient failure can never be mistaken for "every pane missed" —
     // that would advance dead-scan streaks for live agents.
     let process_snapshot = ProcessSnapshot::scan()?;
+    let bg_pids = bg_pids_for_panes(targets);
+    let lsof_output = run_lsof();
+    let lsof_ok = lsof_output.is_some();
+    let listening = lsof_output
+        .map(|output| parse_lsof_listening_ports(&output))
+        .unwrap_or_default();
+    Some(finish_scan_snapshot(
+        targets,
+        &process_snapshot,
+        &bg_pids,
+        listening,
+        lsof_ok,
+    ))
+}
 
+/// Walk every target's process tree and join the parsed lsof listeners
+/// back onto panes. The final assembly half of [`scan_pane_processes`];
+/// `listening: []` with `lsof_ok: false` models a failed probe.
+fn finish_scan_snapshot(
+    targets: &[PaneScanTarget],
+    process_snapshot: &ProcessSnapshot,
+    bg_pids: &HashMap<String, u32>,
+    listening: Vec<(u32, u16)>,
+    lsof_ok: bool,
+) -> PaneProcessSnapshot {
     let mut pid_to_panes: HashMap<u32, Vec<String>> = HashMap::new();
     let mut live_agent_panes: HashSet<String> = HashSet::new();
     let mut command_by_pane: HashMap<String, String> = HashMap::new();
@@ -193,11 +254,21 @@ pub(crate) fn scan_pane_processes(targets: &[PaneScanTarget]) -> Option<PaneProc
         let Some(pane_pid) = target.pane_pid else {
             continue;
         };
-        let descendant_set = process_snapshot.descendants(&[pane_pid]);
+        // The detached background shell is a second root: it reparented
+        // away from the pane's tree, so walking the pane pid alone never
+        // reaches its dev server (audit B-58). The lsof join below maps
+        // listeners in either tree back onto the pane. The bg shell is
+        // NOT a liveness root — `tree_has_agent` stays pane-pid-only, so
+        // a bg server outliving its agent does not keep the agent "live".
+        let mut roots: Vec<u32> = vec![pane_pid];
+        if let Some(bg_pid) = bg_pids.get(&target.pane_id) {
+            roots.push(*bg_pid);
+        }
+        let descendant_set = process_snapshot.descendants(&roots);
         if process_snapshot.tree_has_agent(&[pane_pid], &target.agent) {
             live_agent_panes.insert(target.pane_id.clone());
         }
-        if let Some(command) = best_command_for_pane(pane_pid, &process_snapshot) {
+        if let Some(command) = best_command_for_pane(pane_pid, process_snapshot) {
             command_by_pane.insert(target.pane_id.clone(), command);
         }
         for pid in descendant_set {
@@ -208,17 +279,7 @@ pub(crate) fn scan_pane_processes(targets: &[PaneScanTarget]) -> Option<PaneProc
         }
     }
 
-    // lsof is optional: a failed probe only means "no listening-port
-    // data this sweep", never "the whole scan failed". Returning None
-    // here would freeze dead-scan streaks (the caller drops None
-    // snapshots), silently disabling teardown on hosts without lsof.
-    // The process-tree data above is the load-bearing half. A failed
-    // probe's empty port set is carried to the consumer with
-    // `lsof_ok: false`, so `apply_process_snapshot` holds the previous
-    // per-pane badges instead of counting the sweep as a miss.
-    let lsof_output = run_lsof();
-    let lsof_ok = lsof_output.is_some();
-    if lsof_output.is_none() {
+    if !lsof_ok {
         // The snapshot carries the failure in `lsof_ok` now, so the
         // consumer can hold the previous badges instead of advancing
         // miss streaks on probe failure.
@@ -226,9 +287,6 @@ pub(crate) fn scan_pane_processes(targets: &[PaneScanTarget]) -> Option<PaneProc
             "port-scan: lsof probe failed; previous port state holds until a probe succeeds",
         );
     }
-    let listening = lsof_output
-        .map(|output| parse_lsof_listening_ports(&output))
-        .unwrap_or_default();
 
     let mut ports_by_pane: HashMap<String, BTreeSet<u16>> = HashMap::new();
     for (pid, port) in listening {
@@ -242,7 +300,7 @@ pub(crate) fn scan_pane_processes(targets: &[PaneScanTarget]) -> Option<PaneProc
         }
     }
 
-    Some(PaneProcessSnapshot {
+    PaneProcessSnapshot {
         ports_by_pane: ports_by_pane
             .into_iter()
             .map(|(pane_id, ports)| (pane_id, ports.into_iter().collect()))
@@ -252,7 +310,7 @@ pub(crate) fn scan_pane_processes(targets: &[PaneScanTarget]) -> Option<PaneProc
         scanned_panes,
         scanned_agent_panes,
         lsof_ok,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -309,5 +367,74 @@ mod tests {
 
         let command = best_command_for_pane(10, &snapshot).unwrap();
         assert_eq!(command, "/usr/bin/node /tmp/server.js --port 3000");
+    }
+
+    #[test]
+    fn parse_bg_pids_keeps_only_targeted_usable_pids() {
+        // Audit B-58: the batched `@pane_bg_pid` read degrades to an empty
+        // map on garbage, foreign panes, and pid 0, and keeps the pids the
+        // scan actually needs.
+        let wanted: HashSet<&str> = ["%1", "%2"].into_iter().collect();
+        let map = parse_bg_pids("%1|4321\n%2|\n%3|9999\n%1|0\n%1|not-a-pid\n", &wanted);
+        assert_eq!(map.get("%1"), Some(&4321));
+        assert!(!map.contains_key("%2"), "empty pid is not a bg shell");
+        assert!(!map.contains_key("%3"), "untargeted panes are skipped");
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn bg_shell_tree_is_scanned_as_a_second_root() {
+        // Hermes' detached background server reparents away from the
+        // pane's process tree: only the recorded `@pane_bg_pid` links it
+        // back to the pane. A listener inside the bg tree must be
+        // attributed to the pane, while the bg tree must not count as a
+        // live agent.
+        let target = PaneScanTarget {
+            pane_id: "%1".into(),
+            pane_pid: Some(10),
+            agent: crate::tmux::AgentType::Hermes,
+            kind: PaneKind::Agent,
+        };
+        let targets = vec![target];
+        // Pane tree: the hermes python launcher (pid 10) with nothing
+        // listening. Detached bg tree: reparented to init (ppid 1), so
+        // walking pid 10 never reaches pid 20/21.
+        let snapshot = ProcessSnapshot::from_ps_output(
+            "10 1 python3 python3 -I -c bootstrap\n21 20 node node server.js\n20 1 node node server.js\n",
+        );
+        let bg_pids = HashMap::from([("%1".to_string(), 20u32)]);
+
+        let out = finish_scan_snapshot(&targets, &snapshot, &bg_pids, vec![(21, 3000u16)], true);
+
+        assert_eq!(
+            out.ports_by_pane.get("%1").map(Vec::as_slice),
+            Some(&[3000u16][..]),
+            "a listener inside the detached bg tree must badge the pane"
+        );
+        assert!(
+            !out.live_agent_panes.contains("%1"),
+            "the bg shell is not a liveness root: the pane tree's hermes launcher decides"
+        );
+    }
+
+    #[test]
+    fn bg_shell_ports_are_dropped_without_a_recorded_pid() {
+        // Without `@pane_bg_pid` the detached tree is unreachable — the
+        // pre-fix behavior stays for panes whose hooks recorded no pid.
+        let target = PaneScanTarget {
+            pane_id: "%1".into(),
+            pane_pid: Some(10),
+            agent: crate::tmux::AgentType::Hermes,
+            kind: PaneKind::Agent,
+        };
+        let snapshot = ProcessSnapshot::from_ps_output("10 1 python3 python3 -I -c bootstrap\n");
+        let out = finish_scan_snapshot(
+            &[target],
+            &snapshot,
+            &HashMap::new(),
+            vec![(21, 3000u16)],
+            true,
+        );
+        assert!(!out.ports_by_pane.contains_key("%1"));
     }
 }

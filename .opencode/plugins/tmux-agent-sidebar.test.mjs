@@ -37,6 +37,7 @@ const PLUGIN_SRC = fileURLToPath(new URL("./tmux-agent-sidebar.js", import.meta.
 async function loadPlugin({
   panes = "",
   titles = {},
+  sessions = {},
   failFirstLookups = 0,
   hangLookupsFor = [],
   slowHookMarker = false,
@@ -95,9 +96,10 @@ fi
   const hangLookups = new Set(hangLookupsFor);
 
   const mod = import(pathToFileURL(join(deep, "tmux-agent-sidebar.js")));
-  // Setup's cleanup (set by init) aborts the bus subscription; without it
-  // the fake subscribe's poll timer would keep the event loop alive.
-  let cleanup = null;
+  // Setups' cleanups (collected by init) abort the bus subscriptions; a
+  // shared-module test can init several instances, and every one of them
+  // must be torn down or its poll timer keeps the event loop alive.
+  const cleanups = [];
   let subscribeOptions = null;
   return {
     slowMarker: join(root, "slow-marker"),
@@ -133,6 +135,19 @@ fi
             if (remainingLookupFails > 0) {
               remainingLookupFails -= 1;
               throw new Error("transient lookup failure");
+            }
+            // Per-session override map: a test can pin a session's project /
+            // directory (a foreign session) or null (a real 404) regardless
+            // of the instance-wide defaults.
+            if (Object.prototype.hasOwnProperty.call(sessions, sessionID)) {
+              const override = sessions[sessionID];
+              if (override === null) throw new Error("not found");
+              return {
+                id: sessionID,
+                projectID: override.projectID ?? projectID ?? "",
+                location: { directory: override.directory ?? sessionDirectory },
+                title: override.title ?? titles[sessionID] ?? "",
+              };
             }
             if (!sessionDirectory) throw new Error("not found");
             return {
@@ -175,7 +190,7 @@ fi
         },
       };
 
-      cleanup = await definition.setup(ctx);
+      cleanups.push(await definition.setup(ctx));
 
       if (promptHooks.length !== 1 || toolHooks.length !== 1 || idleHooks.length !== 1) {
         throw new Error("plugin did not register the prompt/execute.after/experimental.idle hooks");
@@ -220,7 +235,9 @@ fi
       writeFileSync(panesFile, next);
     },
     dispose() {
-      Promise.resolve(cleanup).then((fn) => fn?.());
+      for (const cleanup of cleanups) {
+        Promise.resolve(cleanup).then((fn) => fn?.());
+      }
       process.env.PATH = savedPath;
       rmSync(root, { recursive: true, force: true });
     },
@@ -1798,6 +1815,174 @@ test("a stale turn on a waiting pane is dropped without clobbering the prompt", 
     ]);
   } finally {
     delete process.env.TMUX_AGENT_SIDEBAR_TURN_STALE_MS;
+    h.dispose();
+  }
+});
+
+// ── B-11: per-instance link callbacks ─────────────────────────────────────
+//
+// The shared daemon loads the bridge module once and calls setup(ctx) once
+// per project. The title resolver and parent router used to live in
+// module-level slots, so the newest setup() overwrote every earlier
+// instance's view. Both tests below init a second project whose
+// ctx.session.get always throws — exactly what a disposed or foreign
+// instance's callbacks would do — and then drive the FIRST instance; its
+// routing must still work through its own callbacks.
+
+test("a later project's setup does not hijack the first instance's title lookups (B-11)", { timeout: 20000 }, async () => {
+  process.env.TMUX_RECORD_ENV = "1";
+  const h = await loadPlugin({
+    // Two opencode panes in /repoA: %1 is unbound but its TUI title stamps
+    // ses_a's title; %2 carries an earlier binding for ses_a and no title.
+    // Title evidence must win over the contradicting binding → %1.
+    panes: [
+      "%1\topencode\t/repoA\t\tidle\tOC | Alpha task",
+      "%2\topencode\t/repoA\tses_a\trunning\t",
+    ].join("\n"),
+    titles: { ses_a: "Alpha task" },
+  });
+  try {
+    const pluginA = await h.init("/repoA", "projA", "/repoA");
+    // A warm-up event for a different session (different resolution key),
+    // so the target resolution below is uncached.
+    await pluginA.event({ type: "session.created", data: { sessionID: "ses_warm" } });
+    // Project B's setup overwrites the module slots; its ctx.session.get
+    // always throws ("not found"), so a hijacked resolver returns "".
+    await h.init("/repoB", "projB");
+    await pluginA.prompt({ sessionID: "ses_a", prompt: { text: "go" } });
+    await settle(h);
+
+    const prompts = h.events().filter((line) => line.startsWith("user-prompt-submit"));
+    assert.equal(prompts.length, 1);
+    assert.ok(prompts[0].includes('"session_id":"ses_a"'), prompts[0]);
+    // With A's own resolver the title stamp on %1 wins; hijacked, the
+    // lookup returns "" and the pre-existing binding on %2 wins instead.
+    assert.ok(prompts[0].includes("env=%1"), prompts[0]);
+  } finally {
+    delete process.env.TMUX_RECORD_ENV;
+    h.dispose();
+  }
+});
+
+test("a later project's setup does not hijack the first instance's parent routing (B-11)", { timeout: 20000 }, async () => {
+  const h = await loadPlugin({
+    panes: "%1\topencode\t/repoA\t\tidle\t",
+  });
+  try {
+    const pluginA = await h.init("/repoA", "projA", "/repoA");
+    await pluginA.prompt({ sessionID: MAIN, prompt: { text: "go" } });
+    await pluginA.event({
+      type: "session.created",
+      data: { sessionID: CHILD, info: { projectID: "projA", directory: "/repoA", parentID: MAIN, title: "sub" } },
+    });
+    // Project B's setup: its parent map is empty and its ctx.session.get
+    // always throws, so a hijacked router passes the child id through
+    // unchanged.
+    await h.init("/repoB", "projB");
+    // A child's tool result must ride under the parent's identity (A's
+    // parent map), never the child's own id.
+    await pluginA.tool({ sessionID: CHILD, tool: "read", input: {}, status: "completed", result: { output: "o", metadata: null } });
+    await settle(h);
+
+    const activity = h.events().filter((line) => line.startsWith("activity-log"));
+    assert.deepEqual(activity, [
+      "activity-log " + JSON.stringify({ cwd: "/repoA", session_id: MAIN, tool_name: "read", tool_input: {}, tool_response: { output: "o", metadata: null } }),
+    ]);
+  } finally {
+    h.dispose();
+  }
+});
+
+// ── B-24: rename gating, form-reply unwrapping, root-main routing ─────────
+
+test("a foreign project's rename is gated even while no main session is known (B-24)", { timeout: 20000 }, async () => {
+  const h = await loadPlugin({
+    panes: "%1\topencode\t/repoA\t\tidle\t",
+    // ses_f belongs to another project; the instance-wide lookup never
+    // sees it created.
+    sessions: { ses_f: { projectID: "projF", directory: "/elsewhere" } },
+  });
+  try {
+    const plugin = await h.init("/repoA", "projA", "/repoA");
+    // While mainSessions is empty everything used to pass isMainSession —
+    // including a foreign project's rename, which forwarded with this
+    // instance's cwd and stamped an unbound pane.
+    await plugin.event({ type: "session.renamed", data: { sessionID: "ses_f", title: "Foreign" } });
+    // A rename of a session this instance hosts still forwards.
+    await plugin.event({
+      type: "session.created",
+      data: { sessionID: MAIN, info: { projectID: "projA", directory: "/repoA", title: "Main" } },
+    });
+    await plugin.event({ type: "session.renamed", data: { sessionID: MAIN, title: "Renamed" } });
+    await settle(h);
+
+    assert.deepEqual(
+      h.events().filter((line) => line.startsWith("session-title")),
+      [
+        "session-title " + JSON.stringify({ cwd: "/repoA", session_id: MAIN, title: "Main" }),
+        "session-title " + JSON.stringify({ cwd: "/repoA", session_id: MAIN, title: "Renamed" }),
+      ],
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+test("form replies unwrap the form owner and unbind empty/global owners (B-24)", { timeout: 20000 }, async () => {
+  process.env.TMUX_RECORD_ENV = "1";
+  const h = await loadPlugin({
+    panes: "%1\topencode\t/repoA\t\tidle\t",
+  });
+  try {
+    const plugin = await h.init("/repoA", "projA", "/repoA");
+    // 2.1.x: the elicitation form is owned by the non-session "global"
+    // sentinel, nested under data.form. The reply must clear the wait but
+    // never record "global" as the pane's binding (bind=0).
+    await plugin.event({ type: "form.replied", data: { form: { sessionID: "global" } } });
+    // Legacy flat permission reply with a real session: no unbind flag.
+    await plugin.event({ type: "permission.replied", data: { sessionID: "ses_plain" } });
+    // 2.1.x form reply with no owner at all: "" is equally unbindable.
+    await plugin.event({ type: "form.cancelled", data: { form: {} } });
+    await settle(h);
+
+    const replies = h.events().filter((line) => line.startsWith("user-prompt-submit"));
+    assert.equal(replies.length, 3);
+    assert.ok(replies[0].includes('"session_id":"global"') && replies[0].includes("bind=0"), replies[0]);
+    assert.ok(replies[1].includes('"session_id":"ses_plain"') && replies[1].includes("bind=unset"), replies[1]);
+    assert.ok(replies[2].includes('"session_id":""') && replies[2].includes("bind=0"), replies[2]);
+  } finally {
+    delete process.env.TMUX_RECORD_ENV;
+    h.dispose();
+  }
+});
+
+test("a grandchild subagent routes all the way up to the root main (B-24)", { timeout: 20000 }, async () => {
+  const h = await loadPlugin({
+    panes: "%1\topencode\t/repoA\t\tidle\t",
+  });
+  const GRAND = "ses_grand";
+  try {
+    const plugin = await h.init("/repoA", "projA", "/repoA");
+    await plugin.prompt({ sessionID: MAIN, prompt: { text: "go" } });
+    await plugin.event({
+      type: "session.created",
+      data: { sessionID: CHILD, info: { projectID: "projA", directory: "/repoA", parentID: MAIN, title: "sub" } },
+    });
+    await plugin.event({
+      type: "session.created",
+      data: { sessionID: GRAND, info: { projectID: "projA", directory: "/repoA", parentID: CHILD, title: "nested" } },
+    });
+    // The grandchild's tool result used to route one hop up — to CHILD,
+    // another child session — rebinding the pane under a non-main id and
+    // wiping its title. It must ride under the root main instead.
+    await plugin.tool({ sessionID: GRAND, tool: "read", input: {}, status: "completed", result: { output: "o", metadata: null } });
+    await settle(h);
+
+    const activity = h.events().filter((line) => line.startsWith("activity-log"));
+    assert.deepEqual(activity, [
+      "activity-log " + JSON.stringify({ cwd: "/repoA", session_id: MAIN, tool_name: "read", tool_input: {}, tool_response: { output: "o", metadata: null } }),
+    ]);
+  } finally {
     h.dispose();
   }
 });

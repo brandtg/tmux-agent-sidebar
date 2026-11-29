@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
+use crate::desktop_notification;
 use crate::group::{PaneGitInfo, resolve_pane_git_info};
 use crate::port::{self, PaneProcessSnapshot, PaneScanTarget};
 use crate::session;
@@ -74,8 +75,14 @@ pub(super) struct Workers {
 /// driven by a signal (another sidebar may have broadcast a setting
 /// change) and on the periodic resync interval, so convergence never
 /// depends on catching a single edge-triggered signal.
+///
+/// `include_bg_scan` arms a process snapshot even when the parse-level
+/// predicate declines: the background-shell liveness sweep is due and the
+/// pane set gives it work, so the fold would otherwise run its `ps` scan
+/// inline on the render thread (audit B-22).
 pub(super) struct SnapshotRequest {
     pub include_globals: bool,
+    pub include_bg_scan: bool,
 }
 
 /// The raw outputs of one snapshot pass. `panes_output` is `None` when the
@@ -177,10 +184,20 @@ pub(super) fn snapshot_poll_loop(
         // The process snapshot is armed by exactly the conditions the
         // parse-time scan used (`process_snapshot_for_panes` inspects the
         // listing), so the fold sees the same snapshot it would have
-        // scanned for itself — just scanned off the render thread.
+        // scanned for itself — just scanned off the render thread. When
+        // that predicate declines but the background-shell sweep is due,
+        // the request arms the scan anyway: the sweep would otherwise
+        // run its `ps` inline on the render thread every 5s in
+        // Claude-only sessions (audit B-22).
         let process_snapshot = panes_output
             .as_ref()
-            .and_then(|output| tmux::process_snapshot_for_panes(output));
+            .and_then(|output| tmux::process_snapshot_for_panes(output))
+            .or_else(|| {
+                request
+                    .include_bg_scan
+                    .then(crate::process::ProcessSnapshot::scan)
+                    .flatten()
+            });
         let global_options = request
             .include_globals
             .then(tmux::try_get_all_global_options)
@@ -299,21 +316,32 @@ pub(super) fn approval_scan_loop(rx: &mpsc::Receiver<Vec<(String, bool)>>, in_fl
         while let Ok(newer) = rx.try_recv() {
             targets = newer;
         }
-        process_approval_batch(&targets, capture_pane_tail, |pane_id| {
-            crate::cli::notify_focus::notify_sidebars_of_pane(pane_id);
-        });
+        process_approval_batch(
+            &targets,
+            capture_pane_tail,
+            crate::cli::notify_focus::notify_sidebars_of_pane,
+            // Production settings resolver: one `tmux show -g` per batch,
+            // and only when a waiting transition actually fires (see the
+            // lazy resolve in `process_approval_batch`).
+            desktop_notification::DesktopNotificationSettings::from_tmux,
+        );
         in_flight.store(false, Ordering::Release);
     }
 }
 
 /// Pure-seam batch processor for [`approval_scan_loop`], split out so unit
 /// tests can inject capture results and observe notifications without a
-/// live tmux server.
+/// live tmux server. `settings_fn` resolves the desktop-notification
+/// settings; it is called at most once per batch and only when a waiting
+/// transition actually fires, so `tmux show -g` (plus the backend probe
+/// when enabled) is not paid for quiet scans.
 fn process_approval_batch(
     targets: &[(String, bool)],
     mut capture_fn: impl FnMut(&str) -> Option<Vec<String>>,
     mut notify_fn: impl FnMut(&str),
+    mut settings_fn: impl FnMut() -> desktop_notification::DesktopNotificationSettings,
 ) {
+    let mut settings: Option<desktop_notification::DesktopNotificationSettings> = None;
     for (pane_id, was_waiting) in targets {
         let Some(capture) = capture_fn(pane_id) else {
             // H-agy-2: a failed capture carries no evidence that a prompt
@@ -331,6 +359,14 @@ fn process_approval_batch(
         match (prompt_reason, *was_waiting) {
             (Some(reason), false) => {
                 if flag_waiting(pane_id, reason) {
+                    // OS-notification parity with the hook-driven agents
+                    // (audit B-27): the scan is the only detector agy
+                    // panes have, so the waiting transition must notify
+                    // like a hook-side permission ask does.
+                    if settings.is_none() {
+                        settings = Some(settings_fn());
+                    }
+                    notify_waiting(pane_id, reason, settings.as_ref().unwrap());
                     notify_fn(pane_id);
                 }
             }
@@ -352,8 +388,12 @@ fn capture_pane_tail(pane_id: &str) -> Option<Vec<String>> {
     // probing a live server, and failures land in the debug trace (audit
     // 2026-11-19 C3). The deadline is the shared TMUX_TIMEOUT now — this
     // runs on the approval-scan worker, so the render path never waits
-    // on it.
-    let text = tmux::run_tmux_capture(&["capture-pane", "-p", "-t", pane_id]).ok()?;
+    // on it. `-J` joins soft-wrapped lines into logical ones (audit
+    // B-27): agy wraps long approval prompts at the pane width, and a
+    // wrapped pattern's first line no longer starts the prompt block —
+    // the start-anchored matcher in `detect_prompt_reason` needs the
+    // joined logical line to match at all.
+    let text = tmux::run_tmux_capture(&["capture-pane", "-p", "-J", "-t", pane_id]).ok()?;
     // Blank rows are dropped before slicing: capture-pane pads to the full
     // pane height, so on a mostly-empty screen the prompt block would sit
     // entirely above a tail of blank padding lines.
@@ -430,7 +470,76 @@ fn flag_waiting(pane_id: &str, reason: &str) -> bool {
             },
         ],
     );
+    // Feed visibility: a permission prompt or question picker is exactly
+    // the "something needs you" class the Feed tab badges for. `Notify`
+    // is a sidebar pseudo-tool — see `FeedKind::classify` (the same entry
+    // the hook-side notification handler writes for its agents; audit
+    // B-27 — the scan is the only detector agy panes have).
+    crate::cli::hook::activity::write_activity_entry(pane_id, "Notify", reason);
     true
+}
+
+/// Fire the `PermissionRequired` desktop notification for a waiting
+/// transition — the OS-notification parity the hook-driven agents get
+/// from their own hooks (audit B-27). The run-scoped cooldown/stamp dedup
+/// inside `notify_if_allowed` keeps a re-observed prompt (the scan
+/// re-runs while the user takes to answer) from re-notifying.
+fn notify_waiting(
+    pane_id: &str,
+    reason: &str,
+    settings: &desktop_notification::DesktopNotificationSettings,
+) {
+    // Title labels, mirroring the hook-side pane-label resolution without
+    // a git spawn (the scan worker must not pay one per transition).
+    let agent = tmux::get_pane_option_value(pane_id, tmux::PANE_AGENT);
+    let agent_label = if agent.is_empty() {
+        "antigravity"
+    } else {
+        &agent
+    };
+    let title = desktop_notification::format_title(
+        repo_label_from_cwd(pane_id).as_deref(),
+        branch_label_from_pane(pane_id).as_deref(),
+        agent_label,
+    );
+    let _ = desktop_notification::notify_if_allowed(
+        settings,
+        pane_id,
+        desktop_notification::DesktopNotificationKind::PermissionRequired,
+        desktop_notification::DesktopNotificationEvent::Notification,
+        reason,
+        &title,
+        &crate::ui::text::wait_reason_label(reason),
+    );
+}
+
+/// The repo label for the notification title: the basename of the pane's
+/// hook-recorded cwd (`@pane_cwd`), mirroring the hook-side pane-label
+/// resolution without a git spawn. `None` when the cwd is unknown.
+fn repo_label_from_cwd(pane_id: &str) -> Option<String> {
+    let cwd = tmux::get_pane_option_value(pane_id, tmux::PANE_CWD);
+    let trimmed = cwd.trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let label = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
+    if label.is_empty() {
+        None
+    } else {
+        Some(label.to_string())
+    }
+}
+
+/// The branch label for the notification title: the hook-recorded
+/// worktree branch when present, otherwise no label (the hook-side
+/// fallback spawns git; the scan worker must not).
+fn branch_label_from_pane(pane_id: &str) -> Option<String> {
+    let branch = tmux::get_pane_option_value(pane_id, tmux::PANE_WORKTREE_BRANCH);
+    if branch.is_empty() {
+        None
+    } else {
+        Some(branch)
+    }
 }
 
 /// Clear the waiting state once the prompt is answered. Only transitions
@@ -471,10 +580,16 @@ fn clear_waiting(pane_id: &str) -> bool {
 /// 10 seconds — Claude `/rename` labels from `~/.claude/sessions/*.json` and
 /// Hermes session titles from `~/.hermes/state.db` — so the main TUI thread
 /// never performs blocking filesystem/subprocess I/O to refresh labels.
+///
+/// The per-store cache (audit B-29) keeps the last successful SQLite probe
+/// result per store, so a transient `SQLITE_BUSY`/timeout blip re-serves
+/// the previous titles instead of shipping an empty map that would wipe
+/// every Hermes/Antigravity/OpenCode label in the sidebar.
 pub(super) fn session_poll_loop(tx: &mpsc::Sender<session::ScannedNames>) {
+    let mut cache = session::SessionStoreCache::new();
     loop {
         std::thread::sleep(Duration::from_secs(10));
-        let names = session::scan_session_names();
+        let names = cache.scan();
         if tx.send(names).is_err() {
             return;
         }
@@ -538,6 +653,13 @@ mod git_info_worker_tests {
 #[cfg(test)]
 mod approval_tests {
     use super::*;
+
+    fn disabled_notifications() -> desktop_notification::DesktopNotificationSettings {
+        desktop_notification::DesktopNotificationSettings {
+            enabled: false,
+            events: Default::default(),
+        }
+    }
 
     #[test]
     fn detects_the_permission_prompt_family() {
@@ -745,6 +867,34 @@ mod approval_tests {
     }
 
     #[test]
+    fn waiting_transition_writes_a_notify_feed_entry() {
+        // Audit B-27: the approval scan's waiting transition is the same
+        // "something needs you" class the hook-side notification handler
+        // writes (`Notify` pseudo-tool in the Feed). Without the entry an
+        // agy permission ask is invisible in the Feed tab.
+        let _guard = tmux::test_mock::install();
+        let pane = "%FLAG_FEED";
+        tmux::test_mock::set(pane, tmux::PANE_STATUS, "running");
+        let log_path = crate::activity::log_file_path(pane);
+        let _ = std::fs::remove_file(&log_path);
+
+        let mut notified = Vec::new();
+        process_approval_batch(
+            &[(pane.to_string(), false)],
+            |_| Some(vec!["Run this command?".into()]),
+            |id| notified.push(id.to_string()),
+            disabled_notifications,
+        );
+
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            log.lines().any(|line| line.ends_with("|Notify|permission")),
+            "the waiting transition must append a Notify feed entry, got {log:?}"
+        );
+        std::fs::remove_file(&log_path).ok();
+    }
+
+    #[test]
     fn failed_capture_holds_waiting_state_without_clearing() {
         // H-agy-2: capture-pane failure returns None and must never flip
         // a live waiting prompt back to running.
@@ -759,6 +909,7 @@ mod approval_tests {
             &[(pane.to_string(), true)],
             |_| None,
             |id| notified.push(id.to_string()),
+            disabled_notifications,
         );
 
         assert_eq!(
@@ -789,6 +940,7 @@ mod approval_tests {
             &[(pane.to_string(), false)],
             |_| Some(vec!["Run this command?".into()]),
             |id| notified.push(id.to_string()),
+            disabled_notifications,
         );
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
@@ -803,6 +955,7 @@ mod approval_tests {
             &[(pane.to_string(), true)],
             |_| Some(vec!["Run this command?".into()]),
             |id| notified.push(id.to_string()),
+            disabled_notifications,
         );
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
@@ -819,6 +972,7 @@ mod approval_tests {
             &[(pane.to_string(), true)],
             |_| Some(vec!["● Running command".into()]),
             |id| notified.push(id.to_string()),
+            disabled_notifications,
         );
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
@@ -834,6 +988,7 @@ mod approval_tests {
             &[(pane.to_string(), true)],
             |_| Some(vec!["❯".into()]),
             |id| notified.push(id.to_string()),
+            disabled_notifications,
         );
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),

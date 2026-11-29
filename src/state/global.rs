@@ -158,6 +158,14 @@ pub struct GlobalState {
     /// Pane id of the sidebar instance owning this state. Used to skip
     /// self-signaling when broadcasting shared-option changes.
     owner_pane: String,
+    /// When this sidebar last successfully wrote a shared option. An
+    /// in-flight snapshot whose `show -g` was fetched before this
+    /// instant carries the pre-write values, and adopting its option
+    /// map would visibly revert a just-pressed `c` / `w` / `t` / `H` /
+    /// `s` toggle until the next resync (audit B-21) — the same
+    /// freshness contract `FocusState::focus_written_at` gives the
+    /// optimistic focus writes. Monotonic; left set after use.
+    pub globals_written_at: Option<Instant>,
     /// Last cursor value successfully written to tmux.
     last_saved_cursor: usize,
     /// Last repo filter value successfully written to tmux.
@@ -184,6 +192,15 @@ pub struct GlobalState {
     /// loop's shared-option reload — not to the target-list builder
     /// (audit 2026-11-21 F-2).
     repo_filter_reset_pending: bool,
+    /// Whether the stale-repo-filter reset is held off for the startup
+    /// git-info cold window (audit B-15): `init_state` runs the first
+    /// refresh with an empty `git_info_cache`, worktree/subdir panes
+    /// group under their raw cwd basenames, and a filter naming the repo
+    /// would read as stale there and get globally wiped — and broadcast
+    /// — by every newly opened sidebar. Set at startup, released when
+    /// the git-info worker's first reply merges; a filter that genuinely
+    /// names a dead repo resets on the first fold after that.
+    repo_filter_reset_held: bool,
 }
 
 impl Default for GlobalState {
@@ -212,6 +229,7 @@ impl GlobalState {
             worktree_titles: false,
             preview_lines: DEFAULT_PREVIEW_LINES,
             owner_pane,
+            globals_written_at: None,
             last_saved_cursor: 0,
             last_saved_repo_filter: RepoFilter::All,
             last_saved_collapsed_groups: None,
@@ -219,6 +237,7 @@ impl GlobalState {
             pending_cursor_save_since: None,
             pending_collapsed_save_since: None,
             repo_filter_reset_pending: false,
+            repo_filter_reset_held: false,
         }
     }
 
@@ -231,6 +250,16 @@ impl GlobalState {
     /// focus-change reload keeps them converging cheaply.
     fn broadcast_change(&self) {
         tmux::broadcast_refresh(&self.owner_pane);
+    }
+
+    /// Stamp the shared-write clock (audit B-21): the server now holds
+    /// this sidebar's values, so any snapshot fetched before this
+    /// instant predates the write and its option map must not be
+    /// adopted. Stamped only after a *successful* tmux write — a failed
+    /// write left the shared option untouched, so an in-flight snapshot
+    /// carries exactly what the next sync will re-apply anyway.
+    fn stamp_shared_write(&mut self) {
+        self.globals_written_at = Some(Instant::now());
     }
 
     /// Save cursor position to tmux global variable. Returns `true` when
@@ -296,6 +325,25 @@ impl GlobalState {
         self.repo_filter_reset_pending
     }
 
+    /// Hold the stale-repo-filter reset for the startup git-info cold
+    /// window (audit B-15). Called once by `init_state` before the first
+    /// refresh; see the field docs.
+    pub fn hold_repo_filter_reset(&mut self) {
+        self.repo_filter_reset_held = true;
+    }
+
+    /// Release the startup hold — the git-info worker's first reply
+    /// merged, so the groups are keyed to real repo roots and a filter
+    /// that still matches nothing is genuinely stale.
+    pub fn release_repo_filter_reset_hold(&mut self) {
+        self.repo_filter_reset_held = false;
+    }
+
+    /// Whether the startup hold is active (the reset must wait).
+    pub fn repo_filter_reset_held(&self) -> bool {
+        self.repo_filter_reset_held
+    }
+
     /// Persist a stale repo filter reset recorded by
     /// [`Self::mark_repo_filter_reset_pending`]. Called from the snapshot
     /// fold and the event loop's shared-option reload — the two paths
@@ -323,6 +371,7 @@ impl GlobalState {
         .is_some()
         {
             self.last_saved_repo_filter = self.repo_filter.clone();
+            self.stamp_shared_write();
             self.broadcast_change();
         }
     }
@@ -339,11 +388,17 @@ impl GlobalState {
         };
         if tmux::run_tmux(&["set", "-g", tmux::SIDEBAR_COLLAPSED_GROUPS, &json]).is_some() {
             self.last_saved_collapsed_groups = Some(self.collapsed_groups.clone());
+            self.stamp_shared_write();
             self.broadcast_change();
             true
         } else {
             false
         }
+    }
+
+    /// Whether a collapsed-set update is queued for the next flush.
+    pub fn has_pending_collapsed_save(&self) -> bool {
+        self.pending_collapsed_save_since.is_some()
     }
 
     /// Mark the collapsed set as dirty so the main loop persists it once
@@ -435,13 +490,19 @@ impl GlobalState {
     /// failed write the next sync reverts this sidebar to the shared
     /// density instead of leaving it diverged.
     pub fn save_compact(&mut self) -> bool {
-        tmux::run_tmux(&[
+        if tmux::run_tmux(&[
             "set",
             "-g",
             tmux::SIDEBAR_COMPACT,
             if self.compact { "1" } else { "0" },
         ])
         .is_some()
+        {
+            self.stamp_shared_write();
+            true
+        } else {
+            false
+        }
     }
 
     /// Flip the "other windows" section and broadcast the new value to
@@ -457,13 +518,19 @@ impl GlobalState {
     /// accepted the write (and the caller should broadcast). On a failed
     /// write the next sync reverts this sidebar to the shared value.
     pub fn save_show_windows(&mut self) -> bool {
-        tmux::run_tmux(&[
+        if tmux::run_tmux(&[
             "set",
             "-g",
             tmux::SIDEBAR_SHOW_WINDOWS,
             if self.show_windows { "1" } else { "0" },
         ])
         .is_some()
+        {
+            self.stamp_shared_write();
+            true
+        } else {
+            false
+        }
     }
 
     /// Flip the grouping mode (repo ↔ tmux session) and broadcast the
@@ -481,13 +548,54 @@ impl GlobalState {
     /// the write; on failure the next sync reverts this sidebar to the
     /// shared value.
     pub fn save_group_by(&mut self) -> bool {
-        tmux::run_tmux(&[
+        if tmux::run_tmux(&[
             "set",
             "-g",
             tmux::SIDEBAR_GROUP_BY,
             self.group_by.as_label(),
         ])
         .is_some()
+        {
+            self.stamp_shared_write();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The `s` changer's combined write: flip the grouping mode and clear
+    /// the (mode-specific) fold set locally, then persist both shared
+    /// options in one tmux spawn and broadcast once. The two-toggle path
+    /// this replaces paid two `set -g` spawns and two broadcast scans per
+    /// press — four spawns, double-signaling every open sidebar
+    /// (audit B-22). Returns `true` when tmux accepted the batch; a
+    /// failed write leaves the echo guards untouched so the next sync
+    /// reverts this sidebar to the shared values.
+    pub fn toggle_group_by_and_clear_folds(&mut self) -> bool {
+        self.group_by = self.group_by.toggled();
+        self.collapsed_groups.clear();
+        let group_label = self.group_by.as_label();
+        if tmux::run_tmux(&[
+            "set",
+            "-g",
+            tmux::SIDEBAR_GROUP_BY,
+            group_label,
+            ";",
+            "set",
+            "-g",
+            tmux::SIDEBAR_COLLAPSED_GROUPS,
+            "[]",
+        ])
+        .is_some()
+        {
+            self.last_saved_collapsed_groups = Some(std::collections::HashSet::new());
+            self.last_observed_collapsed_groups = Some(std::collections::HashSet::new());
+            self.stamp_shared_write();
+            self.broadcast_change();
+            true
+        } else {
+            false
+        }
     }
 
     /// Flip the "hide completed TODOs" setting and broadcast the new
@@ -503,13 +611,19 @@ impl GlobalState {
     /// tmux accepted the write (and the caller should broadcast). On a
     /// failed write the next sync reverts this sidebar to the shared value.
     pub fn save_todo_hide_completed(&mut self) -> bool {
-        tmux::run_tmux(&[
+        if tmux::run_tmux(&[
             "set",
             "-g",
             tmux::SIDEBAR_TODO_HIDE_COMPLETED,
             if self.todo_hide_completed { "1" } else { "0" },
         ])
         .is_some()
+        {
+            self.stamp_shared_write();
+            true
+        } else {
+            false
+        }
     }
 
     /// Persist the TODO panel's shared open state and broadcast it to
@@ -530,13 +644,19 @@ impl GlobalState {
     /// failed write the next sync reverts this sidebar to the shared
     /// value, matching the other shared toggles.
     pub fn save_todo_visible(&mut self) -> bool {
-        tmux::run_tmux(&[
+        if tmux::run_tmux(&[
             "set",
             "-g",
             tmux::SIDEBAR_TODO_VISIBLE,
             if self.todo_visible { "1" } else { "0" },
         ])
         .is_some()
+        {
+            self.stamp_shared_write();
+            true
+        } else {
+            false
+        }
     }
 
     /// Load all global state from tmux variables, including the shared
@@ -738,20 +858,31 @@ impl GlobalState {
             && let Ok(names) =
                 serde_json::from_str::<std::collections::HashSet<String>>(collapsed_str)
         {
-            // Recorded before the echo guard: the group-by-change branch
-            // in the event loop asks whether the *shared* option still
-            // holds the previous mode's names, regardless of what this
-            // instance adopted.
-            self.last_observed_collapsed_groups = Some(names.clone());
-            if Some(&names) != self.last_saved_collapsed_groups.as_ref() {
-                // A set this sidebar itself just wrote equals its
-                // `last_saved` copy and is skipped (the same echo-guard
-                // pattern `last_saved_cursor` uses); anything else
-                // (another sidebar's fold, a restored value at startup)
-                // is adopted wholesale, and the marker follows so the
-                // next sync treats the shared value as known.
-                self.collapsed_groups = names.clone();
-                self.last_saved_collapsed_groups = Some(names);
+            // While a fold toggle's debounced write is pending, a sync
+            // carrying a *different* set was fetched before the toggle —
+            // adopting it would clobber the local fold the flush is about
+            // to persist (audit B-21). A set matching the local one still
+            // reconciles: the adoption stamps the echo guards so the
+            // flush has nothing left to write (the no-op drop the
+            // queued-save tests pin).
+            let stale_vs_pending =
+                self.pending_collapsed_save_since.is_some() && self.collapsed_groups != names;
+            if !stale_vs_pending {
+                // Recorded before the echo guard: the group-by-change branch
+                // in the event loop asks whether the *shared* option still
+                // holds the previous mode's names, regardless of what this
+                // instance adopted.
+                self.last_observed_collapsed_groups = Some(names.clone());
+                if Some(&names) != self.last_saved_collapsed_groups.as_ref() {
+                    // A set this sidebar itself just wrote equals its
+                    // `last_saved` copy and is skipped (the same echo-guard
+                    // pattern `last_saved_cursor` uses); anything else
+                    // (another sidebar's fold, a restored value at startup)
+                    // is adopted wholesale, and the marker follows so the
+                    // next sync treats the shared value as known.
+                    self.collapsed_groups = names.clone();
+                    self.last_saved_collapsed_groups = Some(names);
+                }
             }
         }
     }
@@ -861,6 +992,47 @@ mod tests {
 
         assert!(global.flush_pending_collapsed_save(std::time::Duration::ZERO));
         assert!(global.pending_collapsed_save_since.is_none());
+    }
+
+    #[test]
+    fn a_sync_predating_a_pending_fold_does_not_clobber_it() {
+        // Audit B-21: a fold toggle queued its debounced write; a sync
+        // carrying the pre-toggle shared set was fetched before the
+        // toggle — adopting it would drop the queued fold. The local set
+        // must survive until its own flush persists it.
+        let mut global = GlobalState::new("%99".into());
+        global.collapsed_groups.insert("backend".to_string());
+        global.queue_collapsed_save();
+
+        let mut opts = HashMap::new();
+        opts.insert(
+            tmux::SIDEBAR_COLLAPSED_GROUPS.to_string(),
+            r#"["other-repo"]"#.to_string(),
+        );
+        global.apply_all(&opts);
+
+        assert_eq!(
+            global.collapsed_groups,
+            ["backend".to_string()].into_iter().collect(),
+            "the pending fold survives the stale sync"
+        );
+        assert!(global.pending_collapsed_save_since.is_some());
+    }
+
+    #[test]
+    fn successful_shared_writes_stamp_the_freshness_clock() {
+        // Audit B-21: the freshness guard needs a write stamp. The tmux
+        // write itself cannot succeed under test (the IPC gate refuses
+        // every spawn), so this pins the failed-write half: no stamp, so
+        // an in-flight snapshot's map stays adoptable.
+        let mut global = GlobalState::new("%99".into());
+        assert!(global.globals_written_at.is_none());
+        global.compact = true;
+        assert!(!global.save_compact());
+        assert!(
+            global.globals_written_at.is_none(),
+            "a failed write must not claim a shared write happened"
+        );
     }
 
     #[test]

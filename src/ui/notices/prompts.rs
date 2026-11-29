@@ -1,4 +1,4 @@
-use crate::tmux::{CLAUDE_AGENT, CODEX_AGENT};
+use crate::tmux::{ANTIGRAVITY_AGENT, CLAUDE_AGENT, CODEX_AGENT, HERMES_AGENT};
 
 /// Build the ready-to-paste LLM prompt for the given agent name.
 ///
@@ -39,6 +39,32 @@ pub(crate) fn prompt_for_agent(agent: &str) -> Option<String> {
                  Add these hooks to ~/.codex/hooks.json. If hooks already \
                  exist, merge them without making destructive changes. Restart \
                  Codex after changing config.toml so the feature flag takes effect."
+            ))
+        }
+        // Hermes and Antigravity have manual hook configs the setup
+        // command can emit (audit B-25) — the popup's [copy] prompt must
+        // cover them like Codex's, or a missing-hooks notice offers no
+        // actionable fix.
+        HERMES_AGENT => {
+            let exe_path =
+                crate::cli::setup::shell_quote(&std::env::current_exe().ok()?.to_string_lossy());
+            Some(format!(
+                "Run {exe_path} setup hermes and merge the emitted `hooks:` block into \
+                 ~/.hermes/config.yaml. The config is YAML, not JSON — keep the block \
+                 under the top-level `hooks:` key with consistent indentation. If hooks \
+                 already exist, merge them without making destructive changes. Restart \
+                 Hermes after editing so the hooks take effect."
+            ))
+        }
+        ANTIGRAVITY_AGENT => {
+            let exe_path =
+                crate::cli::setup::shell_quote(&std::env::current_exe().ok()?.to_string_lossy());
+            Some(format!(
+                "Run {exe_path} setup antigravity and write the emitted JSON to \
+                 ~/.gemini/config/hooks.json. That file's root IS the hooks mapping — \
+                 hook names as top-level keys, no `hooks` wrapper. If hooks already \
+                 exist, merge them without making destructive changes. Restart \
+                 Antigravity (agy) after editing so the hooks take effect."
             ))
         }
         _ => None,
@@ -246,6 +272,29 @@ mod tests {
     fn prompt_for_agent_none_for_unknown_agent() {
         assert_eq!(prompt_for_agent("gemini"), None);
         assert_eq!(prompt_for_agent(""), None);
+    }
+
+    #[test]
+    fn prompt_for_agent_hermes_targets_the_yaml_config() {
+        // Audit B-25: a missing-hooks notice for Hermes needs an
+        // actionable [copy] prompt like Codex's.
+        let hermes = prompt_for_agent("hermes").unwrap();
+        assert!(hermes.contains("setup hermes"));
+        assert!(hermes.contains("~/.hermes/config.yaml"));
+        assert!(hermes.contains("YAML"), "hermes config is YAML: {hermes}");
+        assert!(hermes.contains("Restart Hermes"));
+    }
+
+    #[test]
+    fn prompt_for_agent_antigravity_targets_the_root_shaped_hooks_json() {
+        let antigravity = prompt_for_agent("antigravity").unwrap();
+        assert!(antigravity.contains("setup antigravity"));
+        assert!(antigravity.contains("~/.gemini/config/hooks.json"));
+        assert!(
+            antigravity.contains("no `hooks` wrapper"),
+            "antigravity's hooks.json root carries hook-name keys directly: {antigravity}"
+        );
+        assert!(antigravity.contains("Restart Antigravity"));
     }
 
     #[test]

@@ -1,9 +1,11 @@
 use crate::debug;
-use crate::event::{AgentEvent, AgentEventKind, resolve_adapter};
+use crate::event::{AgentEvent, resolve_adapter};
 
 use super::read_stdin_json;
 
-mod activity;
+// `pub(crate)`: the TUI's approval-scan worker reuses the locking,
+// sanitizing feed writer (audit B-27).
+pub(crate) mod activity;
 mod context;
 mod handlers;
 mod notifications;
@@ -88,14 +90,14 @@ pub(crate) fn cmd_hook(args: &[String]) -> i32 {
         event.session_id(),
         event.kind()
     ));
-    let kind = event.kind();
-    let exit = handle_event(&pane, agent_name, event);
+    let (exit, mutated) = handle_event(&pane, agent_name, event);
     // Hook-written pane options reach the sidebar on its next 1s poll.
     // State-changing events poke the sidebars in this pane's window so a
     // freshly opened agent row or a landed attention ring renders on the
-    // next frame. Activity-log events only append to the log file — not
-    // worth a tmux query on every tool call.
-    if exit == 0 && kind != AgentEventKind::ActivityLog {
+    // next frame. `mutated` keeps pure no-ops off the wire (audit B-52):
+    // a `TaskCreated` no-op or a short-circuited `PreToolUse` used to
+    // pay a `tmux list-panes` + SIGUSR1 broadcast for nothing.
+    if exit == 0 && mutated {
         super::notify_focus::notify_sidebars_of_pane(&pane);
     }
     exit
@@ -119,7 +121,12 @@ fn payload_preview(input: &serde_json::Value) -> String {
 
 // ─── event handler ──────────────────────────────────────────────────────────
 
-fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> i32 {
+/// Dispatch one event to its handler. Returns `(exit, mutated)`: `mutated`
+/// says whether the handler touched pane-visible state (or the activity
+/// log in a way worth a repaint), so `cmd_hook` only spends the sidebar
+/// poke (`tmux list-panes` + SIGUSR1) when something actually changed
+/// (audit B-52).
+fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> (i32, bool) {
     // Claude populates `agent_id` only for subagent/teammate hook payloads
     // sharing the parent's `$TMUX_PANE` (audit 2026-11-28 B-13). Without
     // this gate a subagent's SessionStart/Stop resets the parent's run
@@ -133,7 +140,7 @@ fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> i32 {
             AgentEvent::SubagentStart { .. } | AgentEvent::SubagentStop { .. }
         )
     {
-        return 0;
+        return (0, false);
     }
     match event {
         AgentEvent::SessionStart {
@@ -144,14 +151,20 @@ fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> i32 {
             worktree,
             session_id,
             ..
-        } => handlers::on_session_start(
-            pane,
-            &context::make_ctx(&agent, &cwd, &permission_mode, &worktree, &session_id),
-            &source,
+        } => (
+            handlers::on_session_start(
+                pane,
+                &context::make_ctx(&agent, &cwd, &permission_mode, &worktree, &session_id),
+                &source,
+            ),
+            true,
         ),
         AgentEvent::SessionTitle {
             session_id, title, ..
-        } => handlers::on_session_title(pane, &title, session_id.as_deref()),
+        } => (
+            handlers::on_session_title(pane, &title, session_id.as_deref()),
+            true,
+        ),
         AgentEvent::SessionEnd {
             end_reason,
             session_id,
@@ -161,7 +174,16 @@ fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> i32 {
             // a `tmux show -g` plus the backend probe paid for nothing
             // when the handler never notified (audit 2026-11-25
             // M-hook-3). Same for every lifecycle arm below.
-            handlers::on_session_end(pane, agent_name, &end_reason, session_id.as_deref(), None)
+            (
+                handlers::on_session_end(
+                    pane,
+                    agent_name,
+                    &end_reason,
+                    session_id.as_deref(),
+                    None,
+                ),
+                true,
+            )
         }
         AgentEvent::UserPromptSubmit {
             agent,
@@ -171,10 +193,13 @@ fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> i32 {
             worktree,
             session_id,
             ..
-        } => handlers::on_user_prompt_submit(
-            pane,
-            &context::make_ctx(&agent, &cwd, &permission_mode, &worktree, &session_id),
-            &prompt,
+        } => (
+            handlers::on_user_prompt_submit(
+                pane,
+                &context::make_ctx(&agent, &cwd, &permission_mode, &worktree, &session_id),
+                &prompt,
+            ),
+            true,
         ),
         AgentEvent::Notification {
             agent,
@@ -185,12 +210,15 @@ fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> i32 {
             worktree,
             session_id,
             ..
-        } => handlers::on_notification(
-            pane,
-            &context::make_ctx(&agent, &cwd, &permission_mode, &worktree, &session_id),
-            &wait_reason,
-            meta_only,
-            None,
+        } => (
+            handlers::on_notification(
+                pane,
+                &context::make_ctx(&agent, &cwd, &permission_mode, &worktree, &session_id),
+                &wait_reason,
+                meta_only,
+                None,
+            ),
+            true,
         ),
         AgentEvent::Stop {
             agent,
@@ -201,12 +229,15 @@ fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> i32 {
             worktree,
             session_id,
             ..
-        } => handlers::on_stop(
-            pane,
-            &context::make_ctx(&agent, &cwd, &permission_mode, &worktree, &session_id),
-            &last_message,
-            response.as_deref(),
-            None,
+        } => (
+            handlers::on_stop(
+                pane,
+                &context::make_ctx(&agent, &cwd, &permission_mode, &worktree, &session_id),
+                &last_message,
+                response.as_deref(),
+                None,
+            ),
+            true,
         ),
         AgentEvent::StopFailure {
             agent,
@@ -216,19 +247,34 @@ fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> i32 {
             worktree,
             session_id,
             ..
-        } => handlers::on_stop_failure(
-            pane,
-            &context::make_ctx(&agent, &cwd, &permission_mode, &worktree, &session_id),
-            &error,
-            None,
+        } => (
+            handlers::on_stop_failure(
+                pane,
+                &context::make_ctx(&agent, &cwd, &permission_mode, &worktree, &session_id),
+                &error,
+                None,
+            ),
+            true,
         ),
         AgentEvent::SubagentStart {
             agent_type,
             agent_id,
             ..
-        } => handlers::on_subagent_start(pane, &agent_type, agent_id.as_deref()),
+        } => {
+            // No id → the event is dropped unread (see on_subagent_start):
+            // a pure no-op, not worth a sidebar poke.
+            let mutated = agent_id.as_deref().is_some_and(|id| !id.is_empty());
+            (
+                handlers::on_subagent_start(pane, &agent_type, agent_id.as_deref()),
+                mutated,
+            )
+        }
         AgentEvent::SubagentStop { agent_id, .. } => {
-            handlers::on_subagent_stop(pane, agent_id.as_deref())
+            let mutated = agent_id.as_deref().is_some_and(|id| !id.is_empty());
+            (
+                handlers::on_subagent_stop(pane, agent_id.as_deref(), None),
+                mutated,
+            )
         }
         AgentEvent::ToolStart {
             agent,
@@ -243,20 +289,27 @@ fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> i32 {
         ),
         AgentEvent::ToolFailure {
             tool_name, error, ..
-        } => handlers::on_tool_failure(pane, &tool_name, &error),
+        } => (handlers::on_tool_failure(pane, &tool_name, &error), true),
         AgentEvent::ActivityLog {
             tool_name,
             tool_input,
             tool_response,
             session_id,
-        } => activity::handle_activity_log(
-            pane,
-            agent_name,
-            &tool_name,
-            &tool_input,
-            &tool_response,
-            session_id.as_deref(),
-        ),
+        } => {
+            // The activity log only appends to the log file — not worth a
+            // tmux query on every tool call.
+            (
+                activity::handle_activity_log(
+                    pane,
+                    agent_name,
+                    &tool_name,
+                    &tool_input,
+                    &tool_response,
+                    session_id.as_deref(),
+                ),
+                false,
+            )
+        }
         AgentEvent::PermissionDenied {
             agent,
             cwd,
@@ -264,10 +317,13 @@ fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> i32 {
             worktree,
             session_id,
             ..
-        } => handlers::on_permission_denied(
-            pane,
-            &context::make_ctx(&agent, &cwd, &permission_mode, &worktree, &session_id),
-            None,
+        } => (
+            handlers::on_permission_denied(
+                pane,
+                &context::make_ctx(&agent, &cwd, &permission_mode, &worktree, &session_id),
+                None,
+            ),
+            true,
         ),
         AgentEvent::CwdChanged {
             cwd,
@@ -277,21 +333,27 @@ fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> i32 {
         } => {
             let identity = context::read_pane_identity(pane);
             sync_pane_location(pane, &cwd, &worktree, &session_id, &identity);
-            0
+            (0, true)
         }
-        AgentEvent::TaskCreated { .. } => 0,
+        AgentEvent::TaskCreated { .. } => (0, false),
         AgentEvent::TaskCompleted {
             task_id,
             task_subject,
             ..
         } => {
             super::set_attention(pane, "notification");
-            handlers::on_task_completed(pane, agent_name, &task_id, &task_subject, None)
+            (
+                handlers::on_task_completed(pane, agent_name, &task_id, &task_subject, None),
+                true,
+            )
         }
         AgentEvent::TeammateIdle {
             teammate_name,
             idle_reason,
             ..
-        } => handlers::on_teammate_idle(pane, &teammate_name, &idle_reason),
+        } => (
+            handlers::on_teammate_idle(pane, &teammate_name, &idle_reason),
+            true,
+        ),
     }
 }

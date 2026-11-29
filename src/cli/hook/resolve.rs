@@ -234,8 +234,12 @@ fn env_value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
 
 /// The tmux socket path this process's `tmux` CLI calls would resolve
 /// to: the socket embedded in `$TMUX` when inside tmux, otherwise
-/// `$TMUX_TMPDIR` (or `/tmp/tmux-<uid>`) plus the default socket name —
-/// the same resolution tmux's client performs.
+/// `$TMUX_TMPDIR` (or `$TMPDIR`, or `/tmp`) plus the `tmux-<uid>`
+/// directory tmux actually creates, plus the default socket name — the
+/// same resolution tmux's client performs (audit B-28: the missing
+/// `/tmux-<uid>` component made the ancestor-socket verification for
+/// env-scrubbed Claude `bg-pty-host` continuation hooks fail on any
+/// host that sets `TMUX_TMPDIR`/`TMPDIR`).
 #[cfg(target_os = "linux")]
 fn own_tmux_socket() -> Option<String> {
     if let Ok(tmux) = std::env::var("TMUX")
@@ -243,11 +247,14 @@ fn own_tmux_socket() -> Option<String> {
     {
         return Some(tmux.split(',').next().unwrap_or_default().to_string());
     }
-    let tmpdir = match std::env::var("TMUX_TMPDIR") {
+    let base = match std::env::var("TMUX_TMPDIR") {
         Ok(dir) if !dir.is_empty() => dir,
-        _ => format!("/tmp/tmux-{}", real_uid()?),
+        _ => match std::env::var("TMPDIR") {
+            Ok(dir) if !dir.is_empty() => dir,
+            _ => "/tmp".to_string(),
+        },
     };
-    Some(format!("{tmpdir}/default"))
+    Some(format!("{base}/tmux-{}/default", real_uid()?))
 }
 
 /// Real uid from `/proc/self/status` — the same source tmux's
@@ -547,16 +554,64 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn own_tmux_socket_prefers_the_embedded_tmux_socket() {
-        // SAFETY: single-threaded test process env mutation (suite runs
-        // with --test-threads=1, see the Makefile's test-ignored target).
+    fn own_tmux_socket_resolves_tmux_real_uid_and_fallbacks() {
+        // Audit B-28: tmux lays its socket out at
+        // `$TMUX_TMPDIR/tmux-<uid>/default` (falling back to `$TMPDIR`,
+        // then `/tmp`) — the bare `$TMUX_TMPDIR/default` the old code
+        // computed matches no real socket, so the ancestry walk's
+        // same-server verification failed on every host that sets
+        // TMUX_TMPDIR.
+        //
+        // SAFETY: env saved and restored immediately around the reads.
+        // This test owns ALL of own_tmux_socket's env mutation: it also
+        // sets and unsets TMUX (the embedded-socket check) in the same
+        // body, because `cargo test --lib` runs a binary's tests on
+        // parallel threads and two separate env-mutating tests raced
+        // each other's TMUX/TMUX_TMPDIR reads.
         unsafe {
-            let saved = std::env::var("TMUX").ok();
+            let saved_tmux = std::env::var("TMUX").ok();
+            let saved_tmpdir = std::env::var("TMUX_TMPDIR").ok();
+            let saved_tmp = std::env::var("TMPDIR").ok();
+
+            // Embedded TMUX socket wins when set.
             std::env::set_var("TMUX", "/tmp/tmux-1000/default,15263,7");
             assert_eq!(own_tmux_socket().as_deref(), Some("/tmp/tmux-1000/default"));
-            match saved {
+
+            // Outside tmux: `$TMUX_TMPDIR/tmux-<uid>/default`.
+            std::env::remove_var("TMUX");
+            let uid = real_uid().unwrap();
+            std::env::set_var("TMUX_TMPDIR", "/tmp/own-socket-test");
+            assert_eq!(
+                own_tmux_socket().as_deref(),
+                Some(format!("/tmp/own-socket-test/tmux-{uid}/default").as_str())
+            );
+
+            // `$TMUX_TMPDIR` unset: `$TMPDIR` is honored next.
+            std::env::remove_var("TMUX_TMPDIR");
+            std::env::set_var("TMPDIR", "/tmp/tmpdir-fallback");
+            assert_eq!(
+                own_tmux_socket().as_deref(),
+                Some(format!("/tmp/tmpdir-fallback/tmux-{uid}/default").as_str())
+            );
+
+            // Neither set: `/tmp`.
+            std::env::remove_var("TMPDIR");
+            assert_eq!(
+                own_tmux_socket().as_deref(),
+                Some(format!("/tmp/tmux-{uid}/default").as_str())
+            );
+
+            match saved_tmux {
                 Some(v) => std::env::set_var("TMUX", v),
                 None => std::env::remove_var("TMUX"),
+            }
+            match saved_tmpdir {
+                Some(v) => std::env::set_var("TMUX_TMPDIR", v),
+                None => std::env::remove_var("TMUX_TMPDIR"),
+            }
+            match saved_tmp {
+                Some(v) => std::env::set_var("TMPDIR", v),
+                None => std::env::remove_var("TMPDIR"),
             }
         }
     }

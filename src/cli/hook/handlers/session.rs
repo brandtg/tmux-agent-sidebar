@@ -49,6 +49,22 @@ pub(in crate::cli::hook) fn on_session_start(
     // Legacy marker: no current event can set it, but a pre-upgrade
     // install may have left one behind.
     tmux::unset_pane_option(pane, tmux::PANE_PENDING_WORKTREE_REMOVE);
+    // The "(background shell)" placeholder survives the sidebar's dead-bg
+    // sweep (it cannot tell the placeholder from a live shell) and keeps
+    // `@pane_bg_cmd` non-empty, so every later Stop resolves the pane to
+    // `background` forever (audit B-51). A fresh `startup` launch has no
+    // background shells of its own — drop the placeholder and its pid
+    // here. A real background command (Hermes' detached dev server) is
+    // preserved, and the whole read+clear rides the same per-pane flock
+    // the background-spawn writer holds.
+    if source == "startup" && pane_writes_allowed(pane) {
+        crate::paths::with_pane_lock("bgcmd", pane, || {
+            if tmux::get_pane_option_value(pane, tmux::PANE_BG_CMD) == tmux::BG_CMD_PLACEHOLDER {
+                tmux::unset_pane_option(pane, tmux::PANE_BG_CMD);
+                tmux::unset_pane_option(pane, tmux::PANE_BG_PID);
+            }
+        });
+    }
     match source {
         "resume" => tmux::set_pane_option(pane, tmux::PANE_WAIT_REASON, "session_resumed"),
         "compact" => tmux::set_pane_option(pane, tmux::PANE_WAIT_REASON, "session_resumed_compact"),
@@ -369,6 +385,52 @@ mod tests {
             tmux::test_mock::get(pane, tmux::PANE_SUBAGENTS).as_deref(),
             Some("Explore:sub-1"),
             "SessionStart must not wipe an active subagent list"
+        );
+    }
+
+    #[test]
+    fn on_session_start_startup_clears_the_background_shell_placeholder() {
+        // Audit B-51: the "(background shell)" placeholder survives the
+        // sidebar's dead-bg sweep and keeps `@pane_bg_cmd` non-empty, so
+        // every later Stop resolves the pane to `background` forever. A
+        // fresh `startup` launch has no background shells of its own —
+        // the placeholder (and its pid) must go.
+        let _guard = tmux::test_mock::install();
+        let pane = "%STARTUP_BG_PLACEHOLDER";
+        tmux::test_mock::set(pane, tmux::PANE_BG_CMD, tmux::BG_CMD_PLACEHOLDER);
+        tmux::test_mock::set(pane, tmux::PANE_BG_PID, "4321");
+
+        on_session_start(pane, &basic_ctx(), "startup");
+
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_BG_CMD),
+            "startup must clear the stranded placeholder"
+        );
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_BG_PID),
+            "startup must clear the placeholder's pid"
+        );
+    }
+
+    #[test]
+    fn on_session_start_startup_preserves_a_live_background_command() {
+        // A real background command (Hermes' detached dev server) is not
+        // the placeholder — startup must not drop its tracking.
+        let _guard = tmux::test_mock::install();
+        let pane = "%STARTUP_BG_REAL";
+        tmux::test_mock::set(pane, tmux::PANE_BG_CMD, "npm run dev");
+        tmux::test_mock::set(pane, tmux::PANE_BG_PID, "4321");
+
+        on_session_start(pane, &basic_ctx(), "startup");
+
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_BG_CMD).as_deref(),
+            Some("npm run dev"),
+            "a real bg shell command survives startup"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_BG_PID).as_deref(),
+            Some("4321")
         );
     }
 

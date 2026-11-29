@@ -7,8 +7,7 @@ use crate::time::{now_epoch_millis, now_epoch_secs};
 
 use super::super::activity::write_activity_entry;
 use super::super::context::{
-    AgentContext, clear_run_state, is_system_message, mark_task_reset, mark_task_reset_with,
-    set_agent_meta,
+    AgentContext, clear_run_state, is_system_message, mark_task_reset_with, set_agent_meta,
 };
 use super::super::notifications::{
     NotifyLabels, NotifyPayload, notify_lifecycle, stop_body, stop_failure_body,
@@ -146,9 +145,13 @@ pub(in crate::cli::hook) fn on_user_prompt_submit(
 /// pre-tool trigger onto `ToolStart`, revisit the Hermes background-fork
 /// caveat from `handle_activity_log` first — a fork's tool events must not
 /// promote an idle pane to `running`.
-pub(in crate::cli::hook) fn on_tool_start(pane: &str, ctx: &AgentContext<'_>) -> i32 {
+/// Returns `(exit, mutated)`: `mutated` is false for the pure no-op paths
+/// (Hermes gate, failed read, already-running pane, post-turn dangling
+/// call) so `cmd_hook` skips the sidebar poke + its `tmux list-panes`
+/// spawn for events that changed nothing (audit B-52).
+pub(in crate::cli::hook) fn on_tool_start(pane: &str, ctx: &AgentContext<'_>) -> (i32, bool) {
     if ctx.agent == crate::tmux::HERMES_AGENT {
-        return 0;
+        return (0, false);
     }
     // One batched read for status, the run clock, and the session binding
     // the post-turn guard compares against (audit 2026-11-19 C2 pattern).
@@ -164,7 +167,7 @@ pub(in crate::cli::hook) fn on_tool_start(pane: &str, ctx: &AgentContext<'_>) ->
         // status is promotable, so one timed-out spawn used to flip the
         // pane to `running` and restamp its run clock (audit 2026-11-26
         // L-hook-3). The next event re-decides.
-        return 0;
+        return (0, false);
     };
     let current_status = reads.first().map(String::as_str).unwrap_or_default();
     // Mid-turn tool calls arrive with the pane already `running` — the
@@ -172,7 +175,7 @@ pub(in crate::cli::hook) fn on_tool_start(pane: &str, ctx: &AgentContext<'_>) ->
     // The read is batched with the run-clock probe below (audit
     // 2026-11-19 C2).
     if current_status == "running" {
-        return 0;
+        return (0, false);
     }
     // A Claude `PreToolUse` landing on a post-turn state is a dangling
     // call from the CLI's own background machinery, not a resume: the
@@ -198,7 +201,7 @@ pub(in crate::cli::hook) fn on_tool_start(pane: &str, ctx: &AgentContext<'_>) ->
         && (current_status == "idle" || current_status == "background")
         && !super::status_priority::session_takeover(ctx.session_id.as_deref(), bound)
     {
-        return 0;
+        return (0, false);
     }
     set_agent_meta(pane, ctx);
     // One batched write for the whole resume: the status set, the
@@ -230,7 +233,7 @@ pub(in crate::cli::hook) fn on_tool_start(pane: &str, ctx: &AgentContext<'_>) ->
         });
     }
     tmux::apply_pane_options(pane, &writes);
-    0
+    (0, true)
 }
 
 /// Claude `PostToolUseFailure`: a tool call failed mid-turn.
@@ -402,8 +405,28 @@ pub(in crate::cli::hook) fn on_stop_failure(
 ) -> i32 {
     set_agent_meta(pane, ctx);
     set_attention(pane, "clear");
+    // A failed turn never reaches SubagentStop, so leftover children in
+    // `@pane_subagents` are stale and are cleared here, mirroring `on_stop`:
+    // the guard would otherwise stay stranded (`pane_writes_allowed` false),
+    // phantom subagents keep displaying, every identity update drops, and
+    // `on_session_end` bails on the same guard — leaving a zombie row in the
+    // sidebar after the agent exits. Same liveness rule as `on_stop`: Hermes
+    // children remove themselves via `subagent_stop`, so a non-empty Hermes
+    // list is live work; the routing copy (`@pane_subagent_routes`)
+    // deliberately survives either way. The read+unset holds the same
+    // per-pane flock as the subagent start/stop paths (see `on_stop`).
+    let children_live = with_subagent_lock(pane, || {
+        let subagents = tmux::get_pane_option_value(pane, tmux::PANE_SUBAGENTS);
+        let children_live = ctx.agent == crate::tmux::HERMES_AGENT && !subagents.is_empty();
+        if !children_live {
+            tmux::unset_pane_option(pane, tmux::PANE_SUBAGENTS);
+        }
+        children_live
+    });
     clear_run_state(pane);
-    mark_task_reset(pane);
+    // The guard is decided, not re-read: the list above was just settled
+    // under the pane lock (see `mark_task_reset_with`).
+    mark_task_reset_with(pane, !children_live);
     if !error.is_empty() {
         tmux::set_pane_option(pane, tmux::PANE_WAIT_REASON, error);
         // Feed visibility: a failed turn is an attention event. `Error` is
@@ -769,8 +792,9 @@ mod tests {
             worktree: &None,
             session_id: &None,
         };
-        let exit = on_tool_start(pane, &ctx);
+        let (exit, mutated) = on_tool_start(pane, &ctx);
         assert_eq!(exit, 0);
+        assert!(mutated, "a promotion must poke the sidebars");
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
             Some("running")
@@ -798,8 +822,9 @@ mod tests {
             worktree: &None,
             session_id: &None,
         };
-        let exit = on_tool_start(pane, &ctx);
+        let (exit, mutated) = on_tool_start(pane, &ctx);
         assert_eq!(exit, 0);
+        assert!(!mutated, "a failed read is a no-op: no sidebar poke");
         assert!(
             !tmux::test_mock::contains(pane, tmux::PANE_STATUS),
             "a failed read must not promote the pane"
@@ -825,8 +850,9 @@ mod tests {
             worktree: &None,
             session_id: &None,
         };
-        let exit = on_tool_start(pane, &ctx);
+        let (exit, mutated) = on_tool_start(pane, &ctx);
         assert_eq!(exit, 0);
+        assert!(!mutated, "a running pane's PreToolUse is a read-only no-op");
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
             Some("running")
@@ -856,8 +882,9 @@ mod tests {
             worktree: &None,
             session_id: &None,
         };
-        let exit = on_tool_start(pane, &ctx);
+        let (exit, mutated) = on_tool_start(pane, &ctx);
         assert_eq!(exit, 0);
+        assert!(!mutated, "a dangling post-turn call changes nothing");
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
             Some("idle"),
@@ -884,8 +911,9 @@ mod tests {
             worktree: &None,
             session_id: &None,
         };
-        let exit = on_tool_start(pane, &ctx);
+        let (exit, mutated) = on_tool_start(pane, &ctx);
         assert_eq!(exit, 0);
+        assert!(!mutated, "a dangling post-turn call changes nothing");
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
             Some("background"),
@@ -911,8 +939,9 @@ mod tests {
             worktree: &None,
             session_id: &None,
         };
-        let exit = on_tool_start(pane, &ctx);
+        let (exit, mutated) = on_tool_start(pane, &ctx);
         assert_eq!(exit, 0);
+        assert!(!mutated, "hermes background-fork tool events are no-ops");
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
             Some("waiting"),
@@ -1096,6 +1125,120 @@ mod tests {
             Some(",Explore:sub-1"),
             "routes must survive the parent's Stop so live hosts keep routing"
         );
+    }
+
+    #[test]
+    fn on_stop_failure_clears_stale_subagents() {
+        // A failed turn never reaches SubagentStop, so the failure path
+        // must clear the list too (mirroring on_stop): a stranded guard
+        // blocks `pane_writes_allowed` and the SessionEnd subagent check,
+        // leaving dead pane state behind.
+        let _guard = tmux::test_mock::install();
+        let pane = "%STOPFAIL_SUBAGENTS";
+        tmux::test_mock::set(
+            pane,
+            tmux::PANE_SUBAGENTS,
+            "general-purpose:sub-1,general-purpose:sub-2",
+        );
+        let ctx = AgentContext {
+            agent: "claude",
+            cwd: "/repo",
+            permission_mode: "default",
+            worktree: &None,
+            session_id: &None,
+        };
+
+        on_stop_failure(
+            pane,
+            &ctx,
+            "rate limit",
+            Some(desktop_notification::DesktopNotificationSettings {
+                enabled: false,
+                events: Default::default(),
+            }),
+        );
+
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_SUBAGENTS),
+            "StopFailure must clear stale subagent list"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("error")
+        );
+    }
+
+    #[test]
+    fn on_stop_failure_keeps_live_hermes_children_and_skips_task_reset() {
+        // Hermes children remove themselves via subagent_stop; a non-empty
+        // Hermes list on a failed parent turn is live work, mirroring
+        // on_stop: keep the list and skip the task-reset marker.
+        let _guard = tmux::test_mock::install();
+        let pane = "%STOPFAIL_HERMES_CHILDREN";
+        tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, "delegate:child-1");
+        let log_path = crate::activity::log_file_path(pane);
+        let _ = fs::remove_file(&log_path);
+        let ctx = AgentContext {
+            agent: crate::tmux::HERMES_AGENT,
+            cwd: "/repo",
+            permission_mode: "default",
+            worktree: &None,
+            session_id: &None,
+        };
+
+        on_stop_failure(
+            pane,
+            &ctx,
+            "",
+            Some(desktop_notification::DesktopNotificationSettings {
+                enabled: false,
+                events: Default::default(),
+            }),
+        );
+
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_SUBAGENTS).as_deref(),
+            Some("delegate:child-1"),
+            "live Hermes children must survive StopFailure"
+        );
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            !log.contains(crate::activity::TASK_RESET_MARKER),
+            "task reset must be skipped while Hermes children are live"
+        );
+        let _ = fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn on_stop_failure_writes_task_reset_marker_when_drained() {
+        let _guard = tmux::test_mock::install();
+        let pane = "%STOPFAIL_TASK_RESET";
+        let log_path = crate::activity::log_file_path(pane);
+        let _ = fs::remove_file(&log_path);
+        let ctx = AgentContext {
+            agent: "claude",
+            cwd: "/repo",
+            permission_mode: "default",
+            worktree: &None,
+            session_id: &None,
+        };
+
+        on_stop_failure(
+            pane,
+            &ctx,
+            "",
+            Some(desktop_notification::DesktopNotificationSettings {
+                enabled: false,
+                events: Default::default(),
+            }),
+        );
+
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            log.contains(crate::activity::TASK_RESET_MARKER),
+            "drained StopFailure must write the task-reset marker"
+        );
+        let _ = fs::remove_file(&log_path);
     }
 
     #[test]

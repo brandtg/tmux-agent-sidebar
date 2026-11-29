@@ -154,7 +154,57 @@ pub(super) fn point_in_rect(row: u16, col: u16, rect: ratatui::layout::Rect) -> 
     rect.contains(ratatui::layout::Position { x: col, y: row })
 }
 
+/// How long the notices popup's `[copied]` label stays on screen.
+/// Mirrors the render-side constant in `ui/notices/section.rs` — the
+/// animation gate below must agree with it, or the label either freezes
+/// mid-display or outlives its window.
+const COPIED_FEEDBACK_DURATION: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl AppState {
+    /// Whether anything on screen is mid-animation and needs the 200ms
+    /// spinner tick to keep repainting (audit B-50): a running agent's
+    /// spinner pulse, a done-but-unseen attention pulse, a non-agent
+    /// task/process pulse, a chyron banner inside its display window,
+    /// the feedback flash banner, the notices `[copied]` label, and the
+    /// spawn/remove modals' working indicator. When none of these hold,
+    /// the event loop skips the timer-driven redraw and idles at the
+    /// refresh cadence instead of repainting a static frame at 5 Hz.
+    pub(crate) fn has_active_animation(&self) -> bool {
+        // Agent rows: the running spinner pulses via SPINNER_PULSE, and
+        // a done-but-unseen flag pulses via DONE_PULSE (both fed by
+        // `spinner_frame`).
+        let agent_animating = self.repo_groups.iter().any(|group| {
+            group.panes.iter().any(|(pane, _)| {
+                pane.status == crate::tmux::PaneStatus::Running
+                    || pane.attention == PaneAttention::Done
+            })
+        });
+        // Non-agent window rows: a Task-classified foreground command
+        // and a pending finished flash both pulse via PROCESS_PULSE.
+        let window_animating = self.other_windows.values().flatten().any(|window| {
+            window.status == crate::tmux::WindowStatus::Task
+                || window.attention == PaneAttention::Done
+                || self
+                    .pane_states
+                    .get(&window.pane_id)
+                    .is_some_and(|runtime| runtime.window_finished.is_some())
+        });
+        let chyron_showing = self.chyron.is_showing(self);
+        let banner_showing = self.flash_showing();
+        let copied_showing = self
+            .notices
+            .copied_at
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() < COPIED_FEEDBACK_DURATION);
+        let modal_working = self.is_spawn_input_working() || self.is_remove_confirm_working();
+        agent_animating
+            || window_animating
+            || chyron_showing
+            || banner_showing
+            || copied_showing
+            || modal_working
+    }
+
     pub fn rebuild_row_targets(&mut self) {
         // Reset stale repo filter if the repo no longer exists. The local
         // reset must happen here — the list this frame renders is wrong
@@ -172,7 +222,16 @@ impl AppState {
                 .repo_groups
                 .iter()
                 .any(|g| self.global.repo_filter.matches_group(&g.name));
-        if stale {
+        // The startup git-info cold window holds the reset off (audit
+        // B-15): with no resolved git metadata yet, worktree and subdir
+        // panes group under their raw cwd basenames, which cannot match
+        // a filter naming the repo — treating that as stale made every
+        // freshly opened sidebar wipe the shared `@sidebar_repo_filter`
+        // to All and broadcast the wipe to every open one. The hold
+        // releases when the git-info worker's first reply merges; a
+        // filter that genuinely names a dead repo resets on the first
+        // fold after that.
+        if stale && !self.global.repo_filter_reset_held() {
             self.global.repo_filter = RepoFilter::All;
             self.global.mark_repo_filter_reset_pending();
         }
@@ -1060,6 +1119,34 @@ mod tests {
 
         state.global.flush_pending_repo_filter_reset();
         assert!(!state.global.has_pending_repo_filter_reset());
+    }
+
+    #[test]
+    fn the_startup_git_info_hold_defers_the_stale_filter_reset() {
+        // Audit B-15: during the startup git-info cold window, worktree
+        // and subdir panes group under raw cwd basenames that cannot
+        // match a filter naming the repo — treating that as stale wiped
+        // the shared `@sidebar_repo_filter` on every newly opened
+        // sidebar. While the hold is on, the reset waits.
+        let mut state = two_group_state();
+        state.global.hold_repo_filter_reset();
+        state.global.repo_filter = RepoFilter::Repo("worktree-repo".into());
+
+        state.rebuild_row_targets();
+
+        assert_eq!(
+            state.global.repo_filter,
+            RepoFilter::Repo("worktree-repo".into()),
+            "the held reset must not wipe the filter"
+        );
+        assert!(!state.global.has_pending_repo_filter_reset());
+
+        // The hold releases when the first git-info reply merges: the
+        // same stale filter resets on the next rebuild.
+        state.global.release_repo_filter_reset_hold();
+        state.rebuild_row_targets();
+        assert_eq!(state.global.repo_filter, RepoFilter::All);
+        assert!(state.global.has_pending_repo_filter_reset());
     }
 
     #[test]

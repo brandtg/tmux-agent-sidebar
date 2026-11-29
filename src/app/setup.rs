@@ -22,6 +22,13 @@ pub(super) fn init_state(tmux_pane: String) -> AppState {
     // Landing defaults (`@sidebar_default_*`) apply only to values no
     // live tmux option carries yet; see GlobalState::apply_default_view.
     state.global.apply_default_view_from_tmux();
+    // Hold the stale-repo-filter reset for the git-info cold window
+    // (audit B-15): the refresh below groups with an empty
+    // `git_info_cache`, so worktree/subdir panes group under raw cwd
+    // basenames and an active `@sidebar_repo_filter` would read as
+    // stale and get globally wiped. The event loop releases the hold
+    // when the git-info worker's first reply merges.
+    state.global.hold_repo_filter_reset();
     // Load the shared manual TODO list. Every sidebar instance reads the
     // same file; `None` (no usable $HOME / $XDG_STATE_HOME) keeps it in
     // memory for this process.

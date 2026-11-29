@@ -963,7 +963,7 @@ mod tests {
         cursor.window_active = true;
         state.other_windows.insert("/tmp/repo".into(), vec![cursor]);
         state.focus_state.focused_pane_id = Some("%10".into());
-        state.resolve_proxy_focus();
+        state.resolve_proxy_focus(Some("main"));
 
         let collected = collect(&state, 40);
         let lines: Vec<String> = collected.lines.iter().map(line_text).collect();

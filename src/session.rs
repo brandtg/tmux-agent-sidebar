@@ -13,6 +13,11 @@ const HERMES_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// bites on DBs holding more sessions than could plausibly be open in panes.
 const HERMES_TITLE_LIMIT: usize = 2000;
 
+/// Busy timeout handed to `sqlite3` via `-cmd ".timeout 1000"` (audit B-29):
+/// a live WAL database is occasionally locked by a writer, and the default
+/// 0 ms timeout turned every contention blip into a probe failure.
+const SQLITE_BUSY_TIMEOUT_MS: u32 = 1000;
+
 /// Scan the agents' session stores for `session_id → title` labels.
 ///
 /// Four sources share one map because the key spaces never collide: Claude
@@ -33,21 +38,91 @@ pub struct ScannedNames {
 }
 
 pub fn scan_session_names() -> ScannedNames {
-    let (mut map, mut derived) = scan_claude_session_names();
-    for (session_id, name) in scan_hermes_session_titles() {
-        map.insert(session_id, name);
+    let mut cache = SessionStoreCache::new();
+    cache.scan()
+}
+
+/// Long-lived per-store scan cache for the polling thread (audit B-29).
+///
+/// The SQLite probes (`hermes`, `antigravity`, `opencode`) can fail
+/// transiently — the `sqlite3` CLI returns `SQLITE_BUSY` when the agent
+/// process holds a write lock, or the spawn times out under load. A
+/// stateless scan turned every blip into an empty result, and the TUI
+/// merged that empty result over the cached titles — wiping every
+/// Hermes/Antigravity/OpenCode label in the sidebar for the following
+/// seconds. The cache keeps the last successful titles per store and the
+/// scan re-serves them whenever that store's probe fails; the next
+/// successful probe replaces the whole set (so genuinely deleted titles
+/// still go away).
+pub struct SessionStoreCache {
+    hermes: Option<HashMap<String, String>>,
+    antigravity: Option<(HashMap<String, String>, HashSet<String>)>,
+    opencode: Option<HashMap<String, String>>,
+}
+
+impl SessionStoreCache {
+    pub fn new() -> Self {
+        Self {
+            hermes: None,
+            antigravity: None,
+            opencode: None,
+        }
     }
-    let (agy_names, agy_derived) = scan_antigravity_session_titles();
-    for (session_id, name) in agy_names {
-        map.insert(session_id, name);
+
+    /// Scan every store, retaining the last successful result per store on
+    /// a transient probe failure.
+    pub fn scan(&mut self) -> ScannedNames {
+        let hermes = scan_hermes_session_titles();
+        let antigravity = scan_antigravity_session_titles();
+        let opencode = scan_opencode_session_titles();
+        self.merge(hermes, antigravity, opencode)
     }
-    derived.extend(agy_derived);
-    for (session_id, name) in scan_opencode_session_titles() {
-        map.insert(session_id, name);
+
+    /// Merge probe results into the per-store cache and produce the scan
+    /// output. Split from [`Self::scan`] so tests can drive failed probes
+    /// (`None`) without touching the real stores.
+    fn merge(
+        &mut self,
+        hermes: Option<HashMap<String, String>>,
+        antigravity: Option<(HashMap<String, String>, HashSet<String>)>,
+        opencode: Option<HashMap<String, String>>,
+    ) -> ScannedNames {
+        if let Some(titles) = hermes {
+            self.hermes = Some(titles);
+        }
+        if let Some((titles, agy_derived)) = antigravity {
+            self.antigravity = Some((titles, agy_derived));
+        }
+        if let Some(titles) = opencode {
+            self.opencode = Some(titles);
+        }
+        let (mut map, mut derived) = scan_claude_session_names();
+        if let Some(titles) = &self.hermes {
+            for (session_id, name) in titles {
+                map.insert(session_id.clone(), name.clone());
+            }
+        }
+        if let Some((titles, agy_derived)) = &self.antigravity {
+            for (session_id, name) in titles {
+                map.insert(session_id.clone(), name.clone());
+            }
+            derived.extend(agy_derived.iter().cloned());
+        }
+        if let Some(titles) = &self.opencode {
+            for (session_id, name) in titles {
+                map.insert(session_id.clone(), name.clone());
+            }
+        }
+        ScannedNames {
+            names: map,
+            derived,
+        }
     }
-    ScannedNames {
-        names: map,
-        derived,
+}
+
+impl Default for SessionStoreCache {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -59,22 +134,47 @@ fn sessions_dir() -> Option<PathBuf> {
 }
 
 fn scan_claude_session_names() -> (HashMap<String, String>, HashSet<String>) {
+    let Some(dir) = sessions_dir() else {
+        return (HashMap::new(), HashSet::new());
+    };
+    scan_claude_session_names_in(&dir)
+}
+
+/// The directory-taking seam for [`scan_claude_session_names`], so tests
+/// can drive the mtime ordering without touching `$HOME`.
+fn scan_claude_session_names_in(
+    dir: &std::path::Path,
+) -> (HashMap<String, String>, HashSet<String>) {
     let mut map = HashMap::new();
     let mut derived = HashSet::new();
-    let Some(dir) = sessions_dir() else {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return (map, derived);
     };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return (map, derived);
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
+    // Sort by mtime ascending (audit B-29): `read_dir` order is arbitrary,
+    // so a dead session's stale JSON could overwrite a live `/rename`
+    // title depending on inode order. Ascending mtime puts the most
+    // recently written file last, so its `insert` wins.
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+        .filter_map(|path| {
+            let mtime = std::fs::metadata(&path).ok()?.modified().ok()?;
+            Some((mtime, path))
+        })
+        .collect();
+    files.sort_by_key(|(mtime, _)| *mtime);
+    for (_, path) in files {
         if let Some((session_id, name, is_derived)) = parse_session_file(&path) {
             if is_derived {
                 derived.insert(session_id.clone());
+            } else {
+                // Ascending mtime means the last write wins for the map —
+                // keep the same rule for `derived`, so a newer user-set
+                // `/rename` un-marks an id a dead stale file had marked
+                // derived (L-agy-2's worktree-title preference would
+                // otherwise mask a user label).
+                derived.remove(&session_id);
             }
             map.insert(session_id, name);
         }
@@ -94,25 +194,35 @@ fn hermes_state_db() -> Option<PathBuf> {
 /// message after the first turn (no hook event carries the title), so a
 /// background read of the store is the only way to pick titles up.
 ///
-/// Missing `sqlite3` binary, unreadable DB, or any query failure yields an
-/// empty map: Hermes rows then keep the plain agent label. `-readonly` keeps
-/// the probe from taking write locks on the live WAL database.
-fn scan_hermes_session_titles() -> HashMap<String, String> {
-    let Some(db) = hermes_state_db() else {
-        return HashMap::new();
-    };
+/// Returns `None` only when the probe itself failed (missing `sqlite3`
+/// binary, timeout, or a nonzero exit — `SQLITE_BUSY` under writer
+/// contention): the caller then keeps the last successful titles instead
+/// of wiping them (audit B-29). A successful query that parses to an
+/// empty/degraded map returns `Some` — that is the store's real answer.
+/// `-readonly` keeps the probe from taking write locks on the live WAL
+/// database, and `.timeout 1000` rides out brief writer locks.
+fn scan_hermes_session_titles() -> Option<HashMap<String, String>> {
+    let db = hermes_state_db()?;
     let mut command = Command::new("sqlite3");
-    command.arg("-json").arg("-readonly").arg(&db).arg(format!(
-        "SELECT id, title FROM sessions WHERE title IS NOT NULL \
-             ORDER BY started_at DESC LIMIT {HERMES_TITLE_LIMIT}"
-    ));
+    command
+        .arg("-json")
+        .arg("-readonly")
+        .arg("-cmd")
+        .arg(format!(".timeout {SQLITE_BUSY_TIMEOUT_MS}"))
+        .arg(&db)
+        .arg(format!(
+            "SELECT id, title FROM sessions WHERE title IS NOT NULL \
+                 ORDER BY started_at DESC LIMIT {HERMES_TITLE_LIMIT}"
+        ));
     let Ok(output) = subprocess::run_with_timeout(&mut command, HERMES_QUERY_TIMEOUT) else {
-        return HashMap::new();
+        return None;
     };
     if !output.status.success() {
-        return HashMap::new();
+        return None;
     }
-    parse_hermes_titles(&String::from_utf8_lossy(&output.stdout))
+    Some(parse_hermes_titles(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
 }
 
 /// Parse `sqlite3 -json` output (`[{"id": "...", "title": "..."}, ...]`).
@@ -164,25 +274,33 @@ fn antigravity_summaries_db() -> Option<PathBuf> {
 /// usually empty; the auto-generated title lives in `preview`, so it is used
 /// as the fallback — matching what the Antigravity UI itself shows.
 ///
-/// Missing `sqlite3` binary, unreadable DB, or any query failure yields an
-/// empty map: Antigravity rows then keep the plain agent label. `-readonly`
-/// keeps the probe from taking write locks on the live WAL database.
-fn scan_antigravity_session_titles() -> (HashMap<String, String>, HashSet<String>) {
-    let Some(db) = antigravity_summaries_db() else {
-        return (HashMap::new(), HashSet::new());
-    };
+/// `None` on probe failure (missing binary, timeout, nonzero exit —
+/// `SQLITE_BUSY` under writer contention): the caller keeps the last
+/// successful titles (audit B-29). `-readonly` keeps the probe from taking
+/// write locks on the live WAL database, and `.timeout 1000` rides out
+/// brief writer locks.
+fn scan_antigravity_session_titles() -> Option<(HashMap<String, String>, HashSet<String>)> {
+    let db = antigravity_summaries_db()?;
     let mut command = Command::new("sqlite3");
-    command.arg("-json").arg("-readonly").arg(&db).arg(format!(
-        "SELECT conversation_id, title, preview FROM conversation_summaries \
-              ORDER BY last_modified_time DESC LIMIT {HERMES_TITLE_LIMIT}"
-    ));
+    command
+        .arg("-json")
+        .arg("-readonly")
+        .arg("-cmd")
+        .arg(format!(".timeout {SQLITE_BUSY_TIMEOUT_MS}"))
+        .arg(&db)
+        .arg(format!(
+            "SELECT conversation_id, title, preview FROM conversation_summaries \
+                  ORDER BY last_modified_time DESC LIMIT {HERMES_TITLE_LIMIT}"
+        ));
     let Ok(output) = subprocess::run_with_timeout(&mut command, HERMES_QUERY_TIMEOUT) else {
-        return (HashMap::new(), HashSet::new());
+        return None;
     };
     if !output.status.success() {
-        return (HashMap::new(), HashSet::new());
+        return None;
     }
-    parse_antigravity_titles(&String::from_utf8_lossy(&output.stdout))
+    Some(parse_antigravity_titles(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
 }
 
 /// Collapse internal newlines and whitespace runs into single spaces so a
@@ -239,14 +357,25 @@ fn parse_antigravity_titles(json: &str) -> (HashMap<String, String>, HashSet<Str
 }
 
 /// Return the path to OpenCode's session store, when present.
+/// `$XDG_DATA_HOME` is honored when set (audit B-29) — OpenCode's data
+/// root follows the XDG base-directory spec, so a redirected data home
+/// left the probe pointed at a store that does not exist.
 fn opencode_session_db() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let db = PathBuf::from(home)
-        .join(".local")
-        .join("share")
-        .join("opencode")
-        .join("opencode.db");
+    let db = opencode_db_path(
+        std::env::var("XDG_DATA_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )?;
     if db.is_file() { Some(db) } else { None }
+}
+
+/// The path-taking seam for [`opencode_session_db`]: `$XDG_DATA_HOME` wins
+/// when set (and non-empty), otherwise `$HOME/.local/share`.
+fn opencode_db_path(xdg_data_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    let base = match xdg_data_home.filter(|dir| !dir.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(home?).join(".local").join("share"),
+    };
+    Some(base.join("opencode").join("opencode.db"))
 }
 
 /// Read `(id, title)` pairs from OpenCode's SQLite session store via the
@@ -262,24 +391,31 @@ fn opencode_session_db() -> Option<PathBuf> {
 /// v2.1.x keeps sessions in `session_v2`; the legacy `session` table is no
 /// longer written and holds only pre-upgrade rows, so it is ignored. A
 /// missing table (older/never-installed versions) just errors the probe
-/// into an empty map. `-readonly` keeps the probe from taking write locks
-/// on the live WAL database.
-fn scan_opencode_session_titles() -> HashMap<String, String> {
-    let Some(db) = opencode_session_db() else {
-        return HashMap::new();
-    };
+/// into a `None` (retained cache). `-readonly` keeps the probe from taking
+/// write locks on the live WAL database, and `.timeout 1000` rides out
+/// brief writer locks (audit B-29).
+fn scan_opencode_session_titles() -> Option<HashMap<String, String>> {
+    let db = opencode_session_db()?;
     let mut command = Command::new("sqlite3");
-    command.arg("-json").arg("-readonly").arg(&db).arg(format!(
-        "SELECT id, title FROM session_v2 WHERE title IS NOT NULL \
-              ORDER BY time_updated DESC LIMIT {HERMES_TITLE_LIMIT}"
-    ));
+    command
+        .arg("-json")
+        .arg("-readonly")
+        .arg("-cmd")
+        .arg(format!(".timeout {SQLITE_BUSY_TIMEOUT_MS}"))
+        .arg(&db)
+        .arg(format!(
+            "SELECT id, title FROM session_v2 WHERE title IS NOT NULL \
+                  ORDER BY time_updated DESC LIMIT {HERMES_TITLE_LIMIT}"
+        ));
     let Ok(output) = subprocess::run_with_timeout(&mut command, HERMES_QUERY_TIMEOUT) else {
-        return HashMap::new();
+        return None;
     };
     if !output.status.success() {
-        return HashMap::new();
+        return None;
     }
-    parse_hermes_titles(&String::from_utf8_lossy(&output.stdout))
+    Some(parse_hermes_titles(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
 }
 
 /// Parse a single session JSON file, returning `(sessionId, name)` if both exist.
@@ -500,5 +636,125 @@ mod tests {
             Some(("abc-multiline".into(), "Line one line two".into(), false))
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_store_cache_retains_titles_on_failed_probe() {
+        // Audit B-29: a transient `SQLITE_BUSY`/timeout failure returns
+        // `None` per store, and the scan must re-serve the store's last
+        // successful titles instead of shipping an empty map that wipes
+        // every label in the sidebar.
+        let mut cache = SessionStoreCache::new();
+        let scanned = cache.merge(
+            Some(HashMap::from([("h1".into(), "Hermes title".into())])),
+            Some((
+                HashMap::from([("a1".into(), "Agy title".into())]),
+                HashSet::from(["a1".into()]),
+            )),
+            Some(HashMap::from([("ses_1".into(), "OC title".into())])),
+        );
+        assert_eq!(
+            scanned.names.get("h1").map(String::as_str),
+            Some("Hermes title")
+        );
+        assert_eq!(
+            scanned.names.get("a1").map(String::as_str),
+            Some("Agy title")
+        );
+        assert_eq!(
+            scanned.names.get("ses_1").map(String::as_str),
+            Some("OC title")
+        );
+        assert!(scanned.derived.contains("a1"));
+
+        // Every store probe fails: all three titles survive.
+        let scanned = cache.merge(None, None, None);
+        assert_eq!(
+            scanned.names.get("h1").map(String::as_str),
+            Some("Hermes title")
+        );
+        assert_eq!(
+            scanned.names.get("a1").map(String::as_str),
+            Some("Agy title")
+        );
+        assert_eq!(
+            scanned.names.get("ses_1").map(String::as_str),
+            Some("OC title")
+        );
+        assert!(scanned.derived.contains("a1"));
+
+        // A successful probe replaces the retained set (deleted titles go).
+        let scanned = cache.merge(
+            Some(HashMap::from([("h2".into(), "Fresh Hermes".into())])),
+            None,
+            None,
+        );
+        assert_eq!(
+            scanned.names.get("h2").map(String::as_str),
+            Some("Fresh Hermes")
+        );
+        assert!(
+            !scanned.names.contains_key("h1"),
+            "a successful probe replaces the whole store set"
+        );
+        assert_eq!(
+            scanned.names.get("a1").map(String::as_str),
+            Some("Agy title")
+        );
+        assert_eq!(
+            scanned.names.get("ses_1").map(String::as_str),
+            Some("OC title")
+        );
+    }
+
+    #[test]
+    fn claude_session_scan_prefers_the_most_recently_written_file() {
+        // Audit B-29: `read_dir` order is arbitrary, so a dead session's
+        // stale JSON could overwrite a live `/rename` title. Ascending
+        // mtime order must make the newest file win for a shared id.
+        let dir = tempfile::tempdir().unwrap();
+        let old_path = dir.path().join("1.json");
+        let new_path = dir.path().join("2.json");
+        fs::write(
+            &old_path,
+            r#"{"sessionId":"same-id","name":"stale derived name","nameSource":"derived"}"#,
+        )
+        .unwrap();
+        fs::write(
+            &new_path,
+            r#"{"sessionId":"same-id","name":"renamed live"}"#,
+        )
+        .unwrap();
+        // Distinct mtimes: old file in the past, new file now.
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&old_path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(past))
+            .unwrap();
+
+        let (map, derived) = scan_claude_session_names_in(dir.path());
+        assert_eq!(map.get("same-id").map(String::as_str), Some("renamed live"));
+        assert!(
+            !derived.contains("same-id"),
+            "the live file's user-set name must not be marked derived"
+        );
+    }
+
+    #[test]
+    fn opencode_db_path_honors_xdg_data_home() {
+        // Audit B-29: a redirected XDG data home must be respected.
+        assert_eq!(
+            opencode_db_path(Some("/xdg/data"), Some("/home/u")),
+            Some(PathBuf::from("/xdg/data/opencode/opencode.db"))
+        );
+        // Empty XDG falls back to the HOME layout.
+        assert_eq!(
+            opencode_db_path(Some(""), Some("/home/u")),
+            Some(PathBuf::from("/home/u/.local/share/opencode/opencode.db"))
+        );
+        // No XDG and no HOME: no path.
+        assert_eq!(opencode_db_path(None, None), None);
     }
 }

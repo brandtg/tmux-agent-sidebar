@@ -125,6 +125,48 @@ pub const PANE_LAST_CMD: &str = "@pane_last_cmd";
 /// finished non-agent task can be marked failed on a non-zero code.
 pub const PANE_LAST_EXIT: &str = "@pane_last_exit";
 
+/// The canonical teardown set: every `@pane_*` option an agent's hook
+/// flow can leave on a pane. Sidebar-side teardown paths (dead-pane
+/// reaping in `state/refresh.rs`) unset exactly this list in one batched
+/// write, so a plain shell — or a fresh agent session — inheriting the
+/// pane never renders a previous session's metadata: a leaked
+/// `@pane_session_title` permanently masks future titles, a leaked
+/// `@pane_bg_pid` breaks background-shell discovery for the next
+/// session in the same pane, and the notification keys would silently
+/// suppress the next run's desktop notifications. Deliberately NOT
+/// here: the shell-integration keys ([`PANE_LAST_CMD`] /
+/// [`PANE_LAST_EXIT`]) and the user's own pin ([`PANE_FLAGGED`]) — they
+/// belong to the shell and the user, not to the agent session.
+/// Hook-side sweeps (`clear_all_meta` in `cli/hook/context/meta.rs`,
+/// `clear_agent_pane_state` in `tmux/query.rs`) mirror this list; keep
+/// them in sync when a new key is added.
+pub const AGENT_PANE_META_KEYS: &[&str] = &[
+    PANE_AGENT,
+    PANE_STATUS,
+    PANE_ATTENTION,
+    PANE_PROMPT,
+    PANE_PROMPT_SOURCE,
+    PANE_SUBAGENTS,
+    PANE_SUBAGENT_ROUTES,
+    PANE_CWD,
+    PANE_LAUNCH_CWD,
+    PANE_PERMISSION_MODE,
+    PANE_WORKTREE_NAME,
+    PANE_WORKTREE_BRANCH,
+    PANE_SESSION_ID,
+    PANE_SESSION_TITLE,
+    PANE_STARTED_AT,
+    PANE_WAIT_REASON,
+    PANE_BG_CMD,
+    PANE_BG_PID,
+    PANE_PENDING_SESSION_END,
+    PANE_PENDING_WORKTREE_REMOVE,
+    PANE_NOTIFICATION_RUN_ID,
+    PANE_OS_NOTIFY_PERMISSION_REQUIRED,
+    PANE_OS_NOTIFY_TASK_COMPLETED,
+    PANE_OS_NOTIFY_TASK_FAILED,
+];
+
 // ─── Sidebar global option keys ─────────────────────────────────────
 
 pub const SIDEBAR_PID: &str = "@sidebar_pid";
