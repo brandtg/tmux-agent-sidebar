@@ -456,9 +456,17 @@ impl SwitchState {
         };
     }
 
-    /// Record a jump: recency moves the target to the front and the
-    /// list persists for the next open.
+    /// Record a jump: push the origin pane (when it is a live agent entry)
+    /// behind the target so MRU head is `[target, origin, ...]` and
+    /// `<key> <enter>` bounces straight back to the origin even with 3+
+    /// agents, then persist for the next open.
     fn record_jump(&mut self, pane_id: &str) {
+        if let Some(origin) = self.current_pane.as_deref()
+            && origin != pane_id
+            && self.entries.iter().any(|e| e.pane_id == origin)
+        {
+            push_mru(&mut self.mru, origin);
+        }
         push_mru(&mut self.mru, pane_id);
         save_mru(&self.mru);
     }
@@ -657,9 +665,26 @@ fn draw(
         spinner_frame,
         now,
     );
-    let hints = Paragraph::new("↑↓ select · click/enter jump · esc close")
+    let hints = Paragraph::new(hints_text(hints_area.width as usize))
         .style(Style::default().fg(theme.text_muted));
     f.render_widget(hints, hints_area);
+}
+
+/// Pick the longest footer hint string whose display width fits inside
+/// `width` so narrow popups degrade cleanly instead of clipping mid-word.
+fn hints_text(width: usize) -> &'static str {
+    const VARIANTS: &[&str] = &[
+        "↑↓ select · click/enter jump · esc close",
+        "↑↓ select · enter jump · esc close",
+        "↑↓ · enter jump · esc",
+        "enter · esc",
+        "esc",
+    ];
+    VARIANTS
+        .iter()
+        .copied()
+        .find(|s| display_width(s) <= width)
+        .unwrap_or("")
 }
 
 /// The results window inside the popup frame: the bordered block minus
@@ -681,29 +706,62 @@ fn results_area(term: Rect) -> Rect {
     }
 }
 
+/// Compute the visible query slice and cursor column within `avail` display
+/// columns using Unicode display widths. Slides `start` whenever the prefix
+/// before the cursor would push the cursor (or a wide char under it) past
+/// the right edge, so the cursor never overlaps the last typed character at
+/// exact width and CJK/emoji widths align with the terminal.
+fn input_window(chars: &[char], cursor: usize, avail: usize) -> (String, u16) {
+    use unicode_width::UnicodeWidthChar;
+    let char_w = |ch: char| UnicodeWidthChar::width(ch).unwrap_or(0);
+    let cursor = cursor.min(chars.len());
+    let cursor_slot = if cursor < chars.len() {
+        char_w(chars[cursor]).max(1)
+    } else {
+        1
+    };
+    let max_prefix_w = avail.saturating_sub(cursor_slot);
+
+    let mut start = 0usize;
+    let mut prefix_w: usize = chars[..cursor].iter().copied().map(char_w).sum();
+    while start < cursor && prefix_w > max_prefix_w {
+        prefix_w -= char_w(chars[start]);
+        start += 1;
+        while start < cursor && char_w(chars[start]) == 0 {
+            start += 1;
+        }
+    }
+
+    let mut end = start;
+    let mut visible_w = 0usize;
+    while end < chars.len() {
+        let cw = char_w(chars[end]);
+        if visible_w + cw > avail {
+            break;
+        }
+        visible_w += cw;
+        end += 1;
+    }
+
+    let visible: String = chars[start..end].iter().collect();
+    let column = prefix_w.min(avail.saturating_sub(1)) as u16;
+    (visible, column)
+}
+
 /// The query line: a muted `> ` prompt glyph, the query text, and the
 /// real terminal cursor. Once the query outgrows the row the visible
-/// window slides so the cursor stays inside (parked on the last column
-/// when the text runs to the edge).
+/// window slides so the cursor stays inside without overlapping the last
+/// typed character.
 fn draw_input(f: &mut Frame, state: &SwitchState, area: Rect, theme: &ColorTheme) {
     let prefix = "> ";
     let prefix_w = prefix.len() as u16;
     let avail = area.width.saturating_sub(prefix_w) as usize;
-    let chars: Vec<char> = state.query.chars().to_vec();
-    let cursor = state.query.cursor();
-    let start = if chars.len() <= avail || cursor < avail {
-        0
-    } else {
-        cursor + 1 - avail
-    };
-    let end = (start + avail).min(chars.len());
-    let visible: String = chars[start..end].iter().collect();
+    let (visible, column) = input_window(state.query.chars(), state.query.cursor(), avail);
     let line = Line::from(vec![
         Span::styled(prefix, Style::default().fg(theme.text_muted)),
         Span::styled(visible, Style::default().fg(theme.text_active)),
     ]);
     f.render_widget(Paragraph::new(line), area);
-    let column = (cursor - start).min(avail.saturating_sub(1)) as u16;
     f.set_cursor_position(Position {
         x: area.x + prefix_w + column,
         y: area.y,
@@ -1505,6 +1563,47 @@ mod tests {
     }
 
     #[test]
+    fn alt_tab_flow_bounces_between_last_two_with_three_agents() {
+        // On %3 with 3 agents and no MRU history, jump to %2:
+        // record_jump must push %3 (origin) behind %2 (target) so MRU head
+        // is ["%2", "%3"], and the next open on %2 bounces back to %3
+        // rather than falling through to %1.
+        let mut state = SwitchState::new(
+            vec![entry("%1"), entry("%2"), entry("%3")],
+            Vec::new(),
+            Some("%3".into()),
+        );
+        state.record_jump("%2");
+        assert_eq!(state.mru, vec!["%2", "%3"]);
+
+        let mut state = SwitchState::new(
+            vec![entry("%1"), entry("%2"), entry("%3")],
+            state.mru.clone(),
+            Some("%2".into()),
+        );
+        assert_eq!(state.selected_pane_id(), Some("%3"));
+        let target = state.selected_pane_id().unwrap().to_string();
+        state.record_jump(&target);
+        assert_eq!(state.mru, vec!["%3", "%2"]);
+
+        let state = SwitchState::new(
+            vec![entry("%1"), entry("%2"), entry("%3")],
+            state.mru.clone(),
+            Some("%3".into()),
+        );
+        assert_eq!(state.selected_pane_id(), Some("%2"));
+
+        // A non-agent origin pane (not in entries) must not pollute MRU.
+        let mut from_shell = SwitchState::new(
+            vec![entry("%1"), entry("%2"), entry("%3")],
+            Vec::new(),
+            Some("%99".into()),
+        );
+        from_shell.record_jump("%2");
+        assert_eq!(from_shell.mru, vec!["%2"]);
+    }
+
+    #[test]
     fn typed_query_selects_top_and_clearing_restores_alt_tab() {
         let mut state = SwitchState::new(
             vec![
@@ -1773,7 +1872,7 @@ mod tests {
         │> zzzz                                │
         │no match                              │
         │                                      │
-        │↑↓ select · click/enter jump · esc clo│
+        │↑↓ select · enter jump · esc close    │
         └──────────────────────────────────────┘
         ");
     }
@@ -1786,7 +1885,7 @@ mod tests {
         │>                                     │
         │no agent panes                        │
         │                                      │
-        │↑↓ select · click/enter jump · esc clo│
+        │↑↓ select · enter jump · esc close    │
         └──────────────────────────────────────┘
         ");
     }
@@ -1996,9 +2095,49 @@ mod tests {
         │   alpha beta gamma delta epsilon     │
         │   zeta eta theta iota kappa          │
         │                                      │
-        │↑↓ select · click/enter jump · esc clo│
+        │↑↓ select · enter jump · esc close    │
         └──────────────────────────────────────┘
         ");
+    }
+
+    #[test]
+    fn input_window_handles_exact_width_and_wide_chars() {
+        let chars = |s: &str| s.chars().collect::<Vec<char>>();
+
+        // Exact-width ASCII: cursor at end must slide left by 1 so the
+        // terminal cursor does not overlap the last typed character.
+        assert_eq!(input_window(&chars("abcd"), 4, 5), ("abcd".into(), 4));
+        assert_eq!(input_window(&chars("abcde"), 5, 5), ("bcde".into(), 4));
+        // Stepping left onto 'e' shows all 5 chars with cursor on 'e'.
+        assert_eq!(input_window(&chars("abcde"), 4, 5), ("abcde".into(), 4));
+
+        // CJK double-width chars: cursor column tracks display width (4),
+        // not char count (2), and slides once display width reaches `avail`.
+        assert_eq!(input_window(&chars("漢字"), 2, 5), ("漢字".into(), 4));
+        assert_eq!(input_window(&chars("漢字a"), 3, 5), ("字a".into(), 3));
+        assert_eq!(input_window(&chars("漢字語"), 3, 5), ("字語".into(), 4));
+        // Cursor positioned on a wide char keeps the whole glyph inside `avail`.
+        assert_eq!(input_window(&chars("漢字語"), 2, 5), ("字語".into(), 2));
+
+        // Emoji (width 2) behaves identically to CJK.
+        assert_eq!(input_window(&chars("🚀a"), 2, 5), ("🚀a".into(), 3));
+        assert_eq!(input_window(&chars("🚀🚀a"), 3, 5), ("🚀a".into(), 3));
+
+        // Degenerate zero width never panics.
+        assert_eq!(input_window(&chars("abc"), 2, 0), ("".into(), 0));
+    }
+
+    #[test]
+    fn hints_text_never_exceeds_available_width() {
+        for w in [0, 2, 5, 11, 21, 34, 38, 40, 80] {
+            let text = hints_text(w);
+            assert!(
+                display_width(text) <= w,
+                "hints_text({w})={text:?} overflowed width {w}"
+            );
+        }
+        assert_eq!(hints_text(40), "↑↓ select · click/enter jump · esc close");
+        assert_eq!(hints_text(38), "↑↓ select · enter jump · esc close");
     }
 
     // ─── field fitting ───────────────────────────────────────────────

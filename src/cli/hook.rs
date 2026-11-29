@@ -120,6 +120,21 @@ fn payload_preview(input: &serde_json::Value) -> String {
 // ─── event handler ──────────────────────────────────────────────────────────
 
 fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> i32 {
+    // Claude populates `agent_id` only for subagent/teammate hook payloads
+    // sharing the parent's `$TMUX_PANE` (audit 2026-11-28 B-13). Without
+    // this gate a subagent's SessionStart/Stop resets the parent's run
+    // clock, clears its prompt, flips a running turn to idle/error, and
+    // fires premature notifications; subagent bookkeeping itself is the
+    // job of the dedicated SubagentStart/SubagentStop arms below, which
+    // carry the id into `@pane_subagents`.
+    if event.agent_id().is_some_and(|id| !id.is_empty())
+        && !matches!(
+            event,
+            AgentEvent::SubagentStart { .. } | AgentEvent::SubagentStop { .. }
+        )
+    {
+        return 0;
+    }
     match event {
         AgentEvent::SessionStart {
             agent,
@@ -140,6 +155,7 @@ fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> i32 {
         AgentEvent::SessionEnd {
             end_reason,
             session_id,
+            ..
         } => {
             // Notification settings resolve lazily at the notify site —
             // a `tmux show -g` plus the backend probe paid for nothing

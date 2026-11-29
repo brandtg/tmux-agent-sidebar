@@ -10,7 +10,7 @@ use super::commands::run_tmux;
 // list — both sweep the full set on teardown.
 
 /// Agent name the hooks identified for the pane (`claude` / `codex`
-/// / `opencode`). Drives the sidebar's per-row icon.
+/// / `opencode` / `hermes` / `antigravity`). Drives the sidebar's per-row icon.
 pub const PANE_AGENT: &str = "@pane_agent";
 /// Optional human-readable pane label. Currently queried to preserve
 /// the `list-panes` field layout, but not rendered.
@@ -254,8 +254,9 @@ pub const SIDEBAR_LAST_WINDOW_WIDTH: &str = "@sidebar_last_window_width";
 pub const SIDEBAR_NOTIFICATIONS: &str = "@sidebar_notifications";
 pub const SIDEBAR_NOTIFICATIONS_EVENTS: &str = "@sidebar_notifications_events";
 /// Comma-separated allow-list of agents (`claude`, `codex`, `opencode`,
-/// `hermes`) the ⓘ notices evaluates for hook-setup problems. Unset/empty
-/// means "no restriction". Parsed by `state::notices::parse_enabled_agents`.
+/// `hermes`, `antigravity` / `agy`) the ⓘ notices evaluates for hook-setup
+/// problems. Unset/empty means "no restriction". Parsed by
+/// `state::notices::parse_enabled_agents`.
 pub const SIDEBAR_AGENTS: &str = "@sidebar_agents";
 
 /// Maximum number of lines the agent message preview (prompt / response
@@ -603,9 +604,19 @@ pub fn get_pane_options(pane: &str, keys: &[&str]) -> Option<Vec<String>> {
         .collect::<Vec<_>>()
         .join("|");
     let out = run_tmux(&["display-message", "-t", pane, "-p", &format])?;
-    let mut values: Vec<String> = out.split('|').map(str::to_string).collect();
-    values.resize(keys.len(), String::new());
-    Some(values)
+    Some(parse_display_message_fields(&out, keys.len()))
+}
+
+/// Split raw `tmux display-message -p` output into `expected_len` `|`-separated
+/// fields after stripping the trailing line terminator (`\n` / `\r\n`) that
+/// `display-message` always emits. Without trimming, 1-key calls and the last
+/// field of every multi-key call carry a trailing `\n` that breaks equality and
+/// emptiness checks in production while unit tests using `test_mock` stay green.
+fn parse_display_message_fields(out: &str, expected_len: usize) -> Vec<String> {
+    let trimmed = out.trim_end_matches(['\r', '\n']);
+    let mut values: Vec<String> = trimmed.split('|').map(str::to_string).collect();
+    values.resize(expected_len, String::new());
+    values
 }
 
 /// Per-thread in-memory tmux pane store used by tests. Activated by
@@ -641,10 +652,14 @@ pub mod test_mock {
     }
 
     /// Pre-populate a pane option in the mock store. Call after `install`.
+    /// Sanitizes values identically to `set_pane_option` so delimiter bugs
+    /// (e.g. storing `|` or `\n`) fail in unit tests instead of only in
+    /// production tmux.
     pub fn set(pane: &str, key: &str, value: &str) {
+        let sanitized = super::sanitize_option_value(value);
         MOCK.with(|m| {
             if let Some(store) = m.borrow_mut().as_mut() {
-                store.insert((pane.to_string(), key.to_string()), value.to_string());
+                store.insert((pane.to_string(), key.to_string()), sanitized);
             }
         });
     }
@@ -1062,5 +1077,30 @@ mod tests {
             "running",
             "fail_reads must only gate the batched read"
         );
+    }
+
+    #[test]
+    fn parse_display_message_fields_strips_trailing_newlines() {
+        // 1-key call (flag_waiting / clear_waiting / clear_dead_bg_shells)
+        assert_eq!(
+            parse_display_message_fields("running\n", 1),
+            vec!["running"]
+        );
+        assert_eq!(
+            parse_display_message_fields("background\r\n", 1),
+            vec!["background"]
+        );
+        // Multi-key call with unset last key (on_user_prompt_submit / read_pane_identity)
+        assert_eq!(
+            parse_display_message_fields("running|sess-1|\n", 3),
+            vec!["running", "sess-1", ""]
+        );
+        // Multi-key call with populated last key (handle_activity_log / on_tool_start)
+        assert_eq!(
+            parse_display_message_fields("idle|sess-42\n", 2),
+            vec!["idle", "sess-42"]
+        );
+        // All-empty single key
+        assert_eq!(parse_display_message_fields("\n", 1), vec![""]);
     }
 }

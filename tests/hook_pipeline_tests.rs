@@ -662,3 +662,30 @@ fn hook_sh_agy_alias_routes_to_the_bound_pane_without_tmux_pane() {
         "the agy alias must route the paneless event onto the bound pane"
     );
 }
+
+#[test]
+#[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
+fn get_pane_options_strips_trailing_newline_from_real_tmux() {
+    let server = ScopedServer::spawn();
+    tmux_agent_sidebar::tmux::enable_tmux_ipc();
+    set_pane_option(&server.pane, "@pane_status", "running");
+    set_pane_option(&server.pane, "@pane_session_id", "sess-real-1");
+
+    let single = tmux_agent_sidebar::tmux::get_pane_options(&server.pane, &["@pane_status"])
+        .expect("single-key read succeeds");
+    assert_eq!(single, vec!["running"]);
+
+    let multi = tmux_agent_sidebar::tmux::get_pane_options(
+        &server.pane,
+        &["@pane_status", "@pane_session_id", "@pane_started_at"],
+    )
+    .expect("multi-key read succeeds");
+    assert_eq!(multi, vec!["running", "sess-real-1", ""]);
+
+    let multi_pop_last = tmux_agent_sidebar::tmux::get_pane_options(
+        &server.pane,
+        &["@pane_status", "@pane_session_id"],
+    )
+    .expect("multi-key populated last read succeeds");
+    assert_eq!(multi_pop_last, vec!["running", "sess-real-1"]);
+}

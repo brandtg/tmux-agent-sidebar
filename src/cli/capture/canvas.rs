@@ -117,21 +117,21 @@ fn resolve_junctions(canvas: &mut [Vec<StyledCell>], win: &WindowGeom) {
             let left = x > 0 && is_own(&canvas[y][x - 1]);
             let right = (x + 1) < cols && is_own(&canvas[y][x + 1]);
 
-            let ch = canvas[y][x].ch;
-            let new_ch = if is_own(&canvas[y][x]) {
+            if is_own(&canvas[y][x]) {
                 // Upgrade an existing divider to a junction.
-                match (up, down, left, right) {
+                canvas[y][x].ch = match (up, down, left, right) {
                     (true, true, true, true) => '┼',
                     (true, true, true, false) => '┤',
                     (true, true, false, true) => '├',
                     (true, false, true, true) => '┴',
                     (false, true, true, true) => '┬',
-                    _ => ch,
-                }
+                    _ => canvas[y][x].ch,
+                };
             } else if is_blank(&canvas[y][x]) && (up || down) && (left || right) {
                 // Fill a blank crossing cell where vertical and horizontal
-                // dividers meet (e.g. the center of a 2×2 pane grid).
-                match (up, down, left, right) {
+                // dividers meet (e.g. the center of a 2×2 pane grid), styled
+                // with the divider fg (239) so junctions match the borders.
+                let new_ch = match (up, down, left, right) {
                     (true, true, true, true) => '┼',
                     (true, true, true, false) => '┤',
                     (true, true, false, true) => '├',
@@ -141,12 +141,12 @@ fn resolve_junctions(canvas: &mut [Vec<StyledCell>], win: &WindowGeom) {
                     (true, false, false, true) => '└',
                     (false, true, true, false) => '┐',
                     (false, true, false, true) => '┌',
-                    _ => ch,
+                    _ => canvas[y][x].ch,
+                };
+                if new_ch != canvas[y][x].ch {
+                    canvas[y][x] = divider_cell(new_ch);
                 }
-            } else {
-                ch
-            };
-            canvas[y][x].ch = new_ch;
+            }
         }
     }
 }
@@ -210,5 +210,42 @@ mod tests {
         assert_eq!(canvas[0][0].ch, 'a');
         assert_eq!(canvas[0][1].ch, 'b');
         assert_eq!(canvas[0][2].ch, 'c');
+    }
+
+    #[test]
+    fn crossing_junction_inherits_divider_foreground_color() {
+        let make_pane = |id: &str, left: u16, top: u16, ch: char| PaneContent {
+            geom: PaneGeom {
+                pane_id: id.into(),
+                left,
+                top,
+                width: 2,
+                height: 2,
+                active: false,
+            },
+            cells: vec![
+                vec![
+                    StyledCell {
+                        ch,
+                        ..Default::default()
+                    };
+                    2
+                ];
+                2
+            ],
+        };
+        let panes = vec![
+            make_pane("%1", 0, 0, 'A'),
+            make_pane("%2", 3, 0, 'B'),
+            make_pane("%3", 0, 3, 'C'),
+            make_pane("%4", 3, 3, 'D'),
+        ];
+        let canvas = assemble(&WindowGeom { cols: 5, rows: 5 }, &panes);
+        assert_eq!(canvas[2][2].ch, '┼');
+        assert_eq!(
+            canvas[2][2].fg,
+            Some(239),
+            "filled crossing junction must carry divider fg 239"
+        );
     }
 }

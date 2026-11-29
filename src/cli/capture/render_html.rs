@@ -100,6 +100,9 @@ pub fn render_html(cells: &[Vec<StyledCell>]) -> String {
 
     for row in cells {
         for cell in row {
+            if cell.continuation {
+                continue;
+            }
             out.push_str("<span");
             let mut styles: Vec<String> = Vec::new();
             // ANSI reverse (SGR 7) swaps fg and bg rather than inverting
@@ -153,4 +156,32 @@ pub fn render_html(cells: &[Vec<StyledCell>]) -> String {
 
     out.push_str("</pre><div class=\"blur-right\"></div></div></div></body></html>\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::capture::ansi::parse_ansi;
+
+    #[test]
+    fn wide_char_continuation_cells_do_not_emit_extra_spans() {
+        // `日` occupies 2 terminal columns (leading cell + continuation cell).
+        // Rendering must omit the continuation cell so the wide glyph stays
+        // 2 columns wide rather than 3 (`日` + `&nbsp;`).
+        let grid = parse_ansi("\u{1b}[41m日a".as_bytes(), 4, 1);
+        let html = render_html(&grid);
+        // Anchor on the stage pre — the CSS comment above also contains a
+        // literal `<pre>` (`font-family must match <pre> exactly`).
+        let stage = "<div class=\"stage\"><pre>";
+        let pre_start = html.find(stage).expect("stage pre open") + stage.len();
+        let pre_end = html[pre_start..].find("</pre>").expect("</pre> close") + pre_start;
+        let pre = &html[pre_start..pre_end];
+        let span_count = pre.matches("<span").count();
+        // 4 columns with one 2-col glyph = 3 spans (`日`, `a`, trailing space).
+        assert_eq!(span_count, 3, "pre={pre:?}");
+        assert!(
+            pre.contains("日</span><span style=\"background:#800000\">a</span>"),
+            "no extra space span between wide char and following char: {pre:?}"
+        );
+    }
 }

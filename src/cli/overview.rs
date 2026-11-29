@@ -162,32 +162,56 @@ fn handle_drive_key(key: &KeyEvent) -> DriveAction {
     }
 }
 
-/// How long after a forwarded Enter a second Enter is treated as the
-/// same paste run's next line break rather than a deliberate submit.
+/// How long after the previous key event a subsequent key is still considered
+/// part of the same paste burst rather than human typing.
 const PASTE_ENTER_DEBOUNCE: Duration = Duration::from_millis(20);
 
+/// Running burst state for [`forward_for_drive`]: tracks the timestamp of the
+/// most recent key event (not just Enter) so rapid interleaved characters in a
+/// multi-line paste (`cmd1\ncmd2\ncmd3\n`) stay in the same burst and do not
+/// reset Enter suppression, while any human pause (`>= PASTE_ENTER_DEBOUNCE`)
+/// ends the burst cleanly.
+#[derive(Default)]
+struct DrivePasteDebounce {
+    last_key_at: Option<Instant>,
+    enter_seen_in_burst: bool,
+}
+
+impl DrivePasteDebounce {
+    fn reset(&mut self) {
+        self.last_key_at = None;
+        self.enter_seen_in_burst = false;
+    }
+}
+
 /// Translate one key press into what drive mode sends, debouncing the
-/// paste-run Enters (audit 2026-11-25 L-cli-3). Without `Event::Paste`
-/// support in the terminal chain, a multi-line paste arrives as a key
-/// run and every Enter in it would submit a line into the agent —
-/// Enters closer together than any human repeats them are the paste
-/// run's line breaks, so the first is forwarded and the rest are
-/// dropped: the visible, recoverable failure (lines left unsubmitted
-/// in the agent's input) instead of one accidental send per line.
-/// `last_enter_forward` is the event loop's running state; any
-/// non-Enter key resets it, since typing between Enters is a human.
-fn forward_for_drive(
+/// paste-run Enters (audit 2026-11-25 L-cli-3, 2026-11-28 B-42). Without
+/// `Event::Paste` support in the terminal chain, a multi-line paste arrives as
+/// a rapid key run (`< 20ms` inter-key gap) and every Enter in it would submit
+/// a line into the agent. The first Enter in a rapid burst is forwarded and
+/// any subsequent Enters within that same burst (even with characters in
+/// between) are dropped until a human-paced pause ends the burst.
+fn forward_for_drive(key: &KeyEvent, debounce: &mut DrivePasteDebounce) -> Option<ForwardedKey> {
+    forward_for_drive_at(key, debounce, Instant::now())
+}
+
+fn forward_for_drive_at(
     key: &KeyEvent,
-    last_enter_forward: &mut Option<Instant>,
+    debounce: &mut DrivePasteDebounce,
+    now: Instant,
 ) -> Option<ForwardedKey> {
+    let in_burst = debounce
+        .last_key_at
+        .is_some_and(|at| now.saturating_duration_since(at) < PASTE_ENTER_DEBOUNCE);
+    if !in_burst {
+        debounce.enter_seen_in_burst = false;
+    }
+    debounce.last_key_at = Some(now);
     if key.code == KeyCode::Enter {
-        let paste_run = last_enter_forward.is_some_and(|at| at.elapsed() < PASTE_ENTER_DEBOUNCE);
-        *last_enter_forward = Some(Instant::now());
-        if paste_run {
+        if debounce.enter_seen_in_burst {
             return None;
         }
-    } else {
-        *last_enter_forward = None;
+        debounce.enter_seen_in_burst = true;
     }
     forward_key_name(key)
 }
@@ -334,6 +358,7 @@ fn target_pane<'a>(
 /// back.
 struct WindowZoom {
     pane_id: String,
+    restored: bool,
 }
 
 impl WindowZoom {
@@ -349,17 +374,27 @@ impl WindowZoom {
         tmux::run_tmux_capture(&["resize-pane", "-Z", "-t", pane_id]).ok()?;
         Some(Self {
             pane_id: pane_id.to_string(),
+            restored: false,
         })
     }
 
-    /// Lift the temporary zoom — flag-gated, so a zoom someone else
-    /// already lifted is never re-toggled (`resize-pane -Z` would zoom
-    /// again) and a pane that died while zoomed degrades to a silent
-    /// no-op (the probe fails). A restore that still fails (the window
-    /// died) lands in the debug trace; a crash mid-zoom leaves the pane
-    /// zoomed exactly like a user zoom — recoverable with prefix-z, the
-    /// agent unaffected.
-    fn restore(&self) {
+    /// Consume the guard and lift the temporary zoom eagerly, marking it
+    /// restored so `Drop` does not issue a duplicate tmux round-trip.
+    fn restore(mut self) {
+        self.restore_once();
+    }
+
+    /// Lift the temporary zoom at most once — flag-gated, so a zoom someone
+    /// else already lifted is never re-toggled (`resize-pane -Z` would zoom
+    /// again) and a pane that died while zoomed degrades to a silent no-op
+    /// (the probe fails). A restore that still fails (the window died) lands
+    /// in the debug trace; a crash mid-zoom leaves the pane zoomed exactly
+    /// like a user zoom — recoverable with prefix-z, the agent unaffected.
+    fn restore_once(&mut self) {
+        if self.restored {
+            return;
+        }
+        self.restored = true;
         if !zoom_flag_set(&tmux::display_message(
             &self.pane_id,
             "#{window_zoomed_flag}",
@@ -377,7 +412,7 @@ impl WindowZoom {
 
 impl Drop for WindowZoom {
     fn drop(&mut self) {
-        self.restore();
+        self.restore_once();
     }
 }
 
@@ -436,7 +471,7 @@ fn pane_dimensions_for(pane_id: &str) -> Option<(u16, u16)> {
 pub fn cmd_overview(args: &[String]) -> i32 {
     let mut popup = false;
     let mut popup_client: Option<String> = None;
-    let mut interval = Duration::from_millis(DEFAULT_INTERVAL_MS);
+    let mut interval_ms: Option<u64> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -455,7 +490,7 @@ pub fn cmd_overview(args: &[String]) -> i32 {
                 popup_client = Some(value);
             }
             "--interval-ms" => match iter.next().and_then(|v| v.parse::<u64>().ok()) {
-                Some(ms) if ms >= 100 => interval = Duration::from_millis(ms),
+                Some(ms) if ms >= 100 => interval_ms = Some(ms),
                 _ => {
                     eprintln!("overview: --interval-ms requires a number >= 100");
                     return 2;
@@ -469,7 +504,7 @@ pub fn cmd_overview(args: &[String]) -> i32 {
     }
 
     if popup {
-        return match spawn_popup(popup_client) {
+        return match spawn_popup(popup_client, interval_ms) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("overview: {e}");
@@ -478,6 +513,7 @@ pub fn cmd_overview(args: &[String]) -> i32 {
         };
     }
 
+    let interval = Duration::from_millis(interval_ms.unwrap_or(DEFAULT_INTERVAL_MS));
     match run_tui(interval) {
         Ok(code) => code,
         Err(e) => {
@@ -485,6 +521,39 @@ pub fn cmd_overview(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// Build the `tmux display-popup` argv for [`spawn_popup`], forwarding
+/// `--interval-ms` to the child TUI when explicitly requested.
+fn popup_command_args(
+    exe: &str,
+    cwd: &str,
+    client: Option<&str>,
+    interval_ms: Option<u64>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "display-popup".into(),
+        "-E".into(),
+        "-w".into(),
+        "100%".into(),
+        "-h".into(),
+        "100%".into(),
+        "-d".into(),
+        cwd.to_string(),
+    ];
+    if let Some(client) = client {
+        args.push("-t".into());
+        args.push(client.to_string());
+    }
+    // Positional argv: tmux execs directly, no `sh -c` (tmux 3.8) —
+    // the raw path is safe, quoting would corrupt argv[0].
+    args.push(exe.to_string());
+    args.push("overview".into());
+    if let Some(ms) = interval_ms {
+        args.push("--interval-ms".into());
+        args.push(ms.to_string());
+    }
+    args
 }
 
 /// Open the overview in a fullscreen tmux popup. The popup runs this same
@@ -495,7 +564,7 @@ pub fn cmd_overview(args: &[String]) -> i32 {
 /// passes `#{client_name}` at keypress time, because a run-shell child has
 /// no current client of its own. Without it, tmux resolves the client from
 /// `TMUX_PANE` (the manual `--popup` invocation from any pane shell).
-fn spawn_popup(client: Option<String>) -> Result<(), String> {
+fn spawn_popup(client: Option<String>, interval_ms: Option<u64>) -> Result<(), String> {
     if client.is_none() && std::env::var("TMUX_PANE").unwrap_or_default().is_empty() {
         return Err("--popup must be run from inside tmux".into());
     }
@@ -505,24 +574,12 @@ fn spawn_popup(client: Option<String>) -> Result<(), String> {
     // 2026-11-19 C3). `run_tmux_blocking` matches this call's contract:
     // display-popup's invoking process owns the popup for its lifetime,
     // so the command intentionally blocks until it closes.
-    let mut args: Vec<String> = vec![
-        "display-popup".into(),
-        "-E".into(),
-        "-w".into(),
-        "100%".into(),
-        "-h".into(),
-        "100%".into(),
-        "-d".into(),
-        cwd.to_string_lossy().to_string(),
-    ];
-    if let Some(client) = client {
-        args.push("-t".into());
-        args.push(client);
-    }
-    // Two positionals: tmux execs them directly, no `sh -c` (tmux
-    // 3.8) — the raw path is safe, quoting would corrupt argv[0].
-    args.push(exe.to_string_lossy().to_string());
-    args.push("overview".into());
+    let args = popup_command_args(
+        &exe.to_string_lossy(),
+        &cwd.to_string_lossy(),
+        client.as_deref(),
+        interval_ms,
+    );
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     if tmux::run_tmux_blocking(&args).is_some() {
         Ok(())
@@ -623,9 +680,10 @@ fn run_tui(interval: Duration) -> io::Result<i32> {
         // DRIVE_INTERVAL while zoomed (see the fast-capture block below).
         let mut last_zoom_refresh = Instant::now();
         // Running state for the paste-Enter debounce (audit 2026-11-25
-        // L-cli-3): the instant the last Enter was forwarded, reset by
-        // any non-Enter key.
-        let mut last_enter_forward: Option<Instant> = None;
+        // L-cli-3, 2026-11-28 B-42): tracks the whole recent key run, not
+        // just the last Enter, so rapid interleaved characters in a
+        // multi-line paste stay inside one burst.
+        let mut last_enter_forward = DrivePasteDebounce::default();
         // Refresh on the first iteration: the elapsed time starts "in the past".
         let mut last_refresh = Instant::now() - interval;
         // The listing + process snapshot run on a worker thread, the same
@@ -912,7 +970,7 @@ fn run_tui(interval: Duration) -> io::Result<i32> {
                                             });
                                             // Fresh session, fresh paste-run window
                                             // (audit 2026-11-25 L-cli-3).
-                                            last_enter_forward = None;
+                                            last_enter_forward.reset();
                                             // Capture immediately: the view may
                                             // be a slow tick stale, and prompting
                                             // types into what it shows.

@@ -54,7 +54,7 @@ fn maintain_width_is_registered_for_client_and_layout_events() {
         ("after-select-window", false),
     ] {
         let needle = format!(
-            "set-hook -ga {hook} \"run-shell -b \\\"#{{@agent_sidebar_bin}} maintain-width #{{window_id}} #{{client_width}}\\\"\""
+            "set-hook -ga {hook} \"run-shell -b \\\"#{{q:@agent_sidebar_bin}} maintain-width #{{window_id}} #{{client_width}}\\\"\""
         );
         let lines = conf_lines_containing(&needle);
         assert_eq!(

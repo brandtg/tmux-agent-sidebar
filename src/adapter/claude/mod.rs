@@ -178,10 +178,22 @@ impl EventAdapter for ClaudeAdapter {
     fn parse(&self, event_name: &str, input: &Value) -> Option<AgentEvent> {
         match event_name {
             "session-start" => Some(base(input).session_start(json_str(input, "source").into())),
-            "session-end" => Some(AgentEvent::SessionEnd {
-                end_reason: json_str(input, "end_reason").into(),
-                session_id: optional_str(input, "session_id"),
-            }),
+            "session-end" => {
+                // Upstream Claude Code sends `"reason"` (`"logout"`,
+                // `"bypass_permissions_disabled"`, etc.); keep `"end_reason"`
+                // as a legacy fallback.
+                let reason = json_str(input, "reason");
+                let end_reason = if !reason.is_empty() {
+                    reason
+                } else {
+                    json_str(input, "end_reason")
+                };
+                Some(AgentEvent::SessionEnd {
+                    end_reason: end_reason.into(),
+                    agent_id: optional_str(input, "agent_id"),
+                    session_id: optional_str(input, "session_id"),
+                })
+            }
             "user-prompt-submit" => {
                 Some(base(input).user_prompt_submit(json_str(input, "prompt").into()))
             }
@@ -220,7 +232,17 @@ impl EventAdapter for ClaudeAdapter {
                 Some(base(input).stop_failure(error.into()))
             }
             "permission-denied" => Some(base(input).permission_denied()),
-            "cwd-changed" => Some(base(input).cwd_changed()),
+            "cwd-changed" => {
+                // Upstream Claude Code sends `"new_cwd"` on CwdChanged; fall
+                // back to `"cwd"` when absent.
+                let new_cwd = json_str(input, "new_cwd");
+                let event_base = if !new_cwd.is_empty() {
+                    base(input).with_cwd(new_cwd.into())
+                } else {
+                    base(input)
+                };
+                Some(event_base.cwd_changed())
+            }
             "subagent-start" => {
                 let agent_type = json_str(input, "agent_type");
                 if agent_type.is_empty() {
