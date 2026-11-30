@@ -100,6 +100,27 @@ Enter → you are in a fresh agent with the task loaded.
 4. Rapid double-`p`: second press re-opens/replaces the modal harmlessly
    (spawn working guard blocks double-confirm).
 
+## Repo discovery (2026-11-30)
+
+How the REPO list is built: the sidebar's git worker runs `git rev-parse
+--show-toplevel` on every pane's working directory (agent panes keyed by
+launch cwd, shell panes by live cwd, 10 s TTL), and the field cycles the
+distinct roots. Consequences:
+
+- A repo with no open pane anywhere never appears — the list is derived
+  from live panes, not the filesystem.
+- A fresh checkout opened in a plain shell pane was invisible to the field
+  (shell panes live in `other_windows`, which the cycle never scanned).
+  Fixed: the cycle now merges roots from both structures, so `cd` into a
+  new repo in a shell is cyclable within ~1-2s (snapshot tick + one
+  rev-parse). Verified live: known ↔ fresh cycling with the fresh repo
+  only open in a shell.
+- An agent pane opened directly in a new repo appears in the same ~1-2s.
+- p needs a selected row to open the modal at all (it resolves the initial
+  repo/session from the cursor row); with zero agent/window rows it flashes
+  `spawn: no pane selected` instead. The REPO cycle itself only needs the
+  modal open.
+
 ## Session-name bug fix (2026-11-30)
 
 The REPO field initially read group names: under session group mode

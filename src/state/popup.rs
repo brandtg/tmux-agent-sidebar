@@ -713,18 +713,23 @@ impl AppState {
 
     /// Cycle the spawn modal's target repo (`REPO` field, ←/→). Steps
     /// through the distinct repos (git roots) the sidebar can see —
-    /// across all groups, so it behaves the same in repo group mode
-    /// and session group mode — and retargets the modal's repo root
-    /// and tmux session together. The display name is the root's
-    /// basename: group names are sessions under session grouping and
-    /// `⎇`-prefixed worktree labels under repo grouping, neither of
-    /// which is a repo. Fewer than two distinct roots leaves the field
-    /// inert. Session choice per repo, in priority order: keep the
-    /// session the modal already targets when the repo also lives
-    /// there (multi-repo sessions stay in one place), else a pane in
-    /// the focused group, else the first pane carrying that root. The
-    /// anchor follows the newly picked repo's group header when one
-    /// renders, and is left alone otherwise.
+    /// across all groups AND all non-agent window rows, so a repo you
+    /// just cd-ed into in a plain shell counts too — and retargets the
+    /// modal's repo root and tmux session together. The display name is
+    /// the root's basename: group names are sessions under session
+    /// grouping and `⎇`-prefixed worktree labels under repo grouping,
+    /// neither of which is a repo. Fewer than two distinct roots leaves
+    /// the field inert. Session choice per repo, in priority order:
+    /// keep the session the modal already targets when the repo also
+    /// lives there (multi-repo sessions stay in one place), else a pane
+    /// in the focused group / focused window, else the first pane
+    /// carrying that root. The anchor follows the newly picked repo's
+    /// group header when one renders, and is left alone otherwise.
+    ///
+    /// Repos are derived from live panes only (the same source the git
+    /// worker resolves): a repo with no open pane anywhere never
+    /// appears, and a freshly opened one shows up within a snapshot
+    /// tick plus one `git rev-parse` (~1-2s).
     fn cycle_spawn_repo(&mut self, delta: isize) {
         let PopupState::SpawnInput {
             target_repo_root,
@@ -739,14 +744,25 @@ impl AppState {
         let current_anchor = *anchor_y;
         // Distinct roots in group display order. `tier` records how the
         // session was chosen: 0 = matches the modal's current target
-        // session, 1 = pane in the focused group, 2 = first seen. A
-        // root's entry is only replaced by a strictly better tier.
+        // session, 1 = focused group / focused window, 2 = first seen.
+        // A root's entry is only replaced by a strictly better tier.
         let mut roots: Vec<(String, String, u8)> = Vec::new();
+        let note = |roots: &mut Vec<(String, String, u8)>,
+                    root: Option<&String>,
+                    session: &str,
+                    tier: u8| {
+            let Some(root) = root else { return };
+            match roots.iter_mut().find(|(r, _, _)| *r == *root) {
+                Some((_, best_session, best)) if tier < *best => {
+                    *best_session = session.to_string();
+                    *best = tier;
+                }
+                Some(_) => {}
+                None => roots.push((root.clone(), session.to_string(), tier)),
+            }
+        };
         for group in &self.repo_groups {
             for (pane, git) in &group.panes {
-                let Some(root) = git.repo_root.clone() else {
-                    continue;
-                };
                 let tier = if pane.tmux_session == target_session {
                     0
                 } else if group.has_focus {
@@ -754,14 +770,29 @@ impl AppState {
                 } else {
                     2
                 };
-                match roots.iter_mut().find(|(r, _, _)| *r == root) {
-                    Some((_, session, best)) if tier < *best => {
-                        *session = pane.tmux_session.clone();
-                        *best = tier;
-                    }
-                    Some(_) => {}
-                    None => roots.push((root, pane.tmux_session.clone(), tier)),
-                }
+                note(&mut roots, git.repo_root.as_ref(), &pane.tmux_session, tier);
+            }
+        }
+        // Non-agent windows (shells, nvim, dev servers): same roots,
+        // keyed by the window's live cwd. Repo grouping keeps these out
+        // of `repo_groups`, but their repos are spawn targets all the
+        // same — a fresh checkout open in a shell is exactly what the
+        // user reaches for.
+        for windows in self.other_windows.values() {
+            for window in windows {
+                let tier = if window.session_name == target_session {
+                    0
+                } else if window.window_active {
+                    1
+                } else {
+                    2
+                };
+                note(
+                    &mut roots,
+                    window.git_info.repo_root.as_ref(),
+                    &window.session_name,
+                    tier,
+                );
             }
         }
         if roots.len() < 2 {
@@ -1474,6 +1505,61 @@ mod tests {
                     target_session, "main",
                     "beta also lives in the targeted session — stay there"
                 );
+            }
+            other => panic!("expected SpawnInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spawn_repo_field_includes_repos_open_in_plain_shell_panes() {
+        // A fresh checkout opened in a plain shell renders as an
+        // other-window row, not a group pane — its repo must still be
+        // cyclable (the git worker resolves those cwds too).
+        let mut state = AppState::new("%99".into());
+        state.repo_groups = vec![repo_group("alpha", "/tmp/alpha", "sess-a", "%1")];
+        state.other_windows.insert(
+            "key".into(),
+            vec![crate::group::OtherWindow {
+                window_id: "@1".into(),
+                window_index: 0,
+                window_name: "shell".into(),
+                window_active: false,
+                session_name: "sess-a".into(),
+                session_attached: false,
+                attention: crate::tmux::PaneAttention::None,
+                pane_id: "%9".into(),
+                pane_active: false,
+                pane_pid: None,
+                command: "zsh".into(),
+                command_args: None,
+                path: "/tmp/fresh".into(),
+                git_info: crate::group::PaneGitInfo {
+                    repo_root: Some("/tmp/fresh".into()),
+                    ..Default::default()
+                },
+                status: crate::tmux::WindowStatus::Idle,
+                pane_title: String::new(),
+                flagged: false,
+            }],
+        );
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess-a".into(),
+            None,
+            String::new(),
+            false,
+        );
+        state.spawn_input_prev_field();
+        state.spawn_input_cycle(1);
+        match &state.popup {
+            PopupState::SpawnInput {
+                target_repo,
+                target_repo_root,
+                ..
+            } => {
+                assert_eq!(target_repo, "fresh");
+                assert_eq!(target_repo_root, "/tmp/fresh");
             }
             other => panic!("expected SpawnInput, got {other:?}"),
         }
