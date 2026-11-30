@@ -49,8 +49,22 @@ pub(crate) trait SpawnEnv {
     fn switch_client_to_window(&self, session: &str, window_id: &str) -> Result<(), String>;
     fn set_window_option(&self, window: &str, key: &str, value: &str) -> Result<(), String>;
     fn send_command(&self, target: &str, command: &str) -> Result<(), String>;
+    /// Type `text` into the pane's input as bracketed paste WITHOUT
+    /// pressing Enter — the agent keeps it unsubmitted. The real impl
+    /// waits [`PROMPT_SETTLE`] first so a freshly launched agent's TUI
+    /// is up before the bytes arrive; fakes record and return at once.
+    fn send_prompt(&self, target: &str, text: &str) -> Result<(), String>;
     fn display_message(&self, pane_id: &str, template: &str) -> String;
 }
+
+/// How long to wait after launching the agent before typing an initial
+/// prompt into its input box. The agent's TUI needs a moment to boot:
+/// bytes written into the pty before it switches the terminal to raw
+/// mode can be echoed into the booting pane (cosmetic) or, worse,
+/// discarded by a raw-mode setup that flushes pending input. Erring
+/// long costs nothing — the user is watching the window boot while the
+/// spawn op runs on its worker thread. Tuned by the manual smoke test.
+const PROMPT_SETTLE: std::time::Duration = std::time::Duration::from_millis(2500);
 
 pub(super) struct RealEnv;
 
@@ -116,6 +130,10 @@ impl SpawnEnv for RealEnv {
     }
     fn send_command(&self, target: &str, command: &str) -> Result<(), String> {
         tmux::send_command(target, command)
+    }
+    fn send_prompt(&self, target: &str, text: &str) -> Result<(), String> {
+        std::thread::sleep(PROMPT_SETTLE);
+        tmux::paste_to_pane(target, text)
     }
     fn display_message(&self, pane_id: &str, template: &str) -> String {
         tmux::display_message(pane_id, template)

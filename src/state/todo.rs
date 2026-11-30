@@ -1203,6 +1203,27 @@ impl AppState {
         }
     }
 
+    /// `p` on the selected item: open the spawn modal (`n`) with the
+    /// item's text pre-filled as the task name. Confirming spawns the
+    /// agent as usual and — because the modal was seeded — types the
+    /// text into the agent's input box without submitting it, so the
+    /// user reviews and presses Enter themselves. The todo is a
+    /// pointer, never modified (same principle as `r`).
+    pub fn spawn_todo_selected(&mut self) {
+        // Hidden completed items are not actionable either — same gate
+        // as the other selected-item mutations (audit B-20).
+        let Some(index) = self
+            .todos
+            .selected_visible_index(self.global.todo_hide_completed)
+        else {
+            return;
+        };
+        let Some(text) = self.todos.items.get(index).map(|item| item.text.clone()) else {
+            return;
+        };
+        self.open_spawn_input_from_selection_with(text, true);
+    }
+
     /// Clear the completed section, keeping every removed item undoable
     /// with `u` for the lifetime of the process.
     pub fn clear_completed_todos(&mut self) {
@@ -1487,6 +1508,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::PopupState;
 
     fn item(text: &str, done: bool) -> TodoItem {
         TodoItem {
@@ -2653,6 +2675,7 @@ mod tests {
             kind_idx: 1,
             agent_idx: 0,
             field: crate::state::SpawnField::Name,
+            with_prompt: false,
             anchor_y: None,
             error: None,
             working: Some("creating worktree…"),
@@ -2736,6 +2759,109 @@ mod tests {
             state.flash.is_some(),
             "the failure that blocked the launch is announced"
         );
+    }
+
+    // ─── p (spawn seeded with the task) ─────────────────────────────
+
+    fn prompt_test_pane(id: &str) -> crate::tmux::PaneInfo {
+        crate::tmux::PaneInfo {
+            pane_id: id.into(),
+            pane_active: false,
+            status: crate::tmux::PaneStatus::Running,
+            attention: crate::tmux::PaneAttention::None,
+            agent: crate::tmux::AgentType::Claude,
+            path: "/tmp/alpha".into(),
+            launch_cwd: String::new(),
+            current_command: String::new(),
+            prompt: String::new(),
+            prompt_is_response: false,
+            started_at: None,
+            wait_reason: String::new(),
+            permission_mode: crate::tmux::PermissionMode::Default,
+            subagents: vec![],
+            pane_pid: None,
+            worktree: crate::tmux::WorktreeMetadata::default(),
+            session_id: None,
+            session_name: String::new(),
+            tmux_session: "sess".into(),
+            window_index: 0,
+            window_name: String::new(),
+            sidebar_spawned: false,
+            bg_shell_cmd: None,
+            bg_shell_pid: None,
+            pane_title: String::new(),
+            flagged: false,
+        }
+    }
+
+    /// Todo panel focus with the cursor resting on one agent row in the
+    /// "alpha" repo — the state `p` resolves its spawn target from.
+    fn state_with_repo_selection(items: Vec<TodoItem>) -> AppState {
+        let mut state = state_with(items);
+        state.repo_groups = vec![crate::group::RepoGroup {
+            name: "alpha".into(),
+            has_focus: true,
+            panes: vec![(
+                prompt_test_pane("%1"),
+                crate::group::PaneGitInfo {
+                    repo_root: Some("/tmp/alpha".into()),
+                    ..Default::default()
+                },
+            )],
+        }];
+        state.layout.pane_row_targets = vec![crate::state::layout::RowTarget {
+            pane_id: "%1".into(),
+            is_window: false,
+        }];
+        state.global.selected_pane_row = 0;
+        state
+    }
+
+    #[test]
+    fn prompt_on_an_empty_list_is_a_no_op() {
+        let mut state = state_with(vec![]);
+        state.spawn_todo_selected();
+        assert!(matches!(state.popup, PopupState::None));
+        assert!(state.flash.is_none(), "no selection, no feedback");
+    }
+
+    #[test]
+    fn prompt_opens_the_spawn_modal_seeded_with_the_task_text() {
+        let mut state = state_with_repo_selection(vec![item("Fix the login bug", false)]);
+        state.todos.selected = 0;
+        state.spawn_todo_selected();
+        match &state.popup {
+            PopupState::SpawnInput {
+                input,
+                target_repo,
+                target_repo_root,
+                with_prompt,
+                ..
+            } => {
+                assert_eq!(input, "Fix the login bug");
+                assert_eq!(target_repo, "alpha");
+                assert_eq!(target_repo_root, "/tmp/alpha");
+                assert!(
+                    *with_prompt,
+                    "confirming must type the text into the agent's input"
+                );
+            }
+            other => panic!("expected SpawnInput, got {other:?}"),
+        }
+        assert_eq!(
+            state.focus_state.focus,
+            Focus::Todos,
+            "the cursor stays on the todo list; the modal owns keys until closed"
+        );
+    }
+
+    #[test]
+    fn prompt_on_a_hidden_completed_item_is_inert() {
+        let mut state = state_with_repo_selection(vec![item("already done", true)]);
+        state.todos.selected = 0;
+        state.global.todo_hide_completed = true;
+        state.spawn_todo_selected();
+        assert!(matches!(state.popup, PopupState::None));
     }
 
     // ─── undo (delete / clear-completed) ────────────────────────────

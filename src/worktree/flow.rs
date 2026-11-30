@@ -38,6 +38,11 @@ pub struct SpawnRequest {
     pub session: String,
     pub agent: String,
     pub kind: SpawnKind,
+    /// Text to type into the freshly launched agent's input box —
+    /// bracketed paste, no Enter: submission stays the user's. `None`
+    /// for every spawn that does not come from the todo panel's `p`
+    /// (the `n` modal and the CLI leave the agent's input alone).
+    pub initial_prompt: Option<String>,
 }
 
 /// Spawn an agent for `req`: either directly in the repo folder or in a
@@ -115,6 +120,7 @@ fn spawn_folder<E: SpawnEnv>(env: &E, req: &SpawnRequest) -> Result<String, Stri
     }
 
     switch_to_spawned_window(env, &req.session, &window_id);
+    deliver_prompt(env, &agent_pane, req);
 
     Ok(window_id)
 }
@@ -204,8 +210,30 @@ fn spawn_worktree<E: SpawnEnv>(env: &E, req: &SpawnRequest) -> Result<String, St
     }
 
     switch_to_spawned_window(env, &req.session, &window_id);
+    deliver_prompt(env, &agent_pane, req);
 
     Ok(branch)
+}
+
+/// Type the optional initial prompt into the freshly launched agent's
+/// input box — bracketed paste, no Enter: submission stays the user's
+/// own. Runs after the client switch so the user is already watching
+/// the window while the agent boots; [`SpawnEnv::send_prompt`] holds
+/// the settle delay that lets the agent's TUI come up before the bytes
+/// arrive (input written too early can be eaten by the terminal's mode
+/// switch or echoed into the still-booting pane). Best-effort tail: a
+/// failed delivery never fails the spawn — the worktree/window exist,
+/// and the user can type the prompt themselves.
+fn deliver_prompt<E: SpawnEnv>(env: &E, agent_pane: &str, req: &SpawnRequest) {
+    let Some(prompt) = req.initial_prompt.as_deref() else {
+        return;
+    };
+    if prompt.is_empty() {
+        return;
+    }
+    if let Err(e) = env.send_prompt(agent_pane, prompt) {
+        crate::debug::log(&format!("spawn: initial prompt delivery failed: {e}"));
+    }
 }
 
 /// Best-effort client switch to the freshly spawned window. `new-window`
@@ -386,6 +414,7 @@ mod env_tests {
         fail_worktree_prune: bool,
         fail_branch_delete: bool,
         fail_send_command: bool,
+        fail_send_prompt: bool,
         display_output: Option<String>,
         /// Programs `worktree_path_is_free`. `None` = default false
         /// (the worktree exists on disk). `Some(true)` = the path was
@@ -510,6 +539,14 @@ mod env_tests {
                 Ok(())
             }
         }
+        fn send_prompt(&self, target: &str, text: &str) -> Result<(), String> {
+            self.log(format!("send_prompt({target},{text})"));
+            if self.fail_send_prompt {
+                Err("send_prompt failed".into())
+            } else {
+                Ok(())
+            }
+        }
         fn display_message(&self, _pane_id: &str, _template: &str) -> String {
             self.display_output
                 .clone()
@@ -524,6 +561,7 @@ mod env_tests {
             session: "sess".into(),
             agent: "claude".into(),
             kind: SpawnKind::Worktree,
+            initial_prompt: None,
         }
     }
 
@@ -583,6 +621,82 @@ mod env_tests {
             has_call(&calls, "switch_client_to_window(sess,@1)"),
             "the client lands on the freshly spawned window: {calls:?}"
         );
+    }
+
+    // ─── initial prompt (todo `p`) ───────────────────────────────────
+
+    #[test]
+    fn seeded_spawn_types_the_prompt_into_the_agent_after_the_switch() {
+        let env = FakeEnv::default();
+        let req = SpawnRequest {
+            initial_prompt: Some("fix the login bug".into()),
+            ..sample_req()
+        };
+        spawn_with(&env, &req).expect("seeded worktree spawn should succeed");
+        let calls = env.calls();
+        let switch = calls
+            .iter()
+            .position(|c| c.starts_with("switch_client_to_window("))
+            .expect("the client switch happens");
+        let prompt = calls
+            .iter()
+            .position(|c| c.starts_with("send_prompt(%1,fix the login bug)"))
+            .expect("the prompt is typed into the agent pane");
+        assert!(
+            prompt > switch,
+            "the prompt lands after the client switch, so the user is \
+             already watching the window while the agent boots: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn folder_spawn_types_the_prompt_too() {
+        let env = FakeEnv::default();
+        let req = SpawnRequest {
+            initial_prompt: Some("triage the flake".into()),
+            ..folder_req()
+        };
+        spawn_with(&env, &req).expect("seeded folder spawn should succeed");
+        assert!(
+            has_call(&env.calls(), "send_prompt(%1,triage the flake)"),
+            "both spawn kinds deliver the prompt: {:?}",
+            env.calls()
+        );
+    }
+
+    #[test]
+    fn unseeded_spawns_never_type_into_the_agent() {
+        for req in [sample_req(), folder_req()] {
+            let env = FakeEnv::default();
+            spawn_with(&env, &req).expect("spawn should succeed");
+            assert!(
+                !has_call(&env.calls(), "send_prompt("),
+                "plain n / CLI spawns leave the agent's input alone: {:?}",
+                env.calls()
+            );
+        }
+        // An empty seeded prompt is a no-op too.
+        let env = FakeEnv::default();
+        let req = SpawnRequest {
+            initial_prompt: Some(String::new()),
+            ..sample_req()
+        };
+        spawn_with(&env, &req).expect("spawn should succeed");
+        assert!(!has_call(&env.calls(), "send_prompt("));
+    }
+
+    #[test]
+    fn a_failed_prompt_delivery_does_not_fail_the_spawn() {
+        let env = FakeEnv {
+            fail_send_prompt: true,
+            ..FakeEnv::default()
+        };
+        let req = SpawnRequest {
+            initial_prompt: Some("fix the login bug".into()),
+            ..sample_req()
+        };
+        let got = spawn_with(&env, &req).expect("the spawn itself still succeeds");
+        assert_eq!(got, "agent/task", "the branch is returned as usual");
     }
 
     #[test]
@@ -664,6 +778,9 @@ mod env_tests {
             }
             fn send_command(&self, t: &str, c: &str) -> Result<(), String> {
                 self.0.send_command(t, c)
+            }
+            fn send_prompt(&self, t: &str, x: &str) -> Result<(), String> {
+                self.0.send_prompt(t, x)
             }
             fn display_message(&self, p: &str, t: &str) -> String {
                 self.0.display_message(p, t)
@@ -1057,6 +1174,9 @@ mod env_tests {
             }
             fn send_command(&self, t: &str, c: &str) -> Result<(), String> {
                 self.0.send_command(t, c)
+            }
+            fn send_prompt(&self, t: &str, x: &str) -> Result<(), String> {
+                self.0.send_prompt(t, x)
             }
             fn display_message(&self, p: &str, t: &str) -> String {
                 self.0.display_message(p, t)

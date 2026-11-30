@@ -969,6 +969,8 @@ fn spawn_state_with_repo() -> AppState {
         "/home/u/myproj".into(),
         "sess".into(),
         None,
+        String::new(),
+        false,
     );
     state
 }

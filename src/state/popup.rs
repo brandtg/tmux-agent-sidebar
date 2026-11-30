@@ -110,6 +110,11 @@ pub enum PopupState {
         kind_idx: usize,
         agent_idx: usize,
         field: SpawnField,
+        /// Seeded by the todo panel's `p`: on confirm the task name is
+        /// also typed into the new agent's input box — bracketed paste,
+        /// no Enter, the user submits. Plain `n` spawns leave the
+        /// agent's input alone.
+        with_prompt: bool,
         /// Screen Y of the repo header row that owns the `+` button
         /// this modal was opened from. Renderer anchors the popup just
         /// below it; `None` falls back to a centered layout.
@@ -500,6 +505,8 @@ impl AppState {
         repo_root: String,
         target_session: String,
         anchor_y: Option<u16>,
+        prefill: String,
+        with_prompt: bool,
     ) {
         // The modal claims the keyboard; a live `/` input line under it
         // would render as editable while every key goes to the modal
@@ -509,13 +516,14 @@ impl AppState {
         // result (audit 2026-11-25 M-state-1).
         self.popup_op_active = None;
         self.popup = PopupState::SpawnInput {
-            input: String::new(),
+            input: prefill,
             target_repo: repo_name,
             target_repo_root: repo_root,
             target_session,
             kind_idx: 0,
             agent_idx: 0,
             field: SpawnField::Mode,
+            with_prompt,
             anchor_y,
             error: None,
             working: None,
@@ -524,6 +532,17 @@ impl AppState {
     }
 
     pub fn open_spawn_input_from_selection(&mut self) {
+        self.open_spawn_input_from_selection_with(String::new(), false);
+    }
+
+    /// Shared body of the spawn-modal openers: resolve repo / session
+    /// / anchor from the currently selected agent row and open the
+    /// modal, optionally seeded with a task name that is also typed
+    /// into the spawned agent's input (todo `p`). The cursor row is
+    /// whatever the user last highlighted — with focus on the todo
+    /// panel it still names the repo the spawn targets, so the mind
+    /// can stay on the list.
+    pub fn open_spawn_input_from_selection_with(&mut self, prefill: String, with_prompt: bool) {
         let Some(target) = self
             .layout
             .pane_row_targets
@@ -534,7 +553,7 @@ impl AppState {
         };
         if target.is_window {
             let pane_id = target.pane_id.clone();
-            self.open_spawn_input_from_window_row(&pane_id);
+            self.open_spawn_input_from_window_row(&pane_id, prefill, with_prompt);
             return;
         }
         let pane_id = target.pane_id.clone();
@@ -568,7 +587,7 @@ impl AppState {
             .iter()
             .find(|t| t.repo_name == name)
             .map(|t| t.rect.y);
-        self.open_spawn_input_for_repo(name, root, session, anchor);
+        self.open_spawn_input_for_repo(name, root, session, anchor, prefill, with_prompt);
     }
 
     /// Spawn anchored on a window row: a non-agent pane (shell, nvim,
@@ -577,7 +596,12 @@ impl AppState {
     /// name comes from the repo group the row renders under — so `n`
     /// works wherever the cursor can sit, matching how Enter jumps to
     /// both row kinds.
-    fn open_spawn_input_from_window_row(&mut self, pane_id: &str) {
+    fn open_spawn_input_from_window_row(
+        &mut self,
+        pane_id: &str,
+        prefill: String,
+        with_prompt: bool,
+    ) {
         let Some((repo_key, git, session)) =
             self.other_windows.iter().find_map(|(repo_key, windows)| {
                 windows
@@ -605,7 +629,7 @@ impl AppState {
             .iter()
             .find(|t| t.repo_name == name)
             .map(|t| t.rect.y);
-        self.open_spawn_input_for_repo(name, root, session, anchor);
+        self.open_spawn_input_for_repo(name, root, session, anchor, prefill, with_prompt);
     }
 
     pub fn close_spawn_input(&mut self) {
@@ -886,6 +910,7 @@ impl AppState {
             target_session,
             kind_idx,
             agent_idx,
+            with_prompt,
             working,
             ..
         } = &self.popup
@@ -926,6 +951,10 @@ impl AppState {
             session: target_session.clone(),
             agent,
             kind,
+            // A seeded modal (todo `p`) types the task name into the
+            // spawned agent's input — one string, dual use: editing the
+            // NAME field changes both the branch slug and the prompt.
+            initial_prompt: with_prompt.then(|| input.trim().to_string()),
         };
         let working_label = match kind {
             crate::worktree::SpawnKind::Folder => "spawning agent…",
@@ -1422,6 +1451,8 @@ mod tests {
             "/tmp/alpha".into(),
             "sess".into(),
             Some(7),
+            String::new(),
+            false,
         );
         assert!(state.is_spawn_input_open());
         if let PopupState::SpawnInput {
@@ -1432,6 +1463,7 @@ mod tests {
             kind_idx,
             agent_idx,
             field,
+            with_prompt,
             anchor_y,
             error,
             working,
@@ -1445,6 +1477,7 @@ mod tests {
             assert_eq!(*kind_idx, 0, "default spawn kind is folder");
             assert_eq!(*agent_idx, 0);
             assert_eq!(*field, SpawnField::Mode, "focus starts on the MODE field");
+            assert!(!*with_prompt, "a plain n spawn is not seeded with a prompt");
             assert_eq!(*anchor_y, Some(7));
             assert!(error.is_none());
             assert!(working.is_none());
@@ -1471,7 +1504,14 @@ mod tests {
     #[test]
     fn spawn_input_next_prev_cycle_field() {
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         // Default kind is folder (no NAME field): two-field cycle.
         state.spawn_input_next_field();
         assert!(matches!(
@@ -1504,7 +1544,14 @@ mod tests {
         // Selecting the worktree kind adds the NAME field; cycling back
         // to the folder kind must make it unreachable again.
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         if let PopupState::SpawnInput { kind_idx, .. } = &mut state.popup {
             *kind_idx = 1; // worktree
         }
@@ -1533,7 +1580,14 @@ mod tests {
     #[test]
     fn spawn_input_field_change_clears_error() {
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         if let PopupState::SpawnInput { error, .. } = &mut state.popup {
             *error = Some("boom".into());
         }
@@ -1546,7 +1600,14 @@ mod tests {
     #[test]
     fn spawn_input_cycle_agent_wraps() {
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         // Switch field to Agent, then cycle to verify agent_idx wraps.
         if let PopupState::SpawnInput { field, .. } = &mut state.popup {
             *field = SpawnField::Agent;
@@ -1564,7 +1625,14 @@ mod tests {
     #[test]
     fn spawn_input_cycle_mode_field_toggles_spawn_kind() {
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         // Focus starts on MODE; cycle flips default ↔ worktree.
         state.spawn_input_cycle(1);
         if let PopupState::SpawnInput { kind_idx, .. } = &state.popup {
@@ -1583,7 +1651,14 @@ mod tests {
     #[test]
     fn spawn_input_cycle_name_field_is_noop() {
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         // Name field (only reachable for worktree spawns) ignores cycles.
         if let PopupState::SpawnInput {
             field, kind_idx, ..
@@ -1608,7 +1683,14 @@ mod tests {
     #[test]
     fn spawn_input_push_pop_char_only_on_name_field() {
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         // Worktree kind so the NAME field is focusable.
         if let PopupState::SpawnInput { kind_idx, .. } = &mut state.popup {
             *kind_idx = 1;
@@ -1644,7 +1726,14 @@ mod tests {
     #[test]
     fn confirm_spawn_input_empty_sets_error() {
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         // Worktree spawns need a name (it becomes the branch slug).
         if let PopupState::SpawnInput { kind_idx, .. } = &mut state.popup {
             *kind_idx = 1;
@@ -1665,7 +1754,14 @@ mod tests {
         // a bare test env — what matters is the error is NOT the name
         // validation, i.e. the folder path never demands a name.
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         state.confirm_spawn_input();
         if let PopupState::SpawnInput { error, .. } = &state.popup {
             assert_ne!(
@@ -1683,7 +1779,14 @@ mod tests {
         // The no-double-spawn guard must run before any dispatch, so a
         // second Enter while an op is in flight is a synchronous no-op.
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         if let PopupState::SpawnInput { working, .. } = &mut state.popup {
             *working = Some("creating worktree…");
         }
@@ -1846,6 +1949,7 @@ mod tests {
             kind_idx: 1,
             agent_idx: 0,
             field: SpawnField::Name,
+            with_prompt: false,
             anchor_y: None,
             error: None,
             working: Some("creating worktree…"),
@@ -1914,7 +2018,14 @@ mod tests {
         // sees.
         let mut state = AppState::new("%99".into());
         // Op A dispatched: id 1, modal parked in working state.
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         state.popup_op_active = Some(1);
         // Esc while working is explicitly allowed; the close drops the
         // op's identity.
@@ -1922,7 +2033,14 @@ mod tests {
         assert_eq!(state.popup_op_active, None);
 
         // Reopen: a fresh modal for op B.
-        state.open_spawn_input_for_repo("beta".into(), "/tmp/beta".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "beta".into(),
+            "/tmp/beta".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         state.popup_op_active = Some(2);
 
         // A's result lands late: it must not close B's modal. Its
@@ -1959,7 +2077,14 @@ mod tests {
         // The user Esc'd the modal; the failure belongs to a dialog
         // that is gone. No popup resurrection, no banner.
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         state.popup_op_active = Some(1);
         state.close_spawn_input();
         state.apply_popup_op_result(PopupOpResult::Spawn {

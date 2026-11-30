@@ -44,6 +44,9 @@ pub fn cmd_spawn(args: &[String]) -> i32 {
         // The CLI subcommand keeps its original contract: it always
         // spawns a worktree. The folder spawn is a TUI-modal option.
         kind: SpawnKind::Worktree,
+        // No initial prompt: the CLI spawns a bare agent; typed prompts
+        // come from the todo panel's `p`.
+        initial_prompt: None,
     };
     match worktree::spawn(&req) {
         Ok(branch) => {
