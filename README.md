@@ -94,7 +94,7 @@ Resume-shaped items are first-class: a todo whose text is a resume command — `
 tmux-agent-sidebar todo add "claude --resume f4ac0121-58e7-4d9c-a5c6-e0db65c6c49e @ ~/Projects/wisy-cloud"
 ```
 
-Kicking a task off right away is `p`: it opens the spawn modal with the item's text pre-filled as the task name, and confirming creates the agent (worktree + branch, new window) and types that text into the agent's input box — bracketed paste, no Enter, so you review it and press Enter yourself. The todo itself is never touched.
+Kicking a task off right away is `p`: it opens the spawn modal with the item's text pre-filled as the task name, and confirming creates the agent (folder or worktree, new window) and types that text into the agent's input box — bracketed paste, no Enter, so you review it and press Enter yourself. The modal's REPO field (Shift+Tab, then ←/→) retargets the spawn to any repo the sidebar can see, and delivery waits for the agent's TUI to actually draw its input line before typing — no fixed delay. The todo itself is never touched.
 
 ## Development
 

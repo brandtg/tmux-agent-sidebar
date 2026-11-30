@@ -32,10 +32,11 @@ Enter → you are in a fresh agent with the task loaded.
   paste when the pane has not enabled bracketed paste yet.
 - Startup race: the agent's TUI needs a moment to boot before the text
   arrives. Delivery runs on the spawn op's worker thread AFTER the client
-  switch (the user is already watching the window boot), behind a fixed
-  settle delay (`PROMPT_SETTLE`, 2.5 s) in `RealEnv::send_prompt` so tests
-  and the fake never sleep. Failure to deliver never fails the spawn —
-  best-effort, logged via debug; worst case the user types the prompt.
+  switch (the user is already watching the window boot). Originally a fixed
+  2.5 s settle; now a bounded readiness poll (see Improvements below) in
+  `RealEnv::send_prompt` so tests and the fake never sleep. Failure to
+  deliver never fails the spawn — best-effort, logged via debug; worst case
+  the user types the prompt.
 - Todos are never modified (same principle as `r`: the todo is a pointer).
   Hidden completed items are not actionable (same `selected_visible_index`
   gate as every selected-item mutation).
@@ -98,6 +99,27 @@ Enter → you are in a fresh agent with the task loaded.
 3. `n` unchanged: no text typed into the new agent.
 4. Rapid double-`p`: second press re-opens/replaces the modal harmlessly
    (spawn working guard blocks double-confirm).
+
+## Improvements (2026-11-30, same worktree)
+
+Two follow-ups from the first live pass:
+
+- REPO field in the spawn modal (first field, Shift+Tab to reach, ←/→ to
+  cycle): retargets repo root + tmux session together, skipping groups
+  without a git root, inert with a single group, and the anchor follows the
+  newly picked repo's header. Verified live: seeded from smoke-b, cycled to
+  smoke-a, spawned there.
+- Event-driven delivery: the blind 2.5s sleep is gone. `RealEnv::send_prompt`
+  polls the pane every 150 ms (cap 8 s) and pastes when the agent's TUI has
+  actually drawn its input line — a per-agent readiness glyph for claude
+  (`❯`), frame stability across two consecutive captures for everyone else.
+  Guards: paste never happens while a shell holds the foreground (agent
+  exited → abort, previously the todo text could land on a shell command
+  line); a first-run dialog (claude's trust prompt draws the same `❯`) is
+  detected and aborts with a logged reason instead of blind-pasting into it.
+  Measured live: prompt landed 0.6 s after Enter (was 2.5 s fixed).
+- n / CLI spawns still type nothing (unit-tested, and verified live: the
+  n-spawned claude shows its default placeholder).
 
 ## Smoke results (2026-11-29, scoped tmux server, config-clean, throwaway repo)
 

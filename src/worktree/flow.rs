@@ -231,7 +231,7 @@ fn deliver_prompt<E: SpawnEnv>(env: &E, agent_pane: &str, req: &SpawnRequest) {
     if prompt.is_empty() {
         return;
     }
-    if let Err(e) = env.send_prompt(agent_pane, prompt) {
+    if let Err(e) = env.send_prompt(agent_pane, prompt, &req.agent) {
         crate::debug::log(&format!("spawn: initial prompt delivery failed: {e}"));
     }
 }
@@ -539,7 +539,7 @@ mod env_tests {
                 Ok(())
             }
         }
-        fn send_prompt(&self, target: &str, text: &str) -> Result<(), String> {
+        fn send_prompt(&self, target: &str, text: &str, _agent: &str) -> Result<(), String> {
             self.log(format!("send_prompt({target},{text})"));
             if self.fail_send_prompt {
                 Err("send_prompt failed".into())
@@ -779,8 +779,8 @@ mod env_tests {
             fn send_command(&self, t: &str, c: &str) -> Result<(), String> {
                 self.0.send_command(t, c)
             }
-            fn send_prompt(&self, t: &str, x: &str) -> Result<(), String> {
-                self.0.send_prompt(t, x)
+            fn send_prompt(&self, t: &str, x: &str, _a: &str) -> Result<(), String> {
+                self.0.send_prompt(t, x, _a)
             }
             fn display_message(&self, p: &str, t: &str) -> String {
                 self.0.display_message(p, t)
@@ -1175,8 +1175,8 @@ mod env_tests {
             fn send_command(&self, t: &str, c: &str) -> Result<(), String> {
                 self.0.send_command(t, c)
             }
-            fn send_prompt(&self, t: &str, x: &str) -> Result<(), String> {
-                self.0.send_prompt(t, x)
+            fn send_prompt(&self, t: &str, x: &str, _a: &str) -> Result<(), String> {
+                self.0.send_prompt(t, x, _a)
             }
             fn display_message(&self, p: &str, t: &str) -> String {
                 self.0.display_message(p, t)

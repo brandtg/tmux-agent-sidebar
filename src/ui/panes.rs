@@ -126,35 +126,39 @@ impl PaneLayout {
 /// rendered, exactly where inline feedback matters most on a short
 /// terminal (audit 2026-11-25 L-UI-1) — so 12 now falls back to the
 /// compact layout.
-const SPAWN_MODAL_EXPANDED_MIN_HEIGHT: u16 = 13;
+const SPAWN_MODAL_EXPANDED_MIN_HEIGHT: u16 = 16;
 
 /// Border rows contributed to the total popup height (top + bottom).
 const POPUP_BORDER_ROWS: u16 = 2;
 
-// Row offsets inside the inner area of the compact popup. MODE and
-// AGENT always render; NAME only for worktree spawns, so the folder
-// layout is one row shorter and the error/status row moves up.
-const COMPACT_MODE_Y: u16 = 0;
-const COMPACT_AGENT_Y: u16 = 1;
-const COMPACT_NAME_Y: u16 = 2;
-const COMPACT_ERROR_Y: u16 = 3;
-const COMPACT_ERROR_FOLDER_Y: u16 = 2;
+// Row offsets inside the inner area of the compact popup. REPO, MODE,
+// and AGENT always render; NAME only for worktree spawns, so the
+// folder layout is one row shorter and the error/status row moves up.
+const COMPACT_REPO_Y: u16 = 0;
+const COMPACT_MODE_Y: u16 = 1;
+const COMPACT_AGENT_Y: u16 = 2;
+const COMPACT_NAME_Y: u16 = 3;
+const COMPACT_ERROR_Y: u16 = 4;
+const COMPACT_ERROR_FOLDER_Y: u16 = 3;
 
 // Row offsets inside the inner area of the expanded Vercel popup.
 // Each section is label → value with a blank spacer between them.
 // Same conditional-NAME rule as the compact layout.
-const EXP_MODE_LABEL_Y: u16 = 1;
-const EXP_MODE_VALUE_Y: u16 = 2;
-const EXP_AGENT_LABEL_Y: u16 = 4;
-const EXP_AGENT_VALUE_Y: u16 = 5;
-const EXP_NAME_LABEL_Y: u16 = 7;
-const EXP_NAME_VALUE_Y: u16 = 8;
-const EXP_ERROR_Y: u16 = 10;
-const EXP_ERROR_FOLDER_Y: u16 = 7;
+const EXP_REPO_LABEL_Y: u16 = 1;
+const EXP_REPO_VALUE_Y: u16 = 2;
+const EXP_MODE_LABEL_Y: u16 = 4;
+const EXP_MODE_VALUE_Y: u16 = 5;
+const EXP_AGENT_LABEL_Y: u16 = 7;
+const EXP_AGENT_VALUE_Y: u16 = 8;
+const EXP_NAME_LABEL_Y: u16 = 10;
+const EXP_NAME_VALUE_Y: u16 = 11;
+const EXP_ERROR_Y: u16 = 13;
+const EXP_ERROR_FOLDER_Y: u16 = 10;
 
 pub(super) fn render_spawn_input_popup(frame: &mut Frame, state: &mut AppState, area: Rect) {
     let PopupState::SpawnInput {
         input,
+        target_repo,
         kind_idx,
         agent_idx,
         field,
@@ -167,6 +171,7 @@ pub(super) fn render_spawn_input_popup(frame: &mut Frame, state: &mut AppState, 
         return;
     };
     let input = input.clone();
+    let target_repo = target_repo.clone();
     let field = *field;
     let anchor_y = *anchor_y;
     let error = error.clone();
@@ -187,11 +192,11 @@ pub(super) fn render_spawn_input_popup(frame: &mut Frame, state: &mut AppState, 
     // The NAME row exists only for worktree spawns; the folder layout
     // is one section shorter in both orientations.
     let content_rows: u16 = if compact {
-        if has_name { 4 } else { 3 }
+        if has_name { 5 } else { 4 }
     } else if has_name {
-        10
+        13
     } else {
-        8
+        10
     };
     // The bottom row is either the in-flight status or the inline error.
     let status_rows: u16 = u16::from(working.is_some() || error.is_some());
@@ -258,6 +263,7 @@ pub(super) fn render_spawn_input_popup(frame: &mut Frame, state: &mut AppState, 
     }
     let agent_value = truncate_to_width(agent, content_width);
     let kind_value = truncate_to_width(kind, content_width);
+    let repo_value = truncate_to_width(&target_repo, content_width);
     // A working status renders in the muted color at the same row the
     // inline error uses; the two never show together (dispatch clears
     // the error, and keys are swallowed until the result lands).
@@ -276,6 +282,11 @@ pub(super) fn render_spawn_input_popup(frame: &mut Frame, state: &mut AppState, 
     };
 
     if compact {
+        render_at(
+            frame,
+            COMPACT_REPO_Y,
+            vec![Span::styled(repo_value, value_style(SpawnField::Repo))],
+        );
         render_at(
             frame,
             COMPACT_MODE_Y,
@@ -298,6 +309,16 @@ pub(super) fn render_spawn_input_popup(frame: &mut Frame, state: &mut AppState, 
             render_at(frame, error_y, status);
         }
     } else {
+        render_at(
+            frame,
+            EXP_REPO_LABEL_Y,
+            vec![Span::styled("REPO", label_style(SpawnField::Repo))],
+        );
+        render_at(
+            frame,
+            EXP_REPO_VALUE_Y,
+            vec![Span::styled(repo_value, value_style(SpawnField::Repo))],
+        );
         render_at(
             frame,
             EXP_MODE_LABEL_Y,
