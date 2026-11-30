@@ -100,6 +100,24 @@ Enter → you are in a fresh agent with the task loaded.
 4. Rapid double-`p`: second press re-opens/replaces the modal harmlessly
    (spawn working guard blocks double-confirm).
 
+## Session-name bug fix (2026-11-30)
+
+The REPO field initially read group names: under session group mode
+(`group_panes_by_session`) those are tmux session names, which is what the
+user saw. Fixes:
+
+- The field now cycles distinct repo roots (git roots) across all panes in
+  every group, so it behaves identically in both grouping modes; display is
+  the root's basename via `path_basename`.
+- Openers (selection, window row, mouse `+`) display the root basename too;
+  the modal anchor still resolves through the group header.
+- Session choice per repo: keep the modal's current target session when the
+  repo also lives there (multi-repo sessions stay in one place), else a pane
+  in the focused group, else the first pane carrying that root.
+- Verified live in session group mode: header showed session "main", REPO
+  showed "beta", cycled to "alpha", spawn landed in /tmp/opencode/alpha with
+  the prompt unsubmitted.
+
 ## Improvements (2026-11-30, same worktree)
 
 Two follow-ups from the first live pass:
