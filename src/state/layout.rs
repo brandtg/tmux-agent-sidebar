@@ -865,7 +865,7 @@ impl AppState {
 
         // Check the `+` spawn buttons before the pane-row fallback so a
         // click on the button doesn't also shift the pane selection.
-        if let Some((repo_name, repo_root, session_name, anchor_y)) = self
+        if let Some((_, repo_root, session_name, anchor_y)) = self
             .layout
             .repo_spawn_targets
             .iter()
@@ -879,7 +879,14 @@ impl AppState {
                 )
             })
         {
-            self.open_spawn_input_for_repo(repo_name, repo_root, session_name, Some(anchor_y));
+            self.open_spawn_input_for_repo(
+                crate::group::path_basename(&repo_root).to_string(),
+                repo_root,
+                session_name,
+                Some(anchor_y),
+                String::new(),
+                false,
+            );
             return;
         }
 
@@ -1813,7 +1820,14 @@ mod tests {
         // moved scrolls.panes with no visible cause, and the viewport
         // stayed wrong after the popup closed.
         let mut state = todo_click_state();
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         state.scrolls.panes.offset = 4;
 
         state.handle_mouse_scroll(3, 0);

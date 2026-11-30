@@ -494,6 +494,12 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
         KeyCode::Char('r') => {
             state.resume_todo_selected();
         }
+        // Prompt: open the spawn modal seeded with the selected task's
+        // text — confirming spawns the agent and types the text into
+        // its input box, unsubmitted (Enter there is the user's call).
+        KeyCode::Char('p') => {
+            state.spawn_todo_selected();
+        }
         KeyCode::Char('x') | KeyCode::Char('d') => state.delete_todo_selected(),
         KeyCode::Char('D') => state.clear_completed_todos(),
         KeyCode::Char('H') => state.toggle_todo_hide_completed(),
@@ -1384,6 +1390,7 @@ mod tests {
             kind_idx: 1,
             agent_idx: 0,
             field: SpawnField::Name,
+            with_prompt: false,
             anchor_y: None,
             error: None,
             working: None,
@@ -1410,6 +1417,7 @@ mod tests {
             kind_idx: 1,
             agent_idx: 0,
             field: SpawnField::Name,
+            with_prompt: false,
             anchor_y: None,
             error: None,
             working: None,
@@ -1442,6 +1450,7 @@ mod tests {
             kind_idx: 1,
             agent_idx: 0,
             field: SpawnField::Name,
+            with_prompt: false,
             anchor_y: None,
             error: None,
             working: Some("creating worktree…"),
@@ -1464,6 +1473,7 @@ mod tests {
             kind_idx: 1,
             agent_idx: 0,
             field: SpawnField::Name,
+            with_prompt: false,
             anchor_y: None,
             error: None,
             working: Some("creating worktree…"),
@@ -1507,6 +1517,7 @@ mod tests {
             kind_idx: 1,
             agent_idx: 0,
             field: SpawnField::Name,
+            with_prompt: false,
             anchor_y: None,
             error: None,
             working: Some("creating worktree…"),
@@ -1696,6 +1707,7 @@ mod tests {
             kind_idx: 1,
             agent_idx: 0,
             field: SpawnField::Name,
+            with_prompt: false,
             anchor_y: None,
             error: None,
             working: None,

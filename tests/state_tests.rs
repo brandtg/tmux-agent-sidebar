@@ -969,6 +969,8 @@ fn spawn_state_with_repo() -> AppState {
         "/home/u/myproj".into(),
         "sess".into(),
         None,
+        String::new(),
+        false,
     );
     state
 }
@@ -1094,8 +1096,8 @@ fn spawn_input_pop_char_removes_trailing_char_only_on_name_field() {
 #[test]
 fn spawn_input_field_wraps_forward_and_backward() {
     let mut state = spawn_state_with_repo();
-    // Folder kind (default): only MODE and AGENT exist, so Tab wraps
-    // between the two without ever landing on NAME.
+    // Folder kind (default): REPO, MODE, and AGENT exist, so Tab wraps
+    // through the three without ever landing on NAME.
     state.spawn_input_next_field();
     state.spawn_input_next_field(); // wraps back to Mode
     match &state.popup {
@@ -1104,10 +1106,10 @@ fn spawn_input_field_wraps_forward_and_backward() {
         }
         _ => panic!(),
     }
-    state.spawn_input_prev_field(); // should land on Agent
+    state.spawn_input_prev_field(); // should land on Repo
     match &state.popup {
         PopupState::SpawnInput { field, .. } => {
-            assert_eq!(*field, tmux_agent_sidebar::state::SpawnField::Agent)
+            assert_eq!(*field, tmux_agent_sidebar::state::SpawnField::Repo)
         }
         _ => panic!(),
     }
@@ -1134,10 +1136,10 @@ fn spawn_input_field_wraps_through_name_for_worktree_kind() {
         }
         _ => panic!(),
     }
-    state.spawn_input_prev_field(); // Mode → Name
+    state.spawn_input_prev_field(); // Mode → Repo
     match &state.popup {
         PopupState::SpawnInput { field, .. } => {
-            assert_eq!(*field, tmux_agent_sidebar::state::SpawnField::Name)
+            assert_eq!(*field, tmux_agent_sidebar::state::SpawnField::Repo)
         }
         _ => panic!(),
     }

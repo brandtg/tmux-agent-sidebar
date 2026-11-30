@@ -887,12 +887,16 @@ fn snapshot_spawn_modal_folder_kind_hides_name_field() {
         "/home/u/project".into(),
         "sess".into(),
         None,
+        String::new(),
+        false,
     );
     state.focus_state.sidebar_focused = false;
 
     insta::assert_snapshot!(render_to_string(&mut state, 40, 25), @"
     ☰                                    ⓘ ▾
         ╭ Spawn agent ─────────────────╮
+        │ REPO                         │
+        │ project                      │
         │ MODE                         │
         │ default                      │
         │ AGENT                        │
@@ -911,6 +915,8 @@ fn snapshot_spawn_modal_worktree_kind_shows_name_field() {
         "/home/u/project".into(),
         "sess".into(),
         None,
+        String::new(),
+        false,
     );
     if let tmux_agent_sidebar::state::PopupState::SpawnInput {
         kind_idx, field, ..
@@ -924,6 +930,8 @@ fn snapshot_spawn_modal_worktree_kind_shows_name_field() {
     insta::assert_snapshot!(render_to_string(&mut state, 40, 25), @"
     ☰                                    ⓘ ▾
         ╭ Spawn agent ─────────────────╮
+        │ REPO                         │
+        │ project                      │
         │ MODE                         │
         │ worktree                     │
         │ AGENT                        │
@@ -943,12 +951,15 @@ fn snapshot_spawn_modal_compact_folder_kind() {
         "/home/u/project".into(),
         "sess".into(),
         None,
+        String::new(),
+        false,
     );
     state.focus_state.sidebar_focused = false;
 
     insta::assert_snapshot!(render_to_string(&mut state, 40, 10), @"
     ☰                                    ⓘ ▾
         ╭ Spawn agent ─────────────────╮
+        │ project                      │
         │ default                      │
         │ claude                       │
         ╰──────────────────────────────╯

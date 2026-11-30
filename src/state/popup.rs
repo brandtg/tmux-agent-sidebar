@@ -45,6 +45,11 @@ pub enum SpawnField {
     Mode,
     Agent,
     Name,
+    /// Which repo the spawn targets. Cycles the sidebar's repo groups,
+    /// retargeting the modal's repo root and tmux session — so a spawn
+    /// started from anywhere (e.g. the todo panel's `p`) can land in a
+    /// different repo without first cursoring onto one of its rows.
+    Repo,
 }
 
 impl SpawnField {
@@ -52,6 +57,7 @@ impl SpawnField {
     /// where the NAME row is not rendered and must not be focusable.
     pub fn next(self, has_name: bool) -> Self {
         match self {
+            Self::Repo => Self::Mode,
             Self::Mode => Self::Agent,
             Self::Agent if has_name => Self::Name,
             Self::Agent => Self::Mode,
@@ -62,8 +68,9 @@ impl SpawnField {
     /// Previous field in Shift+Tab order (inverse of [`Self::next`]).
     pub fn prev(self, has_name: bool) -> Self {
         match self {
-            Self::Mode if has_name => Self::Name,
-            Self::Mode => Self::Agent,
+            Self::Repo if has_name => Self::Name,
+            Self::Repo => Self::Agent,
+            Self::Mode => Self::Repo,
             Self::Agent => Self::Mode,
             Self::Name => Self::Agent,
         }
@@ -110,6 +117,11 @@ pub enum PopupState {
         kind_idx: usize,
         agent_idx: usize,
         field: SpawnField,
+        /// Seeded by the todo panel's `p`: on confirm the task name is
+        /// also typed into the new agent's input box — bracketed paste,
+        /// no Enter, the user submits. Plain `n` spawns leave the
+        /// agent's input alone.
+        with_prompt: bool,
         /// Screen Y of the repo header row that owns the `+` button
         /// this modal was opened from. Renderer anchors the popup just
         /// below it; `None` falls back to a centered layout.
@@ -500,6 +512,8 @@ impl AppState {
         repo_root: String,
         target_session: String,
         anchor_y: Option<u16>,
+        prefill: String,
+        with_prompt: bool,
     ) {
         // The modal claims the keyboard; a live `/` input line under it
         // would render as editable while every key goes to the modal
@@ -509,13 +523,14 @@ impl AppState {
         // result (audit 2026-11-25 M-state-1).
         self.popup_op_active = None;
         self.popup = PopupState::SpawnInput {
-            input: String::new(),
+            input: prefill,
             target_repo: repo_name,
             target_repo_root: repo_root,
             target_session,
             kind_idx: 0,
             agent_idx: 0,
             field: SpawnField::Mode,
+            with_prompt,
             anchor_y,
             error: None,
             working: None,
@@ -524,6 +539,17 @@ impl AppState {
     }
 
     pub fn open_spawn_input_from_selection(&mut self) {
+        self.open_spawn_input_from_selection_with(String::new(), false);
+    }
+
+    /// Shared body of the spawn-modal openers: resolve repo / session
+    /// / anchor from the currently selected agent row and open the
+    /// modal, optionally seeded with a task name that is also typed
+    /// into the spawned agent's input (todo `p`). The cursor row is
+    /// whatever the user last highlighted — with focus on the todo
+    /// panel it still names the repo the spawn targets, so the mind
+    /// can stay on the list.
+    pub fn open_spawn_input_from_selection_with(&mut self, prefill: String, with_prompt: bool) {
         let Some(target) = self
             .layout
             .pane_row_targets
@@ -534,7 +560,7 @@ impl AppState {
         };
         if target.is_window {
             let pane_id = target.pane_id.clone();
-            self.open_spawn_input_from_window_row(&pane_id);
+            self.open_spawn_input_from_window_row(&pane_id, prefill, with_prompt);
             return;
         }
         let pane_id = target.pane_id.clone();
@@ -559,16 +585,19 @@ impl AppState {
             self.set_flash_error("spawn: selected pane is not in a git repo");
             return;
         };
-        let name = group.name.clone();
-        // Anchor the popup directly below the repo header row so it
-        // matches what the mouse `+` click flow does.
+        // Display name is the repo root's basename: group names are
+        // sessions under session grouping and `⎇`-prefixed worktree
+        // labels under repo grouping, neither of which reads as a repo
+        // in the REPO field. The anchor still matches the group header
+        // (it renders where the group renders).
+        let display = crate::group::path_basename(&root).to_string();
         let anchor = self
             .layout
             .repo_spawn_targets
             .iter()
-            .find(|t| t.repo_name == name)
+            .find(|t| t.repo_name == group.name)
             .map(|t| t.rect.y);
-        self.open_spawn_input_for_repo(name, root, session, anchor);
+        self.open_spawn_input_for_repo(display, root, session, anchor, prefill, with_prompt);
     }
 
     /// Spawn anchored on a window row: a non-agent pane (shell, nvim,
@@ -577,7 +606,12 @@ impl AppState {
     /// name comes from the repo group the row renders under — so `n`
     /// works wherever the cursor can sit, matching how Enter jumps to
     /// both row kinds.
-    fn open_spawn_input_from_window_row(&mut self, pane_id: &str) {
+    fn open_spawn_input_from_window_row(
+        &mut self,
+        pane_id: &str,
+        prefill: String,
+        with_prompt: bool,
+    ) {
         let Some((repo_key, git, session)) =
             self.other_windows.iter().find_map(|(repo_key, windows)| {
                 windows
@@ -599,13 +633,16 @@ impl AppState {
             .find(|g| crate::group::repo_group_key(g) == repo_key)
             .map(|g| g.name.clone())
             .unwrap_or_else(|| crate::group::path_basename(&repo_key).to_string());
+        // Anchor matches the group header; the REPO field displays the
+        // root's basename (see the selection opener).
         let anchor = self
             .layout
             .repo_spawn_targets
             .iter()
             .find(|t| t.repo_name == name)
             .map(|t| t.rect.y);
-        self.open_spawn_input_for_repo(name, root, session, anchor);
+        let display = crate::group::path_basename(&root).to_string();
+        self.open_spawn_input_for_repo(display, root, session, anchor, prefill, with_prompt);
     }
 
     pub fn close_spawn_input(&mut self) {
@@ -668,6 +705,137 @@ impl AppState {
                 *error = None;
             }
             SpawnField::Name => {}
+            SpawnField::Repo => {
+                self.cycle_spawn_repo(delta);
+            }
+        }
+    }
+
+    /// Cycle the spawn modal's target repo (`REPO` field, ←/→). Steps
+    /// through the distinct repos (git roots) the sidebar can see —
+    /// across all groups AND all non-agent window rows, so a repo you
+    /// just cd-ed into in a plain shell counts too — and retargets the
+    /// modal's repo root and tmux session together. The display name is
+    /// the root's basename: group names are sessions under session
+    /// grouping and `⎇`-prefixed worktree labels under repo grouping,
+    /// neither of which is a repo. Fewer than two distinct roots leaves
+    /// the field inert. Session choice per repo, in priority order:
+    /// keep the session the modal already targets when the repo also
+    /// lives there (multi-repo sessions stay in one place), else a pane
+    /// in the focused group / focused window, else the first pane
+    /// carrying that root. The anchor follows the newly picked repo's
+    /// group header when one renders, and is left alone otherwise.
+    ///
+    /// Repos are derived from live panes only (the same source the git
+    /// worker resolves): a repo with no open pane anywhere never
+    /// appears, and a freshly opened one shows up within a snapshot
+    /// tick plus one `git rev-parse` (~1-2s).
+    fn cycle_spawn_repo(&mut self, delta: isize) {
+        let PopupState::SpawnInput {
+            target_repo_root,
+            target_session,
+            anchor_y,
+            ..
+        } = &self.popup
+        else {
+            return;
+        };
+        let target_session = target_session.clone();
+        let current_anchor = *anchor_y;
+        // Distinct roots in group display order. `tier` records how the
+        // session was chosen: 0 = matches the modal's current target
+        // session, 1 = focused group / focused window, 2 = first seen.
+        // A root's entry is only replaced by a strictly better tier.
+        let mut roots: Vec<(String, String, u8)> = Vec::new();
+        let note = |roots: &mut Vec<(String, String, u8)>,
+                    root: Option<&String>,
+                    session: &str,
+                    tier: u8| {
+            let Some(root) = root else { return };
+            match roots.iter_mut().find(|(r, _, _)| *r == *root) {
+                Some((_, best_session, best)) if tier < *best => {
+                    *best_session = session.to_string();
+                    *best = tier;
+                }
+                Some(_) => {}
+                None => roots.push((root.clone(), session.to_string(), tier)),
+            }
+        };
+        for group in &self.repo_groups {
+            for (pane, git) in &group.panes {
+                let tier = if pane.tmux_session == target_session {
+                    0
+                } else if group.has_focus {
+                    1
+                } else {
+                    2
+                };
+                note(&mut roots, git.repo_root.as_ref(), &pane.tmux_session, tier);
+            }
+        }
+        // Non-agent windows (shells, nvim, dev servers): same roots,
+        // keyed by the window's live cwd. Repo grouping keeps these out
+        // of `repo_groups`, but their repos are spawn targets all the
+        // same — a fresh checkout open in a shell is exactly what the
+        // user reaches for.
+        for windows in self.other_windows.values() {
+            for window in windows {
+                let tier = if window.session_name == target_session {
+                    0
+                } else if window.window_active {
+                    1
+                } else {
+                    2
+                };
+                note(
+                    &mut roots,
+                    window.git_info.repo_root.as_ref(),
+                    &window.session_name,
+                    tier,
+                );
+            }
+        }
+        if roots.len() < 2 {
+            return;
+        }
+        let pos = roots
+            .iter()
+            .position(|(root, _, _)| root == target_repo_root)
+            .unwrap_or(0);
+        let next = (pos as isize + delta).rem_euclid(roots.len() as isize) as usize;
+        let (root, session, _) = roots[next].clone();
+        // Anchor: the header of a group that holds a pane in this repo,
+        // when that group renders a `+` target.
+        let anchor = self
+            .repo_groups
+            .iter()
+            .find(|g| {
+                g.panes
+                    .iter()
+                    .any(|(_, git)| git.repo_root.as_deref() == Some(root.as_str()))
+            })
+            .and_then(|g| {
+                self.layout
+                    .repo_spawn_targets
+                    .iter()
+                    .find(|t| t.repo_name == g.name)
+                    .map(|t| t.rect.y)
+            })
+            .or(current_anchor);
+        if let PopupState::SpawnInput {
+            target_repo,
+            target_repo_root,
+            target_session,
+            anchor_y,
+            error,
+            ..
+        } = &mut self.popup
+        {
+            *target_repo = crate::group::path_basename(&root).to_string();
+            *target_repo_root = root;
+            *target_session = session;
+            *anchor_y = anchor;
+            *error = None;
         }
     }
 
@@ -886,6 +1054,7 @@ impl AppState {
             target_session,
             kind_idx,
             agent_idx,
+            with_prompt,
             working,
             ..
         } = &self.popup
@@ -926,6 +1095,10 @@ impl AppState {
             session: target_session.clone(),
             agent,
             kind,
+            // A seeded modal (todo `p`) types the task name into the
+            // spawned agent's input — one string, dual use: editing the
+            // NAME field changes both the branch slug and the prompt.
+            initial_prompt: with_prompt.then(|| input.trim().to_string()),
         };
         let working_label = match kind {
             crate::worktree::SpawnKind::Folder => "spawning agent…",
@@ -1131,6 +1304,25 @@ mod tests {
 
     // ─── SpawnField cycle ────────────────────────────────────────────
 
+    /// A repo group whose panes carry a git root and a tmux session —
+    /// the shape `cycle_spawn_repo` steps through.
+    fn repo_group(name: &str, root: &str, session: &str, pane_id: &str) -> RepoGroup {
+        RepoGroup {
+            name: name.into(),
+            has_focus: false,
+            panes: vec![(
+                PaneInfo {
+                    tmux_session: session.into(),
+                    ..test_pane(pane_id)
+                },
+                PaneGitInfo {
+                    repo_root: Some(root.into()),
+                    ..Default::default()
+                },
+            )],
+        }
+    }
+
     #[test]
     fn remove_confirm_status_names_a_folder_close_a_window_close() {
         // Audit B-58: a folder-spawned pane (no worktree) showed
@@ -1152,23 +1344,277 @@ mod tests {
 
     #[test]
     fn spawn_field_next_and_prev_cycle_with_name() {
-        // Worktree spawns render the NAME field: full three-field cycle.
+        // Worktree spawns render the NAME field: full cycle, REPO first.
+        assert_eq!(SpawnField::Repo.next(true), SpawnField::Mode);
         assert_eq!(SpawnField::Mode.next(true), SpawnField::Agent);
         assert_eq!(SpawnField::Agent.next(true), SpawnField::Name);
         assert_eq!(SpawnField::Name.next(true), SpawnField::Mode);
-        assert_eq!(SpawnField::Mode.prev(true), SpawnField::Name);
+        assert_eq!(SpawnField::Mode.prev(true), SpawnField::Repo);
         assert_eq!(SpawnField::Agent.prev(true), SpawnField::Mode);
         assert_eq!(SpawnField::Name.prev(true), SpawnField::Agent);
+        assert_eq!(SpawnField::Repo.prev(true), SpawnField::Name);
     }
 
     #[test]
     fn spawn_field_cycle_skips_name_for_folder_spawns() {
         // Folder spawns have no NAME field: Agent wraps straight back
-        // to Mode in both directions.
+        // to Mode in both directions, and Repo wraps to Agent.
+        assert_eq!(SpawnField::Repo.next(false), SpawnField::Mode);
         assert_eq!(SpawnField::Mode.next(false), SpawnField::Agent);
         assert_eq!(SpawnField::Agent.next(false), SpawnField::Mode);
-        assert_eq!(SpawnField::Mode.prev(false), SpawnField::Agent);
+        assert_eq!(SpawnField::Repo.prev(false), SpawnField::Agent);
+        assert_eq!(SpawnField::Mode.prev(false), SpawnField::Repo);
         assert_eq!(SpawnField::Agent.prev(false), SpawnField::Mode);
+    }
+
+    #[test]
+    fn spawn_repo_field_cycles_repo_root_and_session_together() {
+        let mut state = AppState::new("%99".into());
+        state.repo_groups = vec![
+            repo_group("alpha", "/tmp/alpha", "sess-a", "%1"),
+            repo_group("beta", "/tmp/beta", "sess-b", "%2"),
+        ];
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess-a".into(),
+            None,
+            String::new(),
+            false,
+        );
+        // The modal opens on MODE; shift-tab back to the REPO field.
+        state.spawn_input_prev_field();
+
+        state.spawn_input_cycle(1);
+        match &state.popup {
+            PopupState::SpawnInput {
+                target_repo,
+                target_repo_root,
+                target_session,
+                ..
+            } => {
+                assert_eq!(target_repo, "beta");
+                assert_eq!(target_repo_root, "/tmp/beta");
+                assert_eq!(
+                    target_session, "sess-b",
+                    "the session is retargeted with the repo"
+                );
+            }
+            other => panic!("expected SpawnInput, got {other:?}"),
+        }
+
+        state.spawn_input_cycle(-1);
+        match &state.popup {
+            PopupState::SpawnInput { target_repo, .. } => {
+                assert_eq!(target_repo, "alpha", "cycling wraps at both ends");
+            }
+            other => panic!("expected SpawnInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spawn_repo_field_cycles_repos_not_group_names() {
+        // Session group mode: group names are tmux sessions, but the
+        // REPO field must show and cycle repos (root basenames).
+        let mut state = AppState::new("%99".into());
+        state.repo_groups = vec![
+            repo_group("work", "/repos/wisy-cloud", "wisy", "%1"),
+            repo_group("dotfiles", "/repos/dotfiles", "dot", "%2"),
+        ];
+        state.open_spawn_input_for_repo(
+            "wisy".into(),
+            "/repos/wisy-cloud".into(),
+            "wisy".into(),
+            None,
+            String::new(),
+            false,
+        );
+        state.spawn_input_prev_field();
+        state.spawn_input_cycle(1);
+        match &state.popup {
+            PopupState::SpawnInput {
+                target_repo,
+                target_repo_root,
+                target_session,
+                ..
+            } => {
+                assert_eq!(
+                    target_repo, "dotfiles",
+                    "the root's basename, not the session name"
+                );
+                assert_eq!(target_repo_root, "/repos/dotfiles");
+                assert_eq!(target_session, "dot");
+            }
+            other => panic!("expected SpawnInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spawn_repo_field_dedups_one_repo_split_across_sessions() {
+        // The same checkout open in two sessions is one repo: cycling
+        // must not offer it twice, and with only that repo + one more
+        // the choice lands on the other root.
+        let mut state = AppState::new("%99".into());
+        state.repo_groups = vec![
+            repo_group("alpha", "/tmp/alpha", "sess-a", "%1"),
+            repo_group("alpha-2", "/tmp/alpha", "sess-b", "%4"),
+            repo_group("beta", "/tmp/beta", "sess-c", "%2"),
+        ];
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess-a".into(),
+            None,
+            String::new(),
+            false,
+        );
+        state.spawn_input_prev_field();
+        state.spawn_input_cycle(1);
+        match &state.popup {
+            PopupState::SpawnInput { target_repo, .. } => {
+                assert_eq!(target_repo, "beta", "alpha appears once, not per session");
+            }
+            other => panic!("expected SpawnInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spawn_repo_field_keeps_the_target_session_when_the_repo_lives_there() {
+        // Multi-repo session: cycling from alpha to beta within the
+        // same session must keep that session instead of jumping to
+        // beta's other session.
+        let mut state = AppState::new("%99".into());
+        state.repo_groups = vec![
+            repo_group("alpha", "/tmp/alpha", "main", "%1"),
+            repo_group("beta", "/tmp/beta", "main", "%2"),
+            repo_group("beta-2", "/tmp/beta", "other", "%3"),
+        ];
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "main".into(),
+            None,
+            String::new(),
+            false,
+        );
+        state.spawn_input_prev_field();
+        state.spawn_input_cycle(1);
+        match &state.popup {
+            PopupState::SpawnInput { target_session, .. } => {
+                assert_eq!(
+                    target_session, "main",
+                    "beta also lives in the targeted session — stay there"
+                );
+            }
+            other => panic!("expected SpawnInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spawn_repo_field_includes_repos_open_in_plain_shell_panes() {
+        // A fresh checkout opened in a plain shell renders as an
+        // other-window row, not a group pane — its repo must still be
+        // cyclable (the git worker resolves those cwds too).
+        let mut state = AppState::new("%99".into());
+        state.repo_groups = vec![repo_group("alpha", "/tmp/alpha", "sess-a", "%1")];
+        state.other_windows.insert(
+            "key".into(),
+            vec![crate::group::OtherWindow {
+                window_id: "@1".into(),
+                window_index: 0,
+                window_name: "shell".into(),
+                window_active: false,
+                session_name: "sess-a".into(),
+                session_attached: false,
+                attention: crate::tmux::PaneAttention::None,
+                pane_id: "%9".into(),
+                pane_active: false,
+                pane_pid: None,
+                command: "zsh".into(),
+                command_args: None,
+                path: "/tmp/fresh".into(),
+                git_info: crate::group::PaneGitInfo {
+                    repo_root: Some("/tmp/fresh".into()),
+                    ..Default::default()
+                },
+                status: crate::tmux::WindowStatus::Idle,
+                pane_title: String::new(),
+                flagged: false,
+            }],
+        );
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess-a".into(),
+            None,
+            String::new(),
+            false,
+        );
+        state.spawn_input_prev_field();
+        state.spawn_input_cycle(1);
+        match &state.popup {
+            PopupState::SpawnInput {
+                target_repo,
+                target_repo_root,
+                ..
+            } => {
+                assert_eq!(target_repo, "fresh");
+                assert_eq!(target_repo_root, "/tmp/fresh");
+            }
+            other => panic!("expected SpawnInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spawn_repo_field_is_inert_with_one_usable_group() {
+        let mut state = AppState::new("%99".into());
+        state.repo_groups = vec![repo_group("alpha", "/tmp/alpha", "sess-a", "%1")];
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess-a".into(),
+            None,
+            String::new(),
+            false,
+        );
+        state.spawn_input_prev_field();
+        state.spawn_input_cycle(1);
+        match &state.popup {
+            PopupState::SpawnInput { target_repo, .. } => {
+                assert_eq!(target_repo, "alpha", "nothing to cycle to");
+            }
+            other => panic!("expected SpawnInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spawn_repo_field_skips_groups_without_a_git_root() {
+        let mut state = AppState::new("%99".into());
+        state.repo_groups = vec![
+            repo_group("alpha", "/tmp/alpha", "sess-a", "%1"),
+            RepoGroup {
+                name: "nogit".into(),
+                has_focus: false,
+                panes: vec![(test_pane("%3"), PaneGitInfo::default())],
+            },
+            repo_group("beta", "/tmp/beta", "sess-b", "%2"),
+        ];
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess-a".into(),
+            None,
+            String::new(),
+            false,
+        );
+        state.spawn_input_prev_field();
+        state.spawn_input_cycle(1);
+        match &state.popup {
+            PopupState::SpawnInput { target_repo, .. } => {
+                assert_eq!(target_repo, "beta", "nogit is not spawnable");
+            }
+            other => panic!("expected SpawnInput, got {other:?}"),
+        }
     }
 
     // ─── PopupState::set_*_area ──────────────────────────────────────
@@ -1422,6 +1868,8 @@ mod tests {
             "/tmp/alpha".into(),
             "sess".into(),
             Some(7),
+            String::new(),
+            false,
         );
         assert!(state.is_spawn_input_open());
         if let PopupState::SpawnInput {
@@ -1432,6 +1880,7 @@ mod tests {
             kind_idx,
             agent_idx,
             field,
+            with_prompt,
             anchor_y,
             error,
             working,
@@ -1445,6 +1894,7 @@ mod tests {
             assert_eq!(*kind_idx, 0, "default spawn kind is folder");
             assert_eq!(*agent_idx, 0);
             assert_eq!(*field, SpawnField::Mode, "focus starts on the MODE field");
+            assert!(!*with_prompt, "a plain n spawn is not seeded with a prompt");
             assert_eq!(*anchor_y, Some(7));
             assert!(error.is_none());
             assert!(working.is_none());
@@ -1471,8 +1921,15 @@ mod tests {
     #[test]
     fn spawn_input_next_prev_cycle_field() {
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
-        // Default kind is folder (no NAME field): two-field cycle.
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
+        // Default kind is folder (no NAME field): three-field cycle.
         state.spawn_input_next_field();
         assert!(matches!(
             state.popup,
@@ -1493,6 +1950,14 @@ mod tests {
         assert!(matches!(
             state.popup,
             PopupState::SpawnInput {
+                field: SpawnField::Repo,
+                ..
+            }
+        ));
+        state.spawn_input_prev_field();
+        assert!(matches!(
+            state.popup,
+            PopupState::SpawnInput {
                 field: SpawnField::Agent,
                 ..
             }
@@ -1504,7 +1969,14 @@ mod tests {
         // Selecting the worktree kind adds the NAME field; cycling back
         // to the folder kind must make it unreachable again.
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         if let PopupState::SpawnInput { kind_idx, .. } = &mut state.popup {
             *kind_idx = 1; // worktree
         }
@@ -1533,7 +2005,14 @@ mod tests {
     #[test]
     fn spawn_input_field_change_clears_error() {
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         if let PopupState::SpawnInput { error, .. } = &mut state.popup {
             *error = Some("boom".into());
         }
@@ -1546,7 +2025,14 @@ mod tests {
     #[test]
     fn spawn_input_cycle_agent_wraps() {
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         // Switch field to Agent, then cycle to verify agent_idx wraps.
         if let PopupState::SpawnInput { field, .. } = &mut state.popup {
             *field = SpawnField::Agent;
@@ -1564,7 +2050,14 @@ mod tests {
     #[test]
     fn spawn_input_cycle_mode_field_toggles_spawn_kind() {
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         // Focus starts on MODE; cycle flips default ↔ worktree.
         state.spawn_input_cycle(1);
         if let PopupState::SpawnInput { kind_idx, .. } = &state.popup {
@@ -1583,7 +2076,14 @@ mod tests {
     #[test]
     fn spawn_input_cycle_name_field_is_noop() {
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         // Name field (only reachable for worktree spawns) ignores cycles.
         if let PopupState::SpawnInput {
             field, kind_idx, ..
@@ -1608,7 +2108,14 @@ mod tests {
     #[test]
     fn spawn_input_push_pop_char_only_on_name_field() {
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         // Worktree kind so the NAME field is focusable.
         if let PopupState::SpawnInput { kind_idx, .. } = &mut state.popup {
             *kind_idx = 1;
@@ -1644,7 +2151,14 @@ mod tests {
     #[test]
     fn confirm_spawn_input_empty_sets_error() {
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         // Worktree spawns need a name (it becomes the branch slug).
         if let PopupState::SpawnInput { kind_idx, .. } = &mut state.popup {
             *kind_idx = 1;
@@ -1665,7 +2179,14 @@ mod tests {
         // a bare test env — what matters is the error is NOT the name
         // validation, i.e. the folder path never demands a name.
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         state.confirm_spawn_input();
         if let PopupState::SpawnInput { error, .. } = &state.popup {
             assert_ne!(
@@ -1683,7 +2204,14 @@ mod tests {
         // The no-double-spawn guard must run before any dispatch, so a
         // second Enter while an op is in flight is a synchronous no-op.
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         if let PopupState::SpawnInput { working, .. } = &mut state.popup {
             *working = Some("creating worktree…");
         }
@@ -1846,6 +2374,7 @@ mod tests {
             kind_idx: 1,
             agent_idx: 0,
             field: SpawnField::Name,
+            with_prompt: false,
             anchor_y: None,
             error: None,
             working: Some("creating worktree…"),
@@ -1914,7 +2443,14 @@ mod tests {
         // sees.
         let mut state = AppState::new("%99".into());
         // Op A dispatched: id 1, modal parked in working state.
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         state.popup_op_active = Some(1);
         // Esc while working is explicitly allowed; the close drops the
         // op's identity.
@@ -1922,7 +2458,14 @@ mod tests {
         assert_eq!(state.popup_op_active, None);
 
         // Reopen: a fresh modal for op B.
-        state.open_spawn_input_for_repo("beta".into(), "/tmp/beta".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "beta".into(),
+            "/tmp/beta".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         state.popup_op_active = Some(2);
 
         // A's result lands late: it must not close B's modal. Its
@@ -1959,7 +2502,14 @@ mod tests {
         // The user Esc'd the modal; the failure belongs to a dialog
         // that is gone. No popup resurrection, no banner.
         let mut state = AppState::new("%99".into());
-        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), "sess".into(), None);
+        state.open_spawn_input_for_repo(
+            "alpha".into(),
+            "/tmp/alpha".into(),
+            "sess".into(),
+            None,
+            String::new(),
+            false,
+        );
         state.popup_op_active = Some(1);
         state.close_spawn_input();
         state.apply_popup_op_result(PopupOpResult::Spawn {

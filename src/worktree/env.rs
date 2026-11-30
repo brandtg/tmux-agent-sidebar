@@ -49,7 +49,59 @@ pub(crate) trait SpawnEnv {
     fn switch_client_to_window(&self, session: &str, window_id: &str) -> Result<(), String>;
     fn set_window_option(&self, window: &str, key: &str, value: &str) -> Result<(), String>;
     fn send_command(&self, target: &str, command: &str) -> Result<(), String>;
+    /// Type `text` into the pane's input as bracketed paste WITHOUT
+    /// pressing Enter — the agent keeps it unsubmitted. The real impl
+    /// first waits for the freshly launched agent's TUI to actually
+    /// come up (bounded readiness poll, see [`prompt_ready`]); fakes
+    /// record and return at once.
+    fn send_prompt(&self, target: &str, text: &str, agent: &str) -> Result<(), String>;
     fn display_message(&self, pane_id: &str, template: &str) -> String;
+}
+
+/// How often the prompt-delivery poll re-checks the agent pane.
+const PROMPT_POLL: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Upper bound on the prompt-delivery poll. Cold starts past this get
+/// the paste anyway (best effort — same risk the old fixed sleep had),
+/// a pane that never leaves the shell aborts instead.
+const PROMPT_MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(8000);
+
+/// Per-agent readiness markers: strings that appear on screen only
+/// once the agent's TUI has drawn its input line — the moment input
+/// init (tcsetattr, bracketed-paste enable) has run and bytes written
+/// into the pty survive. Agents not listed fall back to frame
+/// stability (two identical consecutive captures).
+const READY_GLYPHS: &[(&str, &str)] = &[("claude", "❯")];
+
+fn ready_glyph(agent: &str) -> Option<&'static str> {
+    READY_GLYPHS
+        .iter()
+        .find(|(a, _)| *a == agent)
+        .map(|(_, glyph)| *glyph)
+}
+
+/// Screen substrings that mean a first-run dialog is up and will eat
+/// whatever we type (the trust prompt's own list marks its selection
+/// with the same `❯` glyph the input line uses, so the refusal must be
+/// checked before the readiness glyph).
+const PROMPT_REFUSALS: &[&str] = &["one you trust"];
+
+/// Whether the captured pane content says a first-run dialog is up.
+fn prompt_refused(content: &str) -> bool {
+    PROMPT_REFUSALS
+        .iter()
+        .any(|marker| content.contains(marker))
+}
+
+/// Whether the captured content says the agent's input line is ready
+/// for text. Glyph agents (see [`READY_GLYPHS`]) are ready the moment
+/// the glyph is on screen; every other agent is ready when the frame
+/// has been stable across two consecutive polls.
+fn prompt_ready(agent: &str, content: &str, prev_content: Option<&str>) -> bool {
+    match ready_glyph(agent) {
+        Some(glyph) => content.contains(glyph),
+        None => matches!(prev_content, Some(prev) if prev == content),
+    }
 }
 
 pub(super) struct RealEnv;
@@ -117,7 +169,88 @@ impl SpawnEnv for RealEnv {
     fn send_command(&self, target: &str, command: &str) -> Result<(), String> {
         tmux::send_command(target, command)
     }
+    fn send_prompt(&self, target: &str, text: &str, agent: &str) -> Result<(), String> {
+        use std::time::Instant;
+
+        let deadline = Instant::now() + PROMPT_MAX_WAIT;
+        let mut prev_content: Option<String> = None;
+        let mut saw_agent = false;
+        loop {
+            // Shell foreground check, drive_refusal-style: while the
+            // pane's foreground is a bare shell the bytes would land on
+            // a command line. Right after send-command the exec is
+            // still pending (shell shows, agent not started) — that is
+            // booting, not failure. The failure shape is the reverse:
+            // we saw the agent, then the shell came back — the agent
+            // exited, and pasting would execute the todo as a command.
+            let cmd = tmux::display_message(target, "#{pane_current_command}");
+            if tmux::is_shell_command(cmd.trim()) {
+                if saw_agent {
+                    return Err("agent exited before the input was ready".into());
+                }
+            } else {
+                saw_agent = true;
+            }
+            let content = tmux::run_tmux_capture_raw(&["capture-pane", "-p", "-t", target])
+                .unwrap_or_default();
+            // Refusal first: the trust dialog draws the same glyph the
+            // input line uses, so readiness would false-positive.
+            if prompt_refused(&content) {
+                return Err("first-run dialog is up — deliver the task yourself".into());
+            }
+            if saw_agent && prompt_ready(agent, &content, prev_content.as_deref()) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                if saw_agent {
+                    // Slow boot past the cap: paste anyway — the old
+                    // fixed sleep had the same exposure, and the todo
+                    // still exists to re-run `p` if the bytes are lost.
+                    break;
+                }
+                return Err("agent never reached the foreground".into());
+            }
+            std::thread::sleep(PROMPT_POLL);
+            prev_content = Some(content);
+        }
+        tmux::paste_to_pane(target, text)
+    }
     fn display_message(&self, pane_id: &str, template: &str) -> String {
         tmux::display_message(pane_id, template)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glyph_agents_are_ready_the_moment_the_input_line_draws() {
+        assert!(prompt_ready("claude", "❯ ", None));
+        assert!(!prompt_ready("claude", "Welcome banner", None));
+        // The glyph must be the agent's own: unknown agents never take
+        // the glyph fast path.
+        assert!(!prompt_ready("codex", "❯ ", None));
+    }
+
+    #[test]
+    fn other_agents_wait_for_a_stable_frame() {
+        // First capture: nothing to compare against, not ready.
+        assert!(!prompt_ready("codex", "input box", None));
+        // Same frame twice in a row: the TUI has drawn and settled.
+        assert!(prompt_ready("codex", "input box", Some("input box")));
+        assert!(!prompt_ready("codex", "input box 2", Some("input box")));
+    }
+
+    #[test]
+    fn the_trust_dialog_refuses_delivery() {
+        assert!(prompt_refused(
+            "Quick safety check: Is this a project you created or one you trust?"
+        ));
+        assert!(!prompt_refused("❯ Fix the login bug"));
+        // Refusal wins over readiness: the dialog marks its selection
+        // with the same glyph the input line uses.
+        let dialog = "❯ No, exit\nIs this a project you created or one you trust?";
+        assert!(prompt_refused(dialog));
     }
 }

@@ -13,7 +13,7 @@
 - Spawn an agent from the sidebar — in the repo folder or a fresh worktree; tear down window, worktree, and branch in one keystroke
 - Plain shell panes are tracked too — long-running commands pulse as tasks, and an optional shell-integration snippet captures real exit codes
 - Desktop notifications when an agent finishes, needs permission, or errors out
-- A manual TODO list (`t`), shared across every open sidebar and saved between restarts — edit in place, `y` yanks an item, and `r` relaunches a resume-shaped one in a new window
+- A manual TODO list (`t`), shared across every open sidebar and saved between restarts — edit in place, `y` yanks an item, `r` relaunches a resume-shaped one in a new window, and `p` kicks it off as a new agent task with the text typed into the agent's input, unsubmitted
 - Your project's own checklist stacks right above the manual list (`T`): a `todos.txt` / `TODO.md` at the focused project's root renders as a flat list, and checking an item writes the `[x]` straight back into the file
 
 <p align="center"><img src="website/src/assets/captures/switcher.png" width="720" alt="The quick switcher — alt-tab between agent panes" /></p>
@@ -93,6 +93,8 @@ Resume-shaped items are first-class: a todo whose text is a resume command — `
 ```sh
 tmux-agent-sidebar todo add "claude --resume f4ac0121-58e7-4d9c-a5c6-e0db65c6c49e @ ~/Projects/wisy-cloud"
 ```
+
+Kicking a task off right away is `p`: it opens the spawn modal with the item's text pre-filled as the task name, and confirming creates the agent (folder or worktree, new window) and types that text into the agent's input box — bracketed paste, no Enter, so you review it and press Enter yourself. The modal's REPO field (Shift+Tab, then ←/→) retargets the spawn to any repo the sidebar can see, and delivery waits for the agent's TUI to actually draw its input line before typing — no fixed delay. The todo itself is never touched.
 
 ## Development
 
