@@ -8,6 +8,9 @@ pub enum Focus {
     Panes,
     /// The manual TODO panel owns the keyboard.
     Todos,
+    /// The project TODO section (the focused repo's checklist file)
+    /// owns the keyboard.
+    ProjectTodos,
 }
 
 #[derive(Debug, Clone)]

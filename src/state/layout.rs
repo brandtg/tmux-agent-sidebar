@@ -145,6 +145,12 @@ pub struct FrameLayout {
     /// The TODO panel's on-screen area (zero-height when hidden). Used to
     /// route mouse-wheel scrolling to the panel instead of the agent list.
     pub todo_area: ratatui::layout::Rect,
+    /// Click regions for rendered project TODO items, one per visible
+    /// item of the project section stacked above the manual panel.
+    pub project_todo_row_targets: Vec<TodoRowTarget>,
+    /// The project TODO section's on-screen area (zero-height when
+    /// hidden or the project has no checklist file).
+    pub project_todo_area: ratatui::layout::Rect,
     /// The flash banner's on-screen rect, recorded by the render pass on
     /// every frame where one is painted. The banner `Clear`s and repaints
     /// its row, so click targets underneath must go inert for the
@@ -654,6 +660,19 @@ impl AppState {
         if self.is_popup_open() {
             return;
         }
+        if self.project_todos.visible
+            && point_in_rect(
+                row,
+                self.layout.project_todo_area.x,
+                self.layout.project_todo_area,
+            )
+        {
+            // Same wheel contract as the manual panel: the viewport is
+            // the user's until a selection move re-arms follow.
+            self.scrolls.project_todos.follow_selection = false;
+            self.scrolls.project_todos.scroll(delta);
+            return;
+        }
         if self.todos.visible && point_in_rect(row, self.layout.todo_area.x, self.layout.todo_area)
         {
             // A wheel scroll is the user's viewport, not a selection
@@ -980,6 +999,37 @@ impl AppState {
                     self.toggle_todo_selected();
                 } else if already_selected {
                     self.begin_todo_edit();
+                }
+            }
+            return;
+        }
+
+        // The project TODO section, stacked directly above the manual
+        // panel: same claiming contract. The checkbox column toggles
+        // the file line; the text selects (the section has no editor,
+        // so a second click does nothing more).
+        if self.project_todos.visible && point_in_rect(row, col, self.layout.project_todo_area) {
+            self.finish_search();
+            // An open add draft or edit in the manual panel owns the
+            // keyboard: a click must not silently discard it (audit
+            // B-38, same rule as clicks inside the manual panel).
+            if self.todos.editing.is_some() || self.todos.adding.is_some() {
+                return;
+            }
+            if let Some(target) = self
+                .layout
+                .project_todo_row_targets
+                .iter()
+                .find(|t| point_in_rect(row, col, t.rect))
+            {
+                let on_checkbox = target
+                    .checkbox_rect
+                    .is_some_and(|rect| point_in_rect(row, col, rect));
+                self.project_todos.selected = target.index;
+                self.focus_state.focus = Focus::ProjectTodos;
+                self.scrolls.project_todos.follow_selection = true;
+                if on_checkbox {
+                    self.toggle_project_todo_at(target.index);
                 }
             }
             return;
@@ -1558,6 +1608,129 @@ mod tests {
             state.todos.editing.is_none(),
             "the done block is a graveyard: no editor on struck-through text"
         );
+    }
+
+    /// A visible project section with pre-registered targets as
+    /// `render_project_todo_panel` would write them. The stack runs
+    /// project section above the manual panel: project area rows 2-5
+    /// (items on rows 3-4), manual panel rows 6-9 (items on rows 7-8).
+    fn project_click_state() -> AppState {
+        let mut state = todo_click_state();
+        state.project_todos.visible = true;
+        state.project_todos.path = Some(std::path::PathBuf::from("/repo/todos.txt"));
+        state.project_todos.items = vec![
+            crate::project_todo::ProjectTodoItem {
+                text: "refactor parser".into(),
+                done: false,
+                line: 0,
+                raw: "- [ ] refactor parser".into(),
+            },
+            crate::project_todo::ProjectTodoItem {
+                text: "add tests".into(),
+                done: false,
+                line: 1,
+                raw: "- [ ] add tests".into(),
+            },
+        ];
+        state.layout.project_todo_area = Rect::new(0, 2, 30, 4);
+        state.layout.project_todo_row_targets = vec![
+            TodoRowTarget {
+                rect: Rect::new(0, 3, 30, 1),
+                checkbox_rect: Some(Rect::new(0, 3, 4, 1)),
+                index: 0,
+            },
+            TodoRowTarget {
+                rect: Rect::new(0, 4, 30, 1),
+                checkbox_rect: Some(Rect::new(0, 4, 4, 1)),
+                index: 1,
+            },
+        ];
+        // The shared `todo_click_state` fixture parks the manual panel
+        // at rows 2-5; below the project section it lives at rows 6-9.
+        state.layout.todo_area = Rect::new(0, 6, 30, 4);
+        state.layout.todo_row_targets = vec![
+            TodoRowTarget {
+                rect: Rect::new(0, 7, 30, 1),
+                checkbox_rect: Some(Rect::new(0, 7, 4, 1)),
+                index: 0,
+            },
+            TodoRowTarget {
+                rect: Rect::new(0, 8, 30, 1),
+                checkbox_rect: Some(Rect::new(0, 8, 4, 1)),
+                index: 1,
+            },
+        ];
+        state
+    }
+
+    #[test]
+    fn project_checkbox_click_toggles_the_file_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("todos.txt");
+        std::fs::write(&file, "- [ ] refactor parser\n- [ ] add tests\n").unwrap();
+
+        let mut state = project_click_state();
+        state.project_todos.path = Some(file.clone());
+        state.project_todos.project_dir = Some(tmp.path().to_path_buf());
+
+        state.handle_mouse_click(3, 2); // the marker column of item 0
+
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("- [x] refactor parser"),
+            "the checkbox click edits the project's file"
+        );
+        assert_eq!(state.focus_state.focus, Focus::ProjectTodos);
+        assert_eq!(state.project_todos.selected, 0);
+    }
+
+    #[test]
+    fn project_text_click_selects_without_toggling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("todos.txt");
+        std::fs::write(&file, "- [ ] refactor parser\n- [ ] add tests\n").unwrap();
+
+        let mut state = project_click_state();
+        state.project_todos.path = Some(file.clone());
+        state.project_todos.project_dir = Some(tmp.path().to_path_buf());
+
+        state.handle_mouse_click(4, 10); // the text of item 1
+
+        assert_eq!(state.project_todos.selected, 1);
+        assert_eq!(state.focus_state.focus, Focus::ProjectTodos);
+        assert!(
+            !state.project_todos.items[1].done,
+            "a text click must not toggle"
+        );
+        assert!(
+            !std::fs::read_to_string(&file).unwrap().contains("[x]"),
+            "the file is untouched"
+        );
+    }
+
+    #[test]
+    fn wheel_over_the_project_section_scrolls_it_not_the_list() {
+        let mut state = project_click_state();
+        state.scrolls.project_todos.total_lines = 10;
+        state.scrolls.project_todos.visible_height = 3;
+        state.scrolls.todos.total_lines = 10;
+        state.scrolls.todos.visible_height = 3;
+        state.scrolls.panes.total_lines = 10;
+        state.scrolls.panes.visible_height = 3;
+
+        state.handle_mouse_scroll(1, 4); // inside project_todo_area
+
+        assert_eq!(state.scrolls.project_todos.offset, 1);
+        assert_eq!(state.scrolls.panes.offset, 0, "the list does not move");
+        assert!(
+            !state.scrolls.project_todos.follow_selection,
+            "the wheel hands the viewport to the user (audit B-17)"
+        );
+
+        state.handle_mouse_scroll(1, 7); // inside todo_area: the manual panel
+        assert_eq!(state.scrolls.todos.offset, 1);
+        assert_eq!(state.scrolls.project_todos.offset, 1);
     }
 
     #[test]

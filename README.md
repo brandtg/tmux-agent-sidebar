@@ -14,6 +14,7 @@
 - Plain shell panes are tracked too — long-running commands pulse as tasks, and an optional shell-integration snippet captures real exit codes
 - Desktop notifications when an agent finishes, needs permission, or errors out
 - A manual TODO list (`t`), shared across every open sidebar and saved between restarts — edit in place, `y` yanks an item, and `r` relaunches a resume-shaped one in a new window
+- Your project's own checklist stacks right above the manual list (`T`): a `todos.txt` / `TODO.md` at the focused project's root renders as a flat list, and checking an item writes the `[x]` straight back into the file
 
 <p align="center"><img src="website/src/assets/captures/switcher.png" width="720" alt="The quick switcher — alt-tab between agent panes" /></p>
 

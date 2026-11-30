@@ -665,7 +665,14 @@ impl AppState {
             // and retry on the next tick.
             return self.focus_state.window_active;
         };
-        self.apply_snapshot(snapshot, fetched_at)
+        let window_active = self.apply_snapshot(snapshot, fetched_at);
+        // The project checklist rides the startup path too, resolved
+        // against the just-applied snapshot so the first frame already
+        // shows the focused project's file.
+        let project_dir = self.resolve_project_dir();
+        self.project_todos
+            .refresh(project_dir, self.global.todo_hide_completed);
+        window_active
     }
 
     /// The apply half of [`Self::refresh`] for the async snapshot worker:

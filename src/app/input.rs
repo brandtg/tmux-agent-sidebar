@@ -161,6 +161,13 @@ pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
         return handle_todo_key(key, state);
     }
 
+    // The project TODO section (stacked above the manual panel) owns
+    // its keys while focused: navigation, Space/x to flip the file's
+    // checkbox, and the shared H hide-completed flag.
+    if state.focus_state.focus == Focus::ProjectTodos {
+        return handle_project_todo_key(key, state);
+    }
+
     // The `/` input line owns the keyboard while open: printable keys edit
     // the query (including `q`, `?`, and `/`), Up/Down still navigate the
     // filtered list, Esc clears the query and closes, Enter closes but
@@ -337,6 +344,9 @@ pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
         KeyCode::Char('t') if !ctrl => {
             state.toggle_todo_panel();
         }
+        KeyCode::Char('T') => {
+            state.toggle_project_todo_panel();
+        }
         // Experimental agent overview grid in a fullscreen popup. The
         // spawner is fire-and-forget: a detached tmux client owns the
         // popup's lifetime so the sidebar's event loop never blocks.
@@ -428,6 +438,7 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
     match key.code {
         KeyCode::Esc => state.todo_escape(),
         KeyCode::Char('t') => state.toggle_todo_panel(),
+        KeyCode::Char('T') => state.toggle_project_todo_panel(),
         KeyCode::Char('q') => state.quit_requested = true,
         // Google's Return: edit the selected task; with nothing selected
         // it starts a new one. Space is the complete toggle.
@@ -450,9 +461,12 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
             state.move_todo_selection(1);
         }
         KeyCode::Char('k') | KeyCode::Up => {
-            if !state.move_todo_selection(-1) && state.focus_panes_from_todos() {
-                // Off the top of the TODO list and onto the last agent,
-                // as one continuous list.
+            // Off the top of the manual list: up into the project
+            // section stacked above it when open, else onto the last
+            // agent — always one continuous list.
+            if !state.move_todo_selection(-1)
+                && (state.focus_project_from_todos() || state.focus_panes_from_todos())
+            {
                 state.global.queue_cursor_save();
             }
         }
@@ -500,6 +514,58 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
     true
 }
 
+/// Keys owned by the project TODO section. See [`Focus::ProjectTodos`].
+///
+/// The section is a view onto the project's own checklist file: it
+/// navigates and toggles (Space / x / Enter flip the marker in the
+/// file), but offers no add, edit, reorder, or delete — the file is
+/// the editing surface, elsewhere. `H` flips the same shared
+/// hide-completed flag the manual panel uses. Global keys it does not
+/// claim (q, c, w, ?, /) still work.
+fn handle_project_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Esc => state.project_escape(),
+        KeyCode::Char('t') | KeyCode::Char('T') => state.toggle_project_todo_panel(),
+        KeyCode::Char('q') => state.quit_requested = true,
+        KeyCode::Char(' ') | KeyCode::Char('x') | KeyCode::Enter => {
+            state.toggle_project_todo_selected();
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            // Off the bottom of the project section and into the manual
+            // panel below it, as one continuous stack.
+            if !state.move_project_todo_selection(1) && state.focus_todo_from_panes() {
+                state.global.queue_cursor_save();
+            }
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            if !state.move_project_todo_selection(-1) && state.focus_panes_from_project() {
+                // Off the top of the stack and onto the last agent row.
+                state.global.queue_cursor_save();
+            }
+        }
+        KeyCode::PageDown => {
+            state.page_project_todo_selection(1);
+        }
+        KeyCode::PageUp => {
+            state.page_project_todo_selection(-1);
+        }
+        KeyCode::Char('H') => state.toggle_todo_hide_completed(),
+        // Global keys stay available, same Ctrl-C guard as elsewhere
+        // (audit 2026-11-19 A3).
+        KeyCode::Char('c') if !ctrl => state.global.toggle_compact(),
+        KeyCode::Char('w') if !ctrl => {
+            state.global.toggle_show_windows();
+            state.rebuild_row_targets();
+            state.global.queue_cursor_save();
+        }
+        KeyCode::Char('?') => state.toggle_help_popup(),
+        KeyCode::Char('/') => state.open_search(),
+        _ => return false,
+    }
+    true
+}
+
 fn pane_nav_down(state: &mut AppState) {
     match state.focus_state.focus {
         Focus::Panes => {
@@ -511,13 +577,18 @@ fn pane_nav_down(state: &mut AppState) {
             }
             if state.move_pane_selection(1) {
                 state.global.queue_cursor_save();
+            } else if state.focus_project_from_panes() {
+                // Off the bottom of the agent list and into the
+                // project section — the top of the bottom stack.
+                state.global.queue_cursor_save();
             } else if state.focus_todo_from_panes() {
-                // Off the bottom of the agent list and into the visible
-                // TODO panel, as one continuous list.
+                // No project section (hidden, or this project has no
+                // checklist): the walk falls into the manual panel.
                 state.global.queue_cursor_save();
             }
         }
         Focus::Todos => {}
+        Focus::ProjectTodos => {}
     }
 }
 
@@ -544,6 +615,7 @@ fn pane_nav_up(state: &mut AppState) {
             }
         }
         Focus::Todos => {}
+        Focus::ProjectTodos => {}
     }
 }
 
@@ -728,6 +800,199 @@ mod tests {
         assert_eq!(state.focus_state.focus, Focus::Panes);
         assert!(!state.todos.visible, "the walk must not open the panel");
         assert_eq!(state.global.selected_pane_row, 2);
+    }
+
+    // ─── project TODO section navigation and toggling ────────────────
+
+    fn project_items(texts: &[&str]) -> Vec<crate::project_todo::ProjectTodoItem> {
+        texts
+            .iter()
+            .enumerate()
+            .map(|(line, text)| crate::project_todo::ProjectTodoItem {
+                text: (*text).into(),
+                done: false,
+                line,
+                raw: format!("- [ ] {text}"),
+            })
+            .collect()
+    }
+
+    fn state_with_project_section() -> AppState {
+        let mut state = state_with_three_panes();
+        state.project_todos.visible = true;
+        state.global.project_todos_visible = true;
+        state.project_todos.path = Some(std::path::PathBuf::from("/repo/todos.txt"));
+        state.project_todos.items = project_items(&["p1", "p2", "p3"]);
+        state
+    }
+
+    #[test]
+    fn j_at_last_agent_walks_into_the_project_section_without_the_manual_panel() {
+        let mut state = state_with_project_section();
+        state.global.selected_pane_row = 2;
+
+        handle_key_event(key(KeyCode::Char('j')), &mut state);
+
+        assert_eq!(state.focus_state.focus, Focus::ProjectTodos);
+        assert_eq!(state.project_todos.selected, 0);
+    }
+
+    #[test]
+    fn j_at_last_agent_walks_into_the_project_section_first_when_both_are_open() {
+        // The stack order is agents → project section → manual panel:
+        // with both visible, the walk enters the top of the stack.
+        let mut state = state_with_project_section();
+        state.todos.visible = true;
+        state.todos.items = todo_items(&["a"]);
+        state.global.selected_pane_row = 2;
+
+        handle_key_event(key(KeyCode::Char('j')), &mut state);
+
+        assert_eq!(state.focus_state.focus, Focus::ProjectTodos);
+        assert_eq!(state.project_todos.selected, 0);
+    }
+
+    #[test]
+    fn j_at_bottom_of_project_section_walks_into_the_manual_panel_below() {
+        let mut state = state_with_project_section();
+        state.todos.visible = true;
+        state.todos.items = todo_items(&["a", "b"]);
+        state.focus_state.focus = Focus::ProjectTodos;
+        state.project_todos.selected = 2; // the last item
+
+        handle_key_event(key(KeyCode::Char('j')), &mut state);
+
+        assert_eq!(
+            state.focus_state.focus,
+            Focus::Todos,
+            "the walk continues down into the bottom-pinned panel"
+        );
+        assert_eq!(
+            state.todos.selected, 0,
+            "entering from above lands on the first"
+        );
+    }
+
+    #[test]
+    fn j_at_bottom_of_manual_panel_stays_the_bottom_of_the_stack() {
+        let mut state = state_with_project_section();
+        state.todos.visible = true;
+        state.todos.items = todo_items(&["a"]);
+        state.focus_state.focus = Focus::Todos;
+        state.todos.selected = 0;
+
+        handle_key_event(key(KeyCode::Char('j')), &mut state);
+
+        assert_eq!(state.focus_state.focus, Focus::Todos);
+    }
+
+    #[test]
+    fn k_at_top_of_project_section_walks_up_onto_the_agents() {
+        let mut state = state_with_project_section();
+        state.todos.visible = true; // even open, it cannot steal this walk
+        state.todos.items = todo_items(&["a", "b"]);
+        state.focus_state.focus = Focus::ProjectTodos;
+        state.project_todos.selected = 0;
+
+        handle_key_event(key(KeyCode::Char('k')), &mut state);
+
+        assert_eq!(state.focus_state.focus, Focus::Panes);
+        assert_eq!(
+            state.global.selected_pane_row, 2,
+            "lands on the last agent row"
+        );
+    }
+
+    #[test]
+    fn k_at_top_of_manual_panel_walks_up_into_the_project_section() {
+        let mut state = state_with_project_section();
+        state.todos.visible = true;
+        state.todos.items = todo_items(&["a"]);
+        state.focus_state.focus = Focus::Todos;
+        state.todos.selected = 0;
+        state.project_todos.selected = 0;
+
+        handle_key_event(key(KeyCode::Char('k')), &mut state);
+
+        assert_eq!(state.focus_state.focus, Focus::ProjectTodos);
+        assert_eq!(
+            state.project_todos.selected, 2,
+            "entering from below lands on the last project item"
+        );
+    }
+
+    #[test]
+    fn t_in_panes_focus_toggles_the_project_section() {
+        let _tmux_down = crate::tmux::test_fail_tmux::install();
+        let mut state = state_with_project_section();
+        state.project_todos.visible = false;
+        state.global.project_todos_visible = false;
+
+        handle_key_event(key(KeyCode::Char('T')), &mut state);
+        assert!(state.project_todos.visible);
+        assert_eq!(state.focus_state.focus, Focus::ProjectTodos);
+
+        handle_key_event(key(KeyCode::Char('t')), &mut state);
+        assert!(!state.project_todos.visible);
+        assert_eq!(state.focus_state.focus, Focus::Panes);
+    }
+
+    #[test]
+    fn space_in_the_project_section_toggles_the_file_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("todos.txt");
+        std::fs::write(&file, "- [ ] p1\n- [ ] p2\n").unwrap();
+
+        let mut state = state_with_project_section();
+        state.project_todos.path = Some(file.clone());
+        state.project_todos.project_dir = Some(tmp.path().to_path_buf());
+        state
+            .project_todos
+            .items
+            .clone_from(&crate::project_todo::parse(
+                &std::fs::read_to_string(&file).unwrap(),
+            ));
+        state.focus_state.focus = Focus::ProjectTodos;
+        state.project_todos.selected = 1;
+
+        handle_key_event(key(KeyCode::Char(' ')), &mut state);
+
+        assert!(
+            std::fs::read_to_string(&file).unwrap().contains("- [x] p2"),
+            "the check lands in the project's file"
+        );
+        // `x` toggles back.
+        handle_key_event(key(KeyCode::Char('x')), &mut state);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("- [ ] p2"));
+    }
+
+    #[test]
+    fn project_section_owns_j_k_and_esc_releases() {
+        let mut state = state_with_project_section();
+        state.focus_state.focus = Focus::ProjectTodos;
+        state.project_todos.selected = 0;
+
+        handle_key_event(key(KeyCode::Char('j')), &mut state);
+        assert_eq!(state.project_todos.selected, 1);
+        assert_eq!(state.focus_state.focus, Focus::ProjectTodos);
+
+        handle_key_event(key(KeyCode::Esc), &mut state);
+        assert_eq!(state.focus_state.focus, Focus::Panes);
+        assert!(
+            state.project_todos.visible,
+            "Esc releases focus but keeps the section"
+        );
+    }
+
+    #[test]
+    fn h_in_the_project_section_flips_the_shared_hide_completed_flag() {
+        let _tmux_down = crate::tmux::test_fail_tmux::install();
+        let mut state = state_with_project_section();
+        state.focus_state.focus = Focus::ProjectTodos;
+
+        handle_key_event(key(KeyCode::Char('H')), &mut state);
+
+        assert!(state.global.todo_hide_completed);
     }
 
     #[test]

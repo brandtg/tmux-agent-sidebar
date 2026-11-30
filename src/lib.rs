@@ -13,6 +13,7 @@ pub mod park;
 pub(crate) mod paths;
 pub mod port;
 pub(crate) mod process;
+pub mod project_todo;
 pub mod session;
 pub mod state;
 pub(crate) mod subprocess;

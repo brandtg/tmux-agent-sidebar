@@ -121,6 +121,14 @@ pub struct GlobalState {
     /// session is visible from every other one. Seeded by
     /// `@sidebar_default_todo_visible` (default off).
     pub todo_visible: bool,
+    /// Whether the project TODO section (the focused repo's checklist
+    /// file stacked above the manual panel) is shown. Shared across open
+    /// sidebars via `@sidebar_project_todos_visible`, toggleable at
+    /// runtime with `T`, and seeded by
+    /// `@sidebar_default_project_todos_visible` (default on — the
+    /// section appears on its own once the focused project has a
+    /// checklist file; the option is the opt-out).
+    pub project_todos_visible: bool,
     /// Scope of the TODO panel's open/closed state (`@sidebar_todo_scope`).
     pub todo_scope: TodoScope,
     /// Grouping mode for the agents panel: repo roots (default) or tmux
@@ -223,6 +231,10 @@ impl GlobalState {
             // sync. `H` flips it at runtime.
             todo_hide_completed: false,
             todo_visible: false,
+            // On by default: unlike the manual panel, the section is
+            // opt-out — it only materializes when the focused project
+            // actually has a checklist file.
+            project_todos_visible: true,
             todo_scope: TodoScope::default(),
             group_by: GroupBy::default(),
             collapsed_groups: std::collections::HashSet::new(),
@@ -661,6 +673,39 @@ impl GlobalState {
         }
     }
 
+    /// Persist the project TODO section's shared visibility and
+    /// broadcast it, so every sidebar shows or hides the section alike.
+    /// No-op when the value is unchanged.
+    pub fn set_project_todos_visible(&mut self, visible: bool) {
+        if self.project_todos_visible == visible {
+            return;
+        }
+        self.project_todos_visible = visible;
+        if self.save_project_todos_visible() {
+            self.broadcast_change();
+        }
+    }
+
+    /// Save the shared project-section visibility to tmux. Returns
+    /// `true` when tmux accepted the write (and the caller should
+    /// broadcast). On a failed write the next sync reverts this sidebar
+    /// to the shared value, matching the other shared toggles.
+    pub fn save_project_todos_visible(&mut self) -> bool {
+        if tmux::run_tmux(&[
+            "set",
+            "-g",
+            tmux::SIDEBAR_PROJECT_TODOS_VISIBLE,
+            if self.project_todos_visible { "1" } else { "0" },
+        ])
+        .is_some()
+        {
+            self.stamp_shared_write();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Load all global state from tmux variables, including the shared
     /// cursor row. Startup-only: restores where the user last navigated.
     /// The runtime fold must use
@@ -728,6 +773,17 @@ impl GlobalState {
             .unwrap_or(false)
     }
 
+    /// Parse `@sidebar_default_project_todos_visible` into the landing
+    /// visibility for the project TODO section. Same accepted values as
+    /// [`Self::default_compact_view_from_options`], but unset means
+    /// `true`: the conf seeds it `on` and the section is on by default
+    /// (the B-63 rule — the parser fallback must match the seed).
+    pub fn default_project_todos_visible_from_options(opts: &HashMap<String, String>) -> bool {
+        opts.get(tmux::SIDEBAR_DEFAULT_PROJECT_TODOS_VISIBLE)
+            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1"))
+            .unwrap_or(true)
+    }
+
     /// Land on the configured defaults instead of restoring whatever a
     /// previous sidebar persisted.
     ///
@@ -752,6 +808,9 @@ impl GlobalState {
         }
         if self.todo_scope == TodoScope::Global && !opts.contains_key(tmux::SIDEBAR_TODO_VISIBLE) {
             self.todo_visible = Self::default_todo_visible_from_options(opts);
+        }
+        if !opts.contains_key(tmux::SIDEBAR_PROJECT_TODOS_VISIBLE) {
+            self.project_todos_visible = Self::default_project_todos_visible_from_options(opts);
         }
     }
 
@@ -824,6 +883,9 @@ impl GlobalState {
         }
         if let Some(visible_str) = opts.get(tmux::SIDEBAR_TODO_VISIBLE) {
             self.todo_visible = visible_str.trim() == "1";
+        }
+        if let Some(visible_str) = opts.get(tmux::SIDEBAR_PROJECT_TODOS_VISIBLE) {
+            self.project_todos_visible = visible_str.trim() == "1";
         }
         if let Some(group_by_str) = opts.get(tmux::SIDEBAR_GROUP_BY) {
             self.group_by = GroupBy::from_label(group_by_str);

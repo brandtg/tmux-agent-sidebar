@@ -37,6 +37,10 @@ pub(super) fn init_state(tmux_pane: String) -> AppState {
     // so a sidebar opened after the user opened the TODO panel in another
     // session lands with the panel already visible.
     state.sync_todo_visibility();
+    // The project TODO section is shared too (always-global): a sidebar
+    // opened after the user closed the section in another window lands
+    // with it closed.
+    state.sync_project_todos_visibility();
     // Populate session names synchronously before the refresh so
     // `/rename`-assigned labels show up on the very first frame —
     // `refresh` applies the map to every pane at the end of each pass.

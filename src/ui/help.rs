@@ -37,6 +37,16 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "project todos",
+        &[
+            ("j / k / ↑ / ↓", "Move selection"),
+            ("PgUp / PgDn", "Page the list"),
+            ("Space / x / Enter", "Check / uncheck in the file"),
+            ("H", "Show / hide completed"),
+            ("t / Esc", "Back to the list"),
+        ],
+    ),
+    (
         "todos",
         &[
             ("Enter / e / F2", "Edit the selected task"),
@@ -58,6 +68,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
         "global",
         &[
             ("t", "Open / close TODO panel"),
+            ("T", "Open / close project TODO section"),
             ("c", "Toggle compact view"),
             ("w", "List non-agent panes"),
             ("?", "Toggle this help"),
@@ -228,49 +239,49 @@ mod tests {
         state.toggle_help_popup();
         let output = render_help_text(&mut state, 44, 44);
         insta::assert_snapshot!(output, @"
-        ╭ shortcuts · esc to close ────────────────╮
+        ╭ shortcuts · esc to close · j/k scrolls ──╮
         │ list                                     │
-        │ j / k / ↑ / ↓    Move selection          │
-        │ g / G            Jump to top / bottom    │
-        │ PgUp / PgDn      Page the list           │
-        │ a                Next attention row      │
-        │ /                Search agents           │
-        │ [ / ]            Prev / next group       │
-        │ z                Collapse / expand group │
-        │                  (or click header)       │
-        │ Z                Collapse / expand all   │
-        │                  groups                  │
-        │ s                Repo / session grouping │
-        │ Enter / →        Jump to selected pane   │
-        │ n                Spawn agent (folder or  │
-        │                  worktree)               │
-        │ x                Remove spawn pane       │
-        │ f                Flag / unflag agent     │
-        │ r                Open repo menu          │
-        │ o                Agent overview grid     │
-        │                  (popup)                 │
+        │ j / k / ↑ / ↓      Move selection        │
+        │ g / G              Jump to top / bottom  │
+        │ PgUp / PgDn        Page the list         │
+        │ a                  Next attention row    │
+        │ /                  Search agents         │
+        │ [ / ]              Prev / next group     │
+        │ z                  Collapse / expand     │
+        │                    group (or click       │
+        │                    header)               │
+        │ Z                  Collapse / expand all │
+        │                    groups                │
+        │ s                  Repo / session        │
+        │                    grouping              │
+        │ Enter / →          Jump to selected pane │
+        │ n                  Spawn agent (folder   │
+        │                    or worktree)          │
+        │ x                  Remove spawn pane     │
+        │ f                  Flag / unflag agent   │
+        │ r                  Open repo menu        │
+        │ o                  Agent overview grid   │
+        │                    (popup)               │
+        │                                          │
+        │ project todos                            │
+        │ j / k / ↑ / ↓      Move selection        │
+        │ PgUp / PgDn        Page the list         │
+        │ Space / x / Enter  Check / uncheck in    │
+        │                    the file              │
+        │ H                  Show / hide completed │
+        │ t / Esc            Back to the list      │
         │                                          │
         │ todos                                    │
-        │ Enter / e / F2   Edit the selected task  │
-        │ Enter (editing)  Save, then next task    │
-        │ a                New task (insert mode)  │
-        │ Space            Complete / uncomplete   │
-        │ y                Copy the selected task  │
-        │ r                Launch resume command   │
-        │ Ctrl-↓ / Ctrl-j  Move task down          │
-        │ Ctrl-↑ / Ctrl-k  Move task up            │
-        │ d / x            Delete the selected task│
-        │ D                Clear completed         │
-        │ u / Ctrl-z       Undo delete/clear       │
-        │ H                Show / hide completed   │
-        │ Esc              Save / back to list     │
-        │                                          │
-        │ global                                   │
-        │ t                Open / close TODO panel │
-        │ c                Toggle compact view     │
-        │ w                List non-agent panes    │
-        │ ?                Toggle this help        │
-        │ q                Quit                    │
+        │ Enter / e / F2     Edit the selected task│
+        │ Enter (editing)    Save, then next task  │
+        │ a                  New task (insert mode)│
+        │ Space              Complete / uncomplete │
+        │ y                  Copy the selected task│
+        │ r                  Launch resume command │
+        │ Ctrl-↓ / Ctrl-j    Move task down        │
+        │ Ctrl-↑ / Ctrl-k    Move task up          │
+        │ d / x              Delete the selected   │
+        │                    task                  │
         ╰──────────────────────────────────────────╯
         ");
     }
@@ -321,16 +332,16 @@ mod tests {
         let last = render_help_text(&mut state, 44, 12);
         insta::assert_snapshot!(last, @"
         ╭ shortcuts · esc to close · j/k scrolls ──╮
-        │ u / Ctrl-z       Undo delete/clear       │
-        │ H                Show / hide completed   │
-        │ Esc              Save / back to list     │
         │                                          │
         │ global                                   │
-        │ t                Open / close TODO panel │
-        │ c                Toggle compact view     │
-        │ w                List non-agent panes    │
-        │ ?                Toggle this help        │
-        │ q                Quit                    │
+        │ t                  Open / close TODO     │
+        │                    panel                 │
+        │ T                  Open / close project  │
+        │                    TODO section          │
+        │ c                  Toggle compact view   │
+        │ w                  List non-agent panes  │
+        │ ?                  Toggle this help      │
+        │ q                  Quit                  │
         ╰──────────────────────────────────────────╯
         ");
     }
