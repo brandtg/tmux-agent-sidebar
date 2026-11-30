@@ -202,10 +202,21 @@ pub(super) fn panel_height(state: &AppState, area: Rect, agent_rows: usize) -> u
                 .unwrap_or_else(|| {
                     wrap_with_cursor(&edit.input, edit.cursor, text_width, width).len()
                 }),
-            None => match state.todos.cached_wrap(index, text_width) {
-                Some((lines, _)) => lines.len(),
-                None => wrap_flow(&state.todos.items[index].text, text_width, text_width).len(),
-            },
+            None => {
+                // Wrap off: every item is one line, truncated at render
+                // time. The live edit buffer still wraps — the cursor
+                // must stay on screen.
+                if !state.global.todo_wrap {
+                    1
+                } else {
+                    match state.todos.cached_wrap(index, text_width) {
+                        Some((lines, _)) => lines.len(),
+                        None => {
+                            wrap_flow(&state.todos.items[index].text, text_width, text_width).len()
+                        }
+                    }
+                }
+            }
         };
         rows += text_rows.max(1);
     }
@@ -243,6 +254,9 @@ pub(super) fn render_todo_panel(frame: &mut Frame, state: &mut AppState, area: R
 
     let width = area.width as usize;
     let hide_completed = state.global.todo_hide_completed;
+    // Shared text-wrap flag: `w` under TODO focus flips it. Off, each
+    // item renders as a single `…`-truncated line.
+    let wrap = state.global.todo_wrap;
     let visible = state.todos.visible_indices(hide_completed);
     let selected = state.todos.selected;
     // The selection chrome (and the auto-scroll) only read as focused
@@ -339,6 +353,9 @@ pub(super) fn render_todo_panel(frame: &mut Frame, state: &mut AppState, area: R
         // and again in the height sizing (audit 2026-11-16 J6).
         let (is_resume_row, cached) = if is_edited {
             (false, None)
+        } else if !wrap {
+            // Wrap off consults no cache: the row is a fresh truncation.
+            (crate::park::recognize_resume(&item.text).is_some(), None)
         } else {
             let cached = state.todos.cached_wrap(index, text_width);
             let is_resume = match &cached {
@@ -355,38 +372,43 @@ pub(super) fn render_todo_panel(frame: &mut Frame, state: &mut AppState, area: R
         } else {
             checkbox_style
         };
-        let wrapped: Vec<(String, Option<usize>)> = match (edit, cached) {
-            (Some(edit), _) => {
-                // Copy the edit's identity out first so the cache
-                // write-back can borrow `state.todos` (the `edit` borrow
-                // ends at the clone). Reuse the memo when the previous
-                // frame computed the same wrap; refill it only on a miss
-                // (audit 2026-11-25 L-UI-7).
-                let (index, cursor, input) = (edit.index, edit.cursor, edit.input.clone());
-                match state
-                    .todos
-                    .cached_edit_wrap(index, cursor, &input, text_width, width)
-                {
-                    Some(lines) => lines.to_vec(),
-                    None => {
-                        let lines = wrap_with_cursor(&input, cursor, text_width, width);
-                        state.todos.fill_edit_wrap_cache(
-                            index,
-                            cursor,
-                            &input,
-                            text_width,
-                            width,
-                            lines.clone(),
-                        );
-                        lines
-                    }
+        let wrapped: Vec<(String, Option<usize>)> = if let Some(edit) = edit {
+            // Copy the edit's identity out first so the cache
+            // write-back can borrow `state.todos` (the `edit` borrow
+            // ends at the clone). Reuse the memo when the previous
+            // frame computed the same wrap; refill it only on a miss
+            // (audit 2026-11-25 L-UI-7).
+            let (index, cursor, input) = (edit.index, edit.cursor, edit.input.clone());
+            match state
+                .todos
+                .cached_edit_wrap(index, cursor, &input, text_width, width)
+            {
+                Some(lines) => lines.to_vec(),
+                None => {
+                    let lines = wrap_with_cursor(&input, cursor, text_width, width);
+                    state.todos.fill_edit_wrap_cache(
+                        index,
+                        cursor,
+                        &input,
+                        text_width,
+                        width,
+                        lines.clone(),
+                    );
+                    lines
                 }
             }
-            (None, Some((lines, _))) => lines.iter().map(|line| (line.clone(), None)).collect(),
-            (None, None) => wrap_flow(&item.text, text_width, text_width)
-                .into_iter()
-                .map(|line| (line, None))
-                .collect(),
+        } else if !wrap {
+            // Wrap off: the whole item on one line, `…`-truncated to the
+            // checkbox column's width.
+            vec![(truncate_to_width(&item.text, text_width), None)]
+        } else {
+            match cached {
+                Some((lines, _)) => lines.iter().map(|line| (line.clone(), None)).collect(),
+                None => wrap_flow(&item.text, text_width, text_width)
+                    .into_iter()
+                    .map(|line| (line, None))
+                    .collect(),
+            }
         };
         let wrapped = if wrapped.is_empty() {
             vec![(String::new(), None)]
@@ -461,8 +483,12 @@ pub(super) fn render_todo_panel(frame: &mut Frame, state: &mut AppState, area: R
         ranges.push((index, first_line, lines.len() - 1));
     }
     // Refill the wrap memo for the next frame's height sizing (see the
-    // cached_wrap consults above).
-    state.todos.fill_wrap_cache(text_width, &visible);
+    // cached_wrap consults above). Wrap-off renders consult no cache, so
+    // the memo is left untouched — toggling back on finds its entries
+    // still valid (they are keyed by source text and width).
+    if wrap {
+        state.todos.fill_wrap_cache(text_width, &visible);
+    }
 
     // Inline add line. New items are appended here; edits happen in
     // place on the item's own rows. The row carries the wash across its
@@ -1522,6 +1548,59 @@ mod tests {
 
 
         copied
+        ");
+    }
+
+    #[test]
+    fn wrap_off_renders_each_item_on_one_truncated_line() {
+        // `w` under Todos focus flips the shared wrap flag: items that
+        // used to flow across rows collapse to a single `…`-truncated
+        // line, and the panel shrinks with them.
+        let mut state = todo_state();
+        state.global.todo_wrap = false;
+        let output = render_panel(&mut state, 40, 10);
+        insta::assert_snapshot!(output, @"
+        ─ □ todos · 2/3─────────────────────────
+        [ ] Buy milk
+        [ ] Read the tmux changelog and try the…
+        [✓] Send the invoice
+        ");
+
+        // The flag is one shared setting: flipping it back on restores
+        // the wrapped rows.
+        state.global.todo_wrap = true;
+        let output = render_panel(&mut state, 40, 10);
+        insta::assert_snapshot!(output, @"
+        ─ □ todos · 2/3─────────────────────────
+        [ ] Buy milk
+        [ ] Read the tmux changelog and try the
+            new paste behaviour
+        [✓] Send the invoice
+        ");
+    }
+
+    #[test]
+    fn wrap_off_keeps_the_editor_wrapping() {
+        // The live edit buffer still wraps while wrap is off: the cursor
+        // must stay on screen, so only stored item text truncates. The
+        // edit grows item 2's buffer past the panel width and it flows
+        // — the same rows it wrapped to before the toggle existed.
+        let mut state = todo_state();
+        state.global.todo_wrap = false;
+        state.global.todo_hide_completed = false;
+        state.todos.selected = 2;
+        state.begin_todo_edit();
+        for c in " and then some more words to overflow".chars() {
+            state.todo_input_push_char(c);
+        }
+        let output = render_panel(&mut state, 40, 10);
+        insta::assert_snapshot!(output, @"
+        ─ □ todos · 2/3─────────────────────────
+        [ ] Buy milk
+        [ ] Read the tmux changelog and try the
+            new paste behaviour and then some
+            more words to overflow█
+        [✓] Send the invoice
         ");
     }
 }

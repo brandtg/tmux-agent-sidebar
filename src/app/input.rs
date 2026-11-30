@@ -154,9 +154,9 @@ pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
     // Ctrl-↑/↓ (and Ctrl-j/Ctrl-k) reorder the selected item within the
     // open block, Enter edits the selected task, Space toggles its
     // checkbox, a adds, x/d delete, D clears completed, H flips
-    // hide-completed. Global keys it does not claim (q, c, w, ?, /) still
-    // work. The add line, when open, owns printable keys; an open edit
-    // owns them on the item's own rows.
+    // hide-completed, and w flips text wrap. Global keys it does not
+    // claim (q, c, ?, /) still work. The add line, when open, owns
+    // printable keys; an open edit owns them on the item's own rows.
     if state.focus_state.focus == Focus::Todos {
         return handle_todo_key(key, state);
     }
@@ -503,16 +503,13 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
         KeyCode::Char('x') | KeyCode::Char('d') => state.delete_todo_selected(),
         KeyCode::Char('D') => state.clear_completed_todos(),
         KeyCode::Char('H') => state.toggle_todo_hide_completed(),
+        // `w` is the wrap toggle while a TODO panel owns the keyboard:
+        // one-line truncated rows instead of word-wrapped ones. The
+        // global show-windows toggle stays on the agent list's `w`.
+        KeyCode::Char('w') if !ctrl => state.global.toggle_todo_wrap(),
         // Global keys stay available while the panel has focus. Same
         // Ctrl-C guard as the Panes-focus toggles (audit 2026-11-19 A3).
         KeyCode::Char('c') if !ctrl => state.global.toggle_compact(),
-        KeyCode::Char('w') if !ctrl => {
-            state.global.toggle_show_windows();
-            // Rebuild re-anchors the reshaped list; the shared cursor
-            // must follow (audit 2026-11-21 F-9).
-            state.rebuild_row_targets();
-            state.global.queue_cursor_save();
-        }
         KeyCode::Char('?') => state.toggle_help_popup(),
         KeyCode::Char('/') => state.open_search(),
         _ => return false,
@@ -526,8 +523,9 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
 /// navigates and toggles (Space / x / Enter flip the marker in the
 /// file), but offers no add, edit, reorder, or delete — the file is
 /// the editing surface, elsewhere. `H` flips the same shared
-/// hide-completed flag the manual panel uses. Global keys it does not
-/// claim (q, c, w, ?, /) still work.
+/// hide-completed flag the manual panel uses and `w` flips the same
+/// shared text-wrap flag. Global keys it does not claim (q, c, ?, /)
+/// still work.
 fn handle_project_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
@@ -560,11 +558,9 @@ fn handle_project_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
         // Global keys stay available, same Ctrl-C guard as elsewhere
         // (audit 2026-11-19 A3).
         KeyCode::Char('c') if !ctrl => state.global.toggle_compact(),
-        KeyCode::Char('w') if !ctrl => {
-            state.global.toggle_show_windows();
-            state.rebuild_row_targets();
-            state.global.queue_cursor_save();
-        }
+        // Same wrap toggle as the manual panel — one shared flag, so
+        // both TODO views truncate or wrap alike.
+        KeyCode::Char('w') if !ctrl => state.global.toggle_todo_wrap(),
         KeyCode::Char('?') => state.toggle_help_popup(),
         KeyCode::Char('/') => state.open_search(),
         _ => return false,
@@ -999,6 +995,46 @@ mod tests {
         handle_key_event(key(KeyCode::Char('H')), &mut state);
 
         assert!(state.global.todo_hide_completed);
+    }
+
+    #[test]
+    fn w_in_the_todo_panel_flips_the_shared_wrap_flag() {
+        let _tmux_down = crate::tmux::test_fail_tmux::install();
+        let mut state = state_with_three_panes();
+        state.todos.visible = true;
+        state.todos.items = todo_items(&["a", "b"]);
+        state.focus_state.focus = Focus::Todos;
+        assert!(state.global.todo_wrap, "wrap is the default");
+
+        handle_key_event(key(KeyCode::Char('w')), &mut state);
+        assert!(!state.global.todo_wrap, "w truncates the rows");
+
+        handle_key_event(key(KeyCode::Char('w')), &mut state);
+        assert!(state.global.todo_wrap, "w wraps them again");
+    }
+
+    #[test]
+    fn w_in_the_project_section_flips_the_shared_wrap_flag() {
+        let _tmux_down = crate::tmux::test_fail_tmux::install();
+        let mut state = state_with_project_section();
+        state.focus_state.focus = Focus::ProjectTodos;
+
+        handle_key_event(key(KeyCode::Char('w')), &mut state);
+
+        assert!(!state.global.todo_wrap);
+    }
+
+    #[test]
+    fn w_from_panes_focus_still_toggles_windows() {
+        // The wrap toggle owns `w` only while a TODO panel has focus;
+        // from the agent list it keeps the other-windows meaning.
+        let mut state = state_with_three_panes();
+        assert!(!state.global.show_windows);
+
+        handle_key_event(key(KeyCode::Char('w')), &mut state);
+
+        assert!(state.global.show_windows);
+        assert!(state.global.todo_wrap, "wrap untouched");
     }
 
     #[test]

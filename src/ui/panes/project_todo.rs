@@ -61,14 +61,19 @@ pub(super) fn panel_height(
         rows += 1;
     }
     for &index in &visible {
-        let text_rows = match state.project_todos.cached_wrap(index, text_width) {
-            Some(lines) => lines.len(),
-            None => wrap_flow(
-                &state.project_todos.items[index].text,
-                text_width,
-                text_width,
-            )
-            .len(),
+        // Wrap off: every item is one line, truncated at render time.
+        let text_rows = if !state.global.todo_wrap {
+            1
+        } else {
+            match state.project_todos.cached_wrap(index, text_width) {
+                Some(lines) => lines.len(),
+                None => wrap_flow(
+                    &state.project_todos.items[index].text,
+                    text_width,
+                    text_width,
+                )
+                .len(),
+            }
         };
         rows += text_rows.max(1);
     }
@@ -101,6 +106,8 @@ pub(super) fn render_project_todo_panel(frame: &mut Frame, state: &mut AppState,
 
     let width = area.width as usize;
     let hide_completed = state.global.todo_hide_completed;
+    // Shared text-wrap flag — the same `w` toggle the manual panel uses.
+    let wrap = state.global.todo_wrap;
     let visible = state.project_todos.visible_indices(hide_completed);
     let selected = state.project_todos.selected;
     let panel_focused =
@@ -153,9 +160,14 @@ pub(super) fn render_project_todo_panel(frame: &mut Frame, state: &mut AppState,
         } else {
             checkbox_style
         };
-        let wrapped: Vec<String> = match state.project_todos.cached_wrap(index, text_width) {
-            Some(cached) => cached.to_vec(),
-            None => wrap_flow(&item.text, text_width, text_width),
+        let wrapped: Vec<String> = if !wrap {
+            // Wrap off: the whole item on one line, `…`-truncated.
+            vec![truncate_to_width(&item.text, text_width)]
+        } else {
+            match state.project_todos.cached_wrap(index, text_width) {
+                Some(cached) => cached.to_vec(),
+                None => wrap_flow(&item.text, text_width, text_width),
+            }
         };
         let wrapped = if wrapped.is_empty() {
             vec![String::new()]
@@ -184,7 +196,11 @@ pub(super) fn render_project_todo_panel(frame: &mut Frame, state: &mut AppState,
         }
         ranges.push((index, first_line, lines.len() - 1));
     }
-    state.project_todos.fill_wrap_cache(text_width, &visible);
+    // Same memo discipline as the manual panel: untouched while wrap is
+    // off, so toggling back on finds its entries still valid.
+    if wrap {
+        state.project_todos.fill_wrap_cache(text_width, &visible);
+    }
 
     // The items viewport is everything below the pinned header row.
     let items_area = Rect {
@@ -427,6 +443,37 @@ mod tests {
             with_todo <= without_todo,
             "the manual panel's share comes off the project's spare"
         );
+    }
+
+    #[test]
+    fn wrap_off_renders_each_item_on_one_truncated_line() {
+        // The project section shares the manual panel's wrap flag: `w`
+        // under either focus truncates both. A long checklist line that
+        // used to flow onto continuation rows collapses to one `…` line.
+        let mut state = project_state();
+        state.global.todo_hide_completed = true; // only the long item shows
+        state.project_todos.items = vec![
+            item(
+                "wire the exporter and then keep describing the work at length",
+                false,
+                1,
+            ),
+            item("ship it", true, 2),
+        ];
+        let wrapped = render_panel(&mut state, 30, 4);
+        insta::assert_snapshot!(wrapped, @"
+        ─ □ todos.md · 1/2────────────
+        [ ] wire the exporter and     
+            then keep describing the  
+            work at length
+        ");
+
+        state.global.todo_wrap = false;
+        let truncated = render_panel(&mut state, 30, 3);
+        insta::assert_snapshot!(truncated, @"
+        ─ □ todos.md · 1/2────────────
+        [ ] wire the exporter and the…
+        ");
     }
 
     #[test]

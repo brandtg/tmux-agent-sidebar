@@ -262,6 +262,16 @@ pub const SIDEBAR_TODO_VISIBLE: &str = "@sidebar_todo_visible";
 /// `off`). Read once at startup; the live value wins once any sidebar
 /// has toggled the panel.
 pub const SIDEBAR_DEFAULT_TODO_VISIBLE: &str = "@sidebar_default_todo_visible";
+/// Live "wrap TODO item text" flag (`1`/`0`, default `1`). Written
+/// whenever a sidebar toggles the setting with `w` while a TODO panel has
+/// focus so every open sidebar wraps or truncates alike. `off` renders
+/// each item on a single line, truncated with `…`. Seeded by
+/// [`SIDEBAR_DEFAULT_TODO_WRAP`] on a fresh tmux server.
+pub const SIDEBAR_TODO_WRAP: &str = "@sidebar_todo_wrap";
+/// Landing value for [`SIDEBAR_TODO_WRAP`] (`on` / `off`, default `on`).
+/// Read once at startup; the live value wins once any sidebar has
+/// toggled.
+pub const SIDEBAR_DEFAULT_TODO_WRAP: &str = "@sidebar_default_todo_wrap";
 /// Scope of the manual TODO panel (`global` / `local`, default `global`).
 /// `global` shares the panel's open/closed state across every sidebar
 /// instance via [`SIDEBAR_TODO_VISIBLE`]; `local` keeps it per instance
