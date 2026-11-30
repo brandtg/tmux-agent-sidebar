@@ -196,6 +196,14 @@ pub fn run(
             state
                 .todos
                 .refresh_if_changed(state.global.todo_hide_completed);
+            // The project TODO section follows the focused pane's repo:
+            // re-discover when focus moves between projects, otherwise
+            // one `stat` per tick catches agent/editor writes.
+            let project_dir = state.resolve_project_dir();
+            state
+                .project_todos
+                .refresh(project_dir, state.global.todo_hide_completed);
+            state.sync_project_todos_visibility();
             // The TODO file converges every tick; the panel's shared
             // visibility now rides the same unconditional pass instead of
             // waiting for a reload-branch tick (audit 2026-11-21 F-8).
@@ -490,6 +498,7 @@ pub fn run(
                 // panel's shared visibility may have changed too (another
                 // sidebar opened or closed it), so adopt that first.
                 state.sync_todo_visibility();
+                state.sync_project_todos_visibility();
                 state
                     .todos
                     .clamp_selection(state.global.todo_hide_completed);
@@ -560,6 +569,7 @@ pub fn run(
                     state.rebuild_row_targets();
                     state.global.flush_pending_repo_filter_reset();
                     state.sync_todo_visibility();
+                    state.sync_project_todos_visibility();
                     state
                         .todos
                         .clamp_selection(state.global.todo_hide_completed);

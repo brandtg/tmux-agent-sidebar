@@ -1,6 +1,7 @@
 mod chyron;
 mod click_targets;
 mod popups;
+mod project_todo;
 mod row;
 mod row_collector;
 mod todo;
@@ -54,14 +55,29 @@ fn anchor_below(area: Rect, anchor_y: u16, desired_width: u16, desired_height: u
 struct PaneLayout {
     header_area: Rect,
     list_area: Rect,
-    /// Bottom TODO panel; zero-height while hidden.
+    /// Bottom TODO panel, pinned to the very bottom of the sidebar;
+    /// zero-height while hidden. Its position is the stable anchor of
+    /// the stacked pair.
     todo_area: Rect,
+    /// Project TODO section, stacked directly above the manual panel;
+    /// zero-height while hidden or when the project has no checklist.
+    project_todo_area: Rect,
 }
 
 impl PaneLayout {
-    fn compute_with_todo(area: Rect, todo_height: u16) -> Self {
-        // Never let the panel crowd out the header row.
+    /// Stack the bottom panels under the fixed header row: the manual
+    /// TODO panel is pinned to the very bottom so its position never
+    /// jumps when focus moves between projects (the project section's
+    /// height is the volatile one — it appears, disappears, and
+    /// resizes with the focused repo's file), and the project section
+    /// stacks on top of it.
+    fn compute(area: Rect, todo_height: u16, project_height: u16) -> Self {
+        // Never let the panels crowd out the header row. The manual
+        // panel claims its budget first; the project section takes
+        // what remains.
         let todo_height = todo_height.min(area.height.saturating_sub(1));
+        let project_height =
+            project_height.min(area.height.saturating_sub(1).saturating_sub(todo_height));
         // One header row: the toolbar, or the chyron while it overlays
         // the toolbar. The row is always reserved so neither state
         // shifts the list.
@@ -78,7 +94,8 @@ impl PaneLayout {
             height: area
                 .height
                 .saturating_sub(header_area.height)
-                .saturating_sub(todo_height),
+                .saturating_sub(todo_height)
+                .saturating_sub(project_height),
         };
         let todo_area = Rect {
             x: area.x,
@@ -86,10 +103,17 @@ impl PaneLayout {
             width: area.width,
             height: todo_height,
         };
+        let project_todo_area = Rect {
+            x: area.x,
+            y: todo_area.y.saturating_sub(project_height),
+            width: area.width,
+            height: project_height,
+        };
         Self {
             header_area,
             list_area,
             todo_area,
+            project_todo_area,
         }
     }
 }
@@ -834,8 +858,10 @@ pub fn draw_agents(frame: &mut Frame, state: &mut AppState, area: Rect) {
         pending_window_header,
     } = row_collector::collect(state, area.width);
     let todo_height = todo::panel_height(state, area, lines.len());
-    let layout = PaneLayout::compute_with_todo(area, todo_height);
+    let project_height = project_todo::panel_height(state, area, lines.len(), todo_height);
+    let layout = PaneLayout::compute(area, todo_height, project_height);
     state.layout.todo_area = layout.todo_area;
+    state.layout.project_todo_area = layout.project_todo_area;
     state.layout.toolbar_row = layout.header_area.y;
     render_header_into(frame, state, layout.header_area);
 
@@ -853,6 +879,7 @@ pub fn draw_agents(frame: &mut Frame, state: &mut AppState, area: Rect) {
     render_pane_rows(frame, lines, scroll_offset, layout.list_area);
 
     todo::render_todo_panel(frame, state, layout.todo_area);
+    project_todo::render_project_todo_panel(frame, state, layout.project_todo_area);
 
     render_flash_banner_into(frame, state, area);
     popups::render_if_open(frame, state, area);
@@ -870,7 +897,7 @@ mod tests {
             width: 40,
             height: 20,
         };
-        let layout = PaneLayout::compute_with_todo(area, 0);
+        let layout = PaneLayout::compute(area, 0, 0);
         assert_eq!(layout.header_area.x, 0);
         assert_eq!(layout.header_area.y, 0);
         assert_eq!(layout.header_area.width, 40);
@@ -889,7 +916,7 @@ mod tests {
             width: 40,
             height: 1,
         };
-        let layout = PaneLayout::compute_with_todo(area, 0);
+        let layout = PaneLayout::compute(area, 0, 0);
         assert_eq!(layout.header_area.height, 1);
         assert_eq!(layout.list_area.height, 0);
     }
@@ -902,7 +929,7 @@ mod tests {
             width: 40,
             height: 0,
         };
-        let layout = PaneLayout::compute_with_todo(area, 0);
+        let layout = PaneLayout::compute(area, 0, 0);
         assert_eq!(layout.header_area.height, 0);
         assert_eq!(layout.list_area.height, 0);
     }
@@ -915,11 +942,49 @@ mod tests {
             width: 40,
             height: 20,
         };
-        let layout = PaneLayout::compute_with_todo(area, 6);
+        let layout = PaneLayout::compute(area, 6, 0);
         assert_eq!(layout.list_area.y, 1);
         assert_eq!(layout.list_area.height, 13);
         assert_eq!(layout.todo_area.y, 14);
         assert_eq!(layout.todo_area.height, 6);
+    }
+
+    #[test]
+    fn pane_layout_stacks_project_section_above_the_todo_panel() {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 20,
+        };
+        let layout = PaneLayout::compute(area, 6, 4);
+        assert_eq!(layout.list_area.height, 9, "header + 6 + 4 off 20");
+        assert_eq!(layout.todo_area.y, 14, "manual panel pinned to the bottom");
+        assert_eq!(layout.todo_area.height, 6);
+        assert_eq!(
+            layout.project_todo_area.y, 10,
+            "project section stacks above"
+        );
+        assert_eq!(layout.project_todo_area.height, 4);
+    }
+
+    #[test]
+    fn pane_layout_gives_the_todo_panel_priority_on_short_areas() {
+        // The budget is shared under the header: the manual panel keeps
+        // its rows first, the project section takes what remains, and
+        // the list collapses before either panel is squeezed out.
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 5,
+        };
+        let layout = PaneLayout::compute(area, 10, 10);
+        assert_eq!(layout.header_area.height, 1);
+        assert_eq!(layout.todo_area.height, 4);
+        assert_eq!(layout.todo_area.y, 1);
+        assert_eq!(layout.project_todo_area.height, 0);
+        assert_eq!(layout.list_area.height, 0);
     }
 
     #[test]
@@ -932,7 +997,7 @@ mod tests {
             width: 40,
             height: 5,
         };
-        let layout = PaneLayout::compute_with_todo(area, 10);
+        let layout = PaneLayout::compute(area, 10, 0);
         assert_eq!(layout.header_area.height, 1);
         assert_eq!(layout.todo_area.height, 4);
         assert_eq!(layout.list_area.height, 0);
@@ -946,7 +1011,7 @@ mod tests {
             width: 30,
             height: 15,
         };
-        let layout = PaneLayout::compute_with_todo(area, 0);
+        let layout = PaneLayout::compute(area, 0, 0);
         assert_eq!(layout.header_area.x, 5);
         assert_eq!(layout.header_area.y, 10);
         assert_eq!(layout.list_area.x, 5);

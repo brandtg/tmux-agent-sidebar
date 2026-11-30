@@ -26,6 +26,7 @@ description: Every shortcut in the sidebar, the worktree spawn modal, and the cl
 | `c`            | Toggle compact view (one line per agent)                      |
 | `w`            | Toggle listing non-agent panes (long-running tasks)           |
 | `t`            | Open the TODO panel; focus it when open, close it when focused |
+| `T`            | Open / close the project TODO section (focused project's checklist file) |
 | `f`            | Flag / unflag the selected agent (orange inbox-pin marker)    |
 | `?`            | Show keyboard reference popup                                 |
 | `Esc`          | Return focus or close the popup                               |
@@ -206,6 +207,42 @@ Clicking an item's checkbox toggles it; clicking its text selects it, and
 clicking the selected item again opens the editor; clicking the open
 new-task line re-opens insert mode. The panel advertises nothing else —
 `?` (the shortcut overlay) documents the full flow.
+
+## Project TODO section
+
+When the project the focused pane works in keeps a checklist file at its
+repo root — `todos.txt`, `todo.txt`, `todo.md`, `todos.md`, `task.txt`,
+`tasks.txt`, `task.md`, `tasks.md` (case-insensitive) — the sidebar renders its
+checkbox lines as a flat list in a section stacked above the manual
+TODO panel, behind a `─ □ todos.md · 2/5 ─` divider. The section is on by default
+(`@sidebar_default_project_todos_visible`, toggle live with `T`); it only
+appears when the focused project actually has a file. Formats covered:
+bare `[ ] text` and Markdown task bullets `- [ ]` / `* [ ]` / `+ [ ]` and
+`1. [ ]` numbered items, any indentation — nesting is flattened, headings
+and prose lines are skipped.
+
+Toggling an item edits the project's file in place: only the characters
+between the checkbox brackets change (`[ ]` ⇄ `[x]`, a done `[✓]`/`[X]`
+normalizes to `[ ]`), so bullets, indentation, CRLF endings, and every
+other line survive untouched. Writes are atomic (temp file + rename, the
+file's mode preserved). When something else edited the file between the
+render and the click, the write refuses and the list reloads instead of
+guessing. Edits agents make to the file show up in the panel within about
+a second.
+
+| Key                    | Action                                              |
+| ---------------------- | --------------------------------------------------- |
+| `T`                    | Toggle the section (shared across open sidebars)    |
+| `j` / `Down`           | Move to the next visible item; off the bottom, into the manual TODO panel (when open) |
+| `k` / `Up`             | Move up; off the top (the top of the stack), onto the last agent row |
+| `PageUp` / `PageDown`  | Page the item list                                  |
+| `Space` / `x` / `Enter`| Check / uncheck the selected item in the file       |
+| `H`                    | Collapse / expand completed items (shared with the manual panel) |
+| `t` / `Esc`            | Return focus to the agent list (keeps the section)  |
+
+Clicking a checkbox column toggles the file line; clicking the text
+selects. The section has no add, edit, reorder, or delete — the file
+itself is the editing surface.
 
 ## Worktree
 

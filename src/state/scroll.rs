@@ -38,6 +38,8 @@ pub struct ScrollStates {
     pub panes: ScrollState,
     /// Line-based scroll offset for the manual TODO panel.
     pub todos: ScrollState,
+    /// Line-based scroll offset for the project TODO section.
+    pub project_todos: ScrollState,
 }
 
 impl super::AppState {

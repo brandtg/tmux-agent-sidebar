@@ -1014,3 +1014,70 @@ fn snapshot_remove_confirm_worktree_spawn_keeps_three_options() {
           ╰──────────────────────────╯
     ");
 }
+
+#[test]
+fn snapshot_manual_and_project_todos_stack_with_divider() {
+    // The whole point of the feature: the managed list on top, the
+    // project's checklist file below it, each behind its own `─` rule,
+    // pinned to the bottom under the agent list.
+    let mut pane = make_pane(AgentType::Claude, PaneStatus::Idle);
+    pane.pane_id = "%1".into();
+    let mut state = make_state(vec![SessionInfo {
+        session_name: "main".into(),
+        windows: vec![WindowInfo {
+            window_id: "@1".into(),
+            window_name: "project".into(),
+            window_active: true,
+            auto_rename: false,
+            panes: vec![pane.clone()],
+        }],
+    }]);
+    state.repo_groups = vec![make_repo_group("project", vec![pane])];
+    state.focus_state.sidebar_focused = true;
+    state.focus_state.focus = Focus::Panes;
+    state.rebuild_row_targets();
+
+    use tmux_agent_sidebar::project_todo::ProjectTodoItem;
+    use tmux_agent_sidebar::todo::TodoItem;
+    state.todos.visible = true;
+    state.todos.items = vec![
+        TodoItem {
+            text: "buy milk".into(),
+            done: false,
+        },
+        TodoItem {
+            text: "shipped".into(),
+            done: true,
+        },
+    ];
+    state.global.project_todos_visible = true;
+    state.project_todos.visible = true;
+    state.project_todos.path = Some(std::path::PathBuf::from("/home/user/project/todos.md"));
+    state.project_todos.items = vec![
+        ProjectTodoItem {
+            text: "wire exporter".into(),
+            done: false,
+            line: 1,
+            raw: "- [ ] wire exporter".into(),
+        },
+        ProjectTodoItem {
+            text: "done item".into(),
+            done: true,
+            line: 2,
+            raw: "- [x] done item".into(),
+        },
+    ];
+
+    insta::assert_snapshot!(render_to_string(&mut state, 28, 14), @"
+    ☰                        ⓘ ▾
+    ▾ project
+    ┃ ○ claude
+        Waiting for prompt…
+    ─ □ todos.md · 1/2──────────
+    [ ] wire exporter
+    [✓] done item
+    ─ □ todos · 1/2─────────────
+    [ ] buy milk
+    [✓] shipped
+    ");
+}

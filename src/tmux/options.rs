@@ -267,6 +267,19 @@ pub const SIDEBAR_DEFAULT_TODO_VISIBLE: &str = "@sidebar_default_todo_visible";
 /// instance via [`SIDEBAR_TODO_VISIBLE`]; `local` keeps it per instance
 /// (the item list itself is always shared through the backing file).
 pub const SIDEBAR_TODO_SCOPE: &str = "@sidebar_todo_scope";
+/// Live "project TODO section open" flag (`1`/`0`, default `1`). Written
+/// whenever a sidebar toggles the section with `T` so every open sidebar
+/// shows or hides it alike. The section renders the focused project's
+/// checklist file (`todos.txt` / `TODO.md` at the repo root) stacked
+/// above the manual TODO panel and toggles items by editing the file in place.
+/// Seeded by [`SIDEBAR_DEFAULT_PROJECT_TODOS_VISIBLE`] on a fresh tmux
+/// server; the section is opt-out — it only appears when the focused
+/// project actually has a checklist file.
+pub const SIDEBAR_PROJECT_TODOS_VISIBLE: &str = "@sidebar_project_todos_visible";
+/// Landing value for [`SIDEBAR_PROJECT_TODOS_VISIBLE`] (`on` / `off`,
+/// default `on`). Read once at startup; the live value wins once any
+/// sidebar has toggled the section.
+pub const SIDEBAR_DEFAULT_PROJECT_TODOS_VISIBLE: &str = "@sidebar_default_project_todos_visible";
 /// Windows narrower than this many columns open the sidebar as a tmux
 /// popup instead of a split pane (mobile viewports). `0` disables the
 /// popup path entirely. Read by the `toggle` subcommand.

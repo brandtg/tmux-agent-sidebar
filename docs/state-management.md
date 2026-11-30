@@ -66,6 +66,7 @@ cursor and reconciles it on the resulting focus event, in its own process.
 | `todo_visible` | `@sidebar_todo_visible` | User input (`t` key, Global scope) | Whether the TODO panel is open; shared across sidebars in Global scope. Landing default `@sidebar_default_todo_visible` (default `off`) seeds it only while no live value exists |
 | `todo_hide_completed` | `@sidebar_todo_hide_completed` | User input (`H` key) | Whether completed TODO items are collapsed; shared across sidebars. Landing default `@sidebar_default_todo_hide_completed` — the bundled conf seeds it `on`, so a fresh install starts with the section collapsed |
 | `todo_scope` | `@sidebar_todo_scope` | tmux.conf (seed) | Whether the panel's open/closed state is shared (`global`) or per sidebar (`local`); the item list is always shared. Config-time only |
+| `project_todos_visible` | `@sidebar_project_todos_visible` | User input (`T` key) | Whether the project TODO section (the focused project's checklist file stacked above the manual panel) is shown; shared across sidebars. Landing default `@sidebar_default_project_todos_visible` — the bundled conf seeds it `on` (opt-out; the section only materializes when the focused project has a checklist file) |
 | `session_windows` | `@sidebar_session_windows` | tmux.conf (read on every sync) | Session-mode window level: when grouped by session, each window's rows render under an `index:name` header (the `Session > Window > agent|process` hierarchy) that takes a lightened tint of the accent while one of the window's panes is focused. Config-time only — there is no runtime toggle. Default off |
 | `worktree_windows` | `@sidebar_worktree_windows` | tmux.conf (read on every sync) | Repo-mode window level: when grouped by repo, each window's rows render under an `index:name` header (the `Repo > Window > agent|process` hierarchy) that takes a lightened tint of the accent while one of the window's panes is focused. Config-time only — there is no runtime toggle. Default off |
 | `worktree_titles` | `@sidebar_worktree_titles` | tmux.conf (read on every sync) | Worktree row titles: an agent row whose session has no user-given name is titled by the linked worktree it works in (`@pane_worktree_name`) instead of the agent's auto-derived name, and the branch line drops the repeated worktree name. Config-time only — there is no runtime toggle. Default off |
@@ -139,6 +140,7 @@ Per-pane file-based state:
 | File | Update Trigger | Read Frequency | Description |
 |------|---------------|----------------|-------------|
 | `$XDG_RUNTIME_DIR/tmux-agent-activity_{pane_id}.log` (fallback `/tmp`) | Each ActivityLog event | Every 1s | Tool usage log (`epoch-seconds\|tool\|label`; legacy `HH:MM\|tool\|label` lines still parse, with their date treated as unknown and sorted oldest), capped at 200 lines (rewritten in place once it passes 210) |
+| Project checklist file (first of `todos.txt`, `todo.txt`, `todo.md`, `todos.md`, `task.txt`, `tasks.txt`, `task.md`, `tasks.md`, case-insensitive, at the focused project's repo root) | The project's own tools (agents, editors) write it; the sidebar writes only the characters between a toggled line's `[ ]`/`[x]` brackets, atomically (temp + rename, file mode preserved) after re-verifying the line is unchanged | `stat` every 1s (reload when mtime+size moved); re-discovered when the focused project changes | The flat checklist rendered in the section stacked above the manual TODO panel (see `ProjectTodoState`) |
 
 ### Local State (single sidebar process only)
 
@@ -148,10 +150,11 @@ Per-pane file-based state:
 | `focus_state.focused_pane_id` | Every 1s, plus immediately on user-initiated pane jumps | Currently focused agent pane |
 | `focus_state.proxy_focused_pane_id` | Every 1s, cleared immediately on user-initiated pane jumps | Agent pane standing in for the cursor while it sits on a non-agent pane whose row is hidden: the first agent sharing the cursor's window. Applied by the render layer only while the `w` toggle keeps window rows hidden |
 | `focus_state.sidebar_focused` | Every 1s | Whether sidebar pane itself has focus |
-| `focus_state.focus` | On user input | UI focus: `Panes` / `Todos`; input also triggers an immediate redraw so focus changes appear without waiting for the next poll tick. `Todos` survives a sidebar blur/refocus — coming back restores the keyboard context the user left, the same philosophy as the preserved cursor; the release path is the panel closing (locally or via a shared-visibility adoption), which hands focus back to `Panes` |
+| `focus_state.focus` | On user input | UI focus: `Panes` / `Todos` / `ProjectTodos`; input also triggers an immediate redraw so focus changes appear without waiting for the next poll tick. `Todos` survives a sidebar blur/refocus — coming back restores the keyboard context the user left, the same philosophy as the preserved cursor; the release path is the panel closing (locally or via a shared-visibility adoption), which hands focus back to `Panes`. `ProjectTodos` is the project checklist section stacked above the manual panel; the j/k walk moves `Panes → ProjectTodos → Todos` as one continuous list (the manual panel is pinned to the very bottom so its position never jumps when focus changes projects) |
 | `focus_state.prev_focused_pane_id` | Every 1s | Previous focused pane ID (for detecting focus changes) |
 | `now` | Every 1s | Current Unix epoch |
 | `scrolls.panes` | On user input / render | Agent list scroll position |
+| `project_todos` | Every 1s (stamp poll); focus moves and toggles re-load | `ProjectTodoState`: the focused project's checklist items (with file line numbers), discovered path, stamp, selection, error, and wrap memo. Written back into the project's file on toggle (guarded: the line must be unchanged since the parse). Follows `resolve_project_dir`: focused pane's repo group, then its window row, then the proxy focus, then the cursor's group |
 | `search` | On user input | Per-sidebar `/` query and whether the input line is open. Not broadcast: the query is transient. The cursor the user had before `/` is captured on a fresh open and restored by pane id on Esc; a jump or a plain navigation move supersedes the capture |
 | `collapsed_cursor_group` | On fold/unfold via `rebuild_row_targets` | Group that swallowed the cursor when every row is hidden behind folds; lets `z` keep resolving the right fold with nothing visible. Across an empty list it survives only while the emptiness is fold-made — a repo-filter- or search-emptied list clears it, so a park hidden by a filter cannot silently die on the next refill. Transient, like the cursor |
 | `theme` | Once at startup | Color theme from tmux `@sidebar_color_*` variables |
@@ -182,6 +185,8 @@ Per-pane file-based state:
 │  focus_state.focused_pane_id, proxy_focused_pane_id,        │
 │  layout.pane_row_targets, task_progress, chyron diff        │
 │  buckets, TODO file reload (one stat per tick),             │
+│  project checklist poll (stat, or a read_dir while the      │
+│  focused project has no checklist),                         │
 │  queue_port_scan_if_due, queue_approval_scan_if_due,        │
 │  sweep_dead_bg_shells_if_due                                │
 ├─────────────────────────────────────────────────────────────┤
@@ -359,6 +364,7 @@ struct FocusState {
 struct ScrollStates {
     panes: ScrollState,
     todos: ScrollState,
+    project_todos: ScrollState,
 }
 
 /// Session-name map scanned by a background thread so the TUI thread
@@ -386,6 +392,8 @@ struct FrameLayout {
     todo_row_targets: Vec<TodoRowTarget>,
     todo_input_rect: Option<Rect>,
     todo_area: Rect,
+    project_todo_row_targets: Vec<TodoRowTarget>,
+    project_todo_area: Rect,
     flash_rect: Option<Rect>,
 }
 

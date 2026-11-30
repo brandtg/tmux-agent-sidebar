@@ -12,6 +12,7 @@ mod layout;
 mod notices;
 mod pane_runtime;
 mod popup;
+mod project_todo;
 mod refresh;
 mod scroll;
 mod search;
@@ -36,6 +37,7 @@ pub use notices::{ClaudePluginNotice, NoticesCopyTarget, NoticesMissingHookGroup
 pub use pane_runtime::{PaneRuntimeMap, PaneRuntimeState, WindowFinished};
 pub(crate) use popup::HelpCachedLine;
 pub use popup::{PopupOpResult, PopupState, SpawnField};
+pub use project_todo::ProjectTodoState;
 #[cfg(test)]
 pub(crate) use refresh::{TaskProgressDecision, classify_task_progress};
 pub use scroll::{ScrollState, ScrollStates};
@@ -159,6 +161,11 @@ pub struct AppState {
     /// selection and add-line buffer. Panel visibility follows the shared
     /// `@sidebar_todo_visible` flag by default.
     pub todos: TodoState,
+    /// Project TODO section: the checklist file at the root of the
+    /// focused project's repo, stacked above the manual panel and
+    /// toggled by editing the file in place. Visibility follows the
+    /// shared `@sidebar_project_todos_visible` flag (on by default).
+    pub project_todos: ProjectTodoState,
     /// Maps session_id → session name, refreshed periodically by
     /// `session_poll_loop` (Claude `/rename` labels plus Hermes session
     /// titles).
@@ -242,6 +249,7 @@ impl AppState {
             chyron: ChyronState::default(),
             collapsed_cursor_group: None,
             todos: TodoState::default(),
+            project_todos: ProjectTodoState::default(),
             sessions: SessionNamesState::default(),
             popup_mode: false,
             window_has_no_other_panes: false,
