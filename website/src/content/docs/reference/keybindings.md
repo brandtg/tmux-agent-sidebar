@@ -24,7 +24,7 @@ description: Every shortcut in the sidebar, the worktree spawn modal, and the cl
 | `Enter` / `l` / `Right` | Jump to the selected pane                            |
 | `o`            | Open the fullscreen agent overview grid popup                 |
 | `c`            | Toggle compact view (one line per agent)                      |
-| `w`            | Toggle listing non-agent panes (long-running tasks)           |
+| `w`            | Toggle listing non-agent panes (long-running tasks); while a TODO panel has focus, toggles task-text wrap instead |
 | `t`            | Open the TODO panel; focus it when open, close it when focused |
 | `T`            | Open / close the project TODO section (focused project's checklist file) |
 | `f`            | Flag / unflag the selected agent (orange inbox-pin marker)    |
@@ -194,14 +194,16 @@ Space completes; Esc backs out without creating anything.
 | `u` / `Ctrl-z`  | Undo the last delete / clear-completed (4 s window; works from any focus while no text input or search is open) |
 | `a`             | Add a new item (insert mode); Esc ends entry                  |
 | `H`             | Collapse / expand the completed section (shared across open sidebars) |
+| `w`             | Wrap task text across lines / one-line truncated rows (shared across open sidebars) |
 | `Esc`           | Stop editing without saving, end entry, or return focus to the agent list |
 
 Text entry uses the usual line-editor keys: `Home` / `End` (or `Ctrl-a` /
 `Ctrl-e`) to jump to the start / end of the line, `Ctrl-←` / `Ctrl-→` to move
 by word, `Delete` to drop the character after the cursor, `Ctrl-u` to clear
 the line, and `Ctrl-w` to delete the word before the cursor. While the panel
-has focus, `c` (compact), `w` (other windows), `?` (help), and `/` (search)
-stay live, and `q` quits.
+has focus, `c` (compact), `?` (help), and `/` (search) stay live, `w`
+toggles task-text wrap (one-line truncated rows when off; the other-windows
+toggle stays on the agent list's `w`), and `q` quits.
 
 Clicking an item's checkbox toggles it; clicking its text selects it, and
 clicking the selected item again opens the editor; clicking the open
@@ -238,6 +240,7 @@ a second.
 | `PageUp` / `PageDown`  | Page the item list                                  |
 | `Space` / `x` / `Enter`| Check / uncheck the selected item in the file       |
 | `H`                    | Collapse / expand completed items (shared with the manual panel) |
+| `w`                    | Wrap task text across lines / one-line truncated rows (shared with the manual panel) |
 | `t` / `Esc`            | Return focus to the agent list (keeps the section)  |
 
 Clicking a checkbox column toggles the file line; clicking the text

@@ -115,6 +115,12 @@ pub struct GlobalState {
     /// completed block collapsed (audit B-63 — the parser used to fall
     /// back to `off`, contradicting its own doc).
     pub todo_hide_completed: bool,
+    /// Wrap TODO item text across lines. Toggleable at runtime with `w`
+    /// while a TODO panel has focus; shared across open sidebars via
+    /// `@sidebar_todo_wrap` and seeded by `@sidebar_default_todo_wrap`
+    /// (unset fallback `on` — wrapping is the historical behavior). Off,
+    /// each item renders on one truncated line.
+    pub todo_wrap: bool,
     /// Whether the manual TODO panel is open. Shared across open sidebars
     /// via `@sidebar_todo_visible` when [`Self::todo_scope`] is
     /// [`TodoScope::Global`] (the default), so a list opened in one tmux
@@ -230,6 +236,9 @@ impl GlobalState {
             // `on` seeded/fallback default) lands at the first option
             // sync. `H` flips it at runtime.
             todo_hide_completed: false,
+            // Same pre-sync convention as `todo_hide_completed`: wrap is
+            // the documented default, so the in-memory seed is `on`.
+            todo_wrap: true,
             todo_visible: false,
             // On by default: unlike the manual panel, the section is
             // opt-out — it only materializes when the focused project
@@ -640,6 +649,35 @@ impl GlobalState {
         }
     }
 
+    /// Flip the TODO text-wrap setting and broadcast the new value to
+    /// every open sidebar via `@sidebar_todo_wrap`.
+    pub fn toggle_todo_wrap(&mut self) {
+        self.todo_wrap = !self.todo_wrap;
+        if self.save_todo_wrap() {
+            self.broadcast_change();
+        }
+    }
+
+    /// Save the "wrap TODO item text" flag to tmux. Returns `true` when
+    /// tmux accepted the write (and the caller should broadcast). On a
+    /// failed write the next sync reverts this sidebar to the shared
+    /// value.
+    pub fn save_todo_wrap(&mut self) -> bool {
+        if tmux::run_tmux(&[
+            "set",
+            "-g",
+            tmux::SIDEBAR_TODO_WRAP,
+            if self.todo_wrap { "1" } else { "0" },
+        ])
+        .is_some()
+        {
+            self.stamp_shared_write();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Persist the TODO panel's shared open state and broadcast it to
     /// every other sidebar. No-op while the scope is [`TodoScope::Local`]
     /// (the panel is per-instance then) and when the value is unchanged.
@@ -763,6 +801,18 @@ impl GlobalState {
             .unwrap_or(true)
     }
 
+    /// Parse `@sidebar_default_todo_wrap` into the landing text-wrap
+    /// mode for a newly opened sidebar. Same accepted values as
+    /// [`Self::default_compact_view_from_options`], but unset means
+    /// `true`: the conf seeds the option `on` and wrapping is the
+    /// historical default (the B-63 rule — the parser fallback must
+    /// match the seed).
+    pub fn default_todo_wrap_from_options(opts: &HashMap<String, String>) -> bool {
+        opts.get(tmux::SIDEBAR_DEFAULT_TODO_WRAP)
+            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1"))
+            .unwrap_or(true)
+    }
+
     /// Parse `@sidebar_default_todo_visible` into the landing panel
     /// visibility for a newly opened sidebar. Same accepted values as
     /// [`Self::default_compact_view_from_options`], but unset means
@@ -805,6 +855,9 @@ impl GlobalState {
         }
         if !opts.contains_key(tmux::SIDEBAR_TODO_HIDE_COMPLETED) {
             self.todo_hide_completed = Self::default_todo_hide_completed_from_options(opts);
+        }
+        if !opts.contains_key(tmux::SIDEBAR_TODO_WRAP) {
+            self.todo_wrap = Self::default_todo_wrap_from_options(opts);
         }
         if self.todo_scope == TodoScope::Global && !opts.contains_key(tmux::SIDEBAR_TODO_VISIBLE) {
             self.todo_visible = Self::default_todo_visible_from_options(opts);
@@ -877,6 +930,9 @@ impl GlobalState {
         }
         if let Some(hide_completed_str) = opts.get(tmux::SIDEBAR_TODO_HIDE_COMPLETED) {
             self.todo_hide_completed = hide_completed_str.trim() == "1";
+        }
+        if let Some(wrap_str) = opts.get(tmux::SIDEBAR_TODO_WRAP) {
+            self.todo_wrap = wrap_str.trim() == "1";
         }
         if let Some(scope_str) = opts.get(tmux::SIDEBAR_TODO_SCOPE) {
             self.todo_scope = TodoScope::from_label(scope_str);

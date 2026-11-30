@@ -43,6 +43,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("PgUp / PgDn", "Page the list"),
             ("Space / x / Enter", "Check / uncheck in the file"),
             ("H", "Show / hide completed"),
+            ("w", "Wrap / truncate task text"),
             ("t / Esc", "Back to the list"),
         ],
     ),
@@ -62,6 +63,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("D", "Clear completed"),
             ("u / Ctrl-z", "Undo delete/clear"),
             ("H", "Show / hide completed"),
+            ("w", "Wrap / truncate task text"),
             ("Esc", "Save / back to list"),
         ],
     ),
@@ -235,12 +237,16 @@ mod tests {
     #[test]
     fn overlay_spans_the_full_sidebar_without_truncation() {
         // At the sidebar's typical width every description renders in
-        // full — the old centered box truncated them on the right.
+        // full — the old centered box truncated them on the right. The
+        // terminal is tall enough for the whole reference (the overlay
+        // grew past 44 rows once the todos sections listed `p` and `w`),
+        // so the snapshot locks every row; vertical clipping at short
+        // viewports is the scroll test's job below.
         let mut state = AppState::new("%99".into());
         state.toggle_help_popup();
-        let output = render_help_text(&mut state, 44, 44);
+        let output = render_help_text(&mut state, 44, 64);
         insta::assert_snapshot!(output, @"
-        ╭ shortcuts · esc to close · j/k scrolls ──╮
+        ╭ shortcuts · esc to close ────────────────╮
         │ list                                     │
         │ j / k / ↑ / ↓      Move selection        │
         │ g / G              Jump to top / bottom  │
@@ -270,6 +276,8 @@ mod tests {
         │ Space / x / Enter  Check / uncheck in    │
         │                    the file              │
         │ H                  Show / hide completed │
+        │ w                  Wrap / truncate task  │
+        │                    text                  │
         │ t / Esc            Back to the list      │
         │                                          │
         │ todos                                    │
@@ -283,6 +291,24 @@ mod tests {
         │                    task                  │
         │ Ctrl-↓ / Ctrl-j    Move task down        │
         │ Ctrl-↑ / Ctrl-k    Move task up          │
+        │ d / x              Delete the selected   │
+        │                    task                  │
+        │ D                  Clear completed       │
+        │ u / Ctrl-z         Undo delete/clear     │
+        │ H                  Show / hide completed │
+        │ w                  Wrap / truncate task  │
+        │                    text                  │
+        │ Esc                Save / back to list   │
+        │                                          │
+        │ global                                   │
+        │ t                  Open / close TODO     │
+        │                    panel                 │
+        │ T                  Open / close project  │
+        │                    TODO section          │
+        │ c                  Toggle compact view   │
+        │ w                  List non-agent panes  │
+        │ ?                  Toggle this help      │
+        │ q                  Quit                  │
         ╰──────────────────────────────────────────╯
         ");
     }
