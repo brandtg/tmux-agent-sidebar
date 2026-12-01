@@ -168,10 +168,11 @@ impl AppState {
     /// spinner tick to keep repainting (audit B-50): a running agent's
     /// spinner pulse, a done-but-unseen attention pulse, a non-agent
     /// task/process pulse, a chyron banner inside its display window,
-    /// the feedback flash banner, the notices `[copied]` label, and the
-    /// spawn/remove modals' working indicator. When none of these hold,
-    /// the event loop skips the timer-driven redraw and idles at the
-    /// refresh cadence instead of repainting a static frame at 5 Hz.
+    /// the feedback flash banner, the notices `[copied]` label, a todo
+    /// row's yank highlight, and the spawn/remove modals' working
+    /// indicator. When none of these hold, the event loop skips the
+    /// timer-driven redraw and idles at the refresh cadence instead of
+    /// repainting a static frame at 5 Hz.
     pub(crate) fn has_active_animation(&self) -> bool {
         // Agent rows: the running spinner pulses via SPINNER_PULSE, and
         // a done-but-unseen flag pulses via DONE_PULSE (both fed by
@@ -199,12 +200,15 @@ impl AppState {
             .copied_at
             .as_ref()
             .is_some_and(|(_, at)| at.elapsed() < COPIED_FEEDBACK_DURATION);
+        // A yanked todo row's accent highlight repaints until it lapses.
+        let todo_yank_showing = self.todos.yank_flash_showing();
         let modal_working = self.is_spawn_input_working() || self.is_remove_confirm_working();
         agent_animating
             || window_animating
             || chyron_showing
             || banner_showing
             || copied_showing
+            || todo_yank_showing
             || modal_working
     }
 

@@ -483,7 +483,9 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
         KeyCode::F(2) => state.begin_todo_edit(),
         KeyCode::Char('a') => state.begin_todo_add(),
         // Yank: the selected item's text (checkbox stripped) to the
-        // clipboard, flashing `copied` when a sink took it.
+        // clipboard; a sink taking it lights the row's text in the
+        // accent for a beat — no banner, which used to cover the
+        // sidebar's last row.
         KeyCode::Char('y') => {
             state.yank_todo_selected();
         }
@@ -1910,7 +1912,7 @@ mod tests {
     #[test]
     fn y_with_nothing_selected_is_inert() {
         // No items → the yank returns before touching the clipboard and
-        // no `copied` flash is fabricated. (A populated-list yank would
+        // no row highlight is fabricated. (A populated-list yank would
         // shell out to real tmux, so the success path is covered by the
         // `record_todo_yank` policy tests in state/todo.rs instead.)
         let mut state = state_with_three_panes();
@@ -1918,7 +1920,10 @@ mod tests {
 
         handle_key_event(key(KeyCode::Char('y')), &mut state);
 
-        assert!(state.flash.is_none(), "no selection, no feedback");
+        assert!(
+            state.todos.yank_flash.is_none(),
+            "no selection, no feedback"
+        );
         assert!(!state.quit_requested);
         assert_eq!(state.todos.adding, None, "y must not open the add line");
     }
