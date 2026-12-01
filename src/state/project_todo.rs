@@ -640,7 +640,11 @@ mod tests {
     fn yank_records_the_flash_only_on_success() {
         // Pure policy: a successful copy stamps (index, text, now), a
         // failed one stays silent (every sink failing matches the
-        // manual panel's copy policy).
+        // manual panel's copy policy). The I/O itself is never
+        // exercised — a populated-list yank would shell out to real
+        // tmux (and, off Linux, the OS clipboard), so the success and
+        // failure paths both go through this recorder seam, same shape
+        // as the manual panel's `record_todo_yank` tests.
         let mut state = AppState::new("%99".into());
         assert!(state.record_project_todo_yank(2, "ship it", true));
         assert_eq!(
@@ -678,19 +682,6 @@ mod tests {
         // external write) is equally inert.
         state.project_todos.items.push(item("one", false, 0));
         state.project_todos.selected = 9;
-        assert!(!state.yank_project_todo_selected());
-        assert!(state.project_todos.yank_flash.is_none());
-    }
-
-    #[test]
-    fn yank_project_todo_selected_reports_a_failing_sink_silently() {
-        // With tmux forced to fail, the copy fails: the method reports
-        // false and stamps no feedback, like the manual panel.
-        let _tmux_down = crate::tmux::test_fail_tmux::install();
-        let mut state = AppState::new("%99".into());
-        state.project_todos.visible = true;
-        state.project_todos.items.push(item("one", false, 0));
-        state.project_todos.selected = 0;
         assert!(!state.yank_project_todo_selected());
         assert!(state.project_todos.yank_flash.is_none());
     }
