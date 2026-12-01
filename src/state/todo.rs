@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use super::{AppState, Focus, PopupOpResult, TodoScope};
 use crate::todo::TodoItem;
@@ -93,6 +93,15 @@ pub struct TodoState {
     /// whatever it is. Silent no-op while set, like the spawn/remove
     /// working guards.
     pub resume_in_flight: bool,
+    /// Yank feedback: the item last copied with `y` as
+    /// (index, text, stamp). The renderer lights the row's text in the
+    /// accent while the stamp is inside
+    /// [`TodoState::YANK_FEEDBACK_DURATION`] — color in place of the
+    /// old bottom-row `copied` banner, which cleared and repainted the
+    /// sidebar's last row and covered the final task. The text rides
+    /// along so an external edit that shifts indices inside the window
+    /// can't light the wrong row.
+    pub(crate) yank_flash: Option<(usize, String, Instant)>,
     /// Memoized flow-wrap of the visible items at the panel's text
     /// width, filled by the render pass and consumed by the height
     /// sizing on the next frame. Both used to wrap every item and run
@@ -137,6 +146,30 @@ struct TodoWrapEntry {
 }
 
 impl TodoState {
+    /// How long the yanked row's accent highlight stays lit after a
+    /// successful copy — one second, matching the notices popup's
+    /// `[copied]` feedback window.
+    pub const YANK_FEEDBACK_DURATION: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// Whether the yank feedback for `index` is inside its display
+    /// window — and only if the item there still holds the text that
+    /// was copied, so an external edit that shifts indices inside the
+    /// window can't light the wrong row. The render side lights the
+    /// row's text in the accent while this holds.
+    pub(crate) fn yank_flash_active(&self, index: usize, text: &str) -> bool {
+        self.yank_flash.as_ref().is_some_and(|(idx, stamped, at)| {
+            *idx == index && stamped == text && at.elapsed() < Self::YANK_FEEDBACK_DURATION
+        })
+    }
+
+    /// Whether any yank feedback is still lit, whatever the row — the
+    /// animation gate repaints until it lapses.
+    pub(crate) fn yank_flash_showing(&self) -> bool {
+        self.yank_flash
+            .as_ref()
+            .is_some_and(|(_, _, at)| at.elapsed() < Self::YANK_FEEDBACK_DURATION)
+    }
+
     /// Point this instance at a state directory and load its list.
     /// Passing `None` keeps the list in memory.
     pub fn attach(&mut self, dir: Option<PathBuf>) {
@@ -1082,8 +1115,9 @@ impl AppState {
     /// carry it) to the clipboard. A no-op with no selection (empty
     /// list, a stale index after an external edit, or a hidden completed
     /// item — audit B-20): nothing to copy, no feedback. A successful
-    /// copy flashes `copied`; every sink failing stays silent, matching
-    /// the notices popup's copy policy.
+    /// copy lights the yanked row (see `TodoState::yank_flash`); every
+    /// sink failing stays silent, matching the notices popup's copy
+    /// policy.
     pub fn yank_todo_selected(&mut self) -> bool {
         let Some(index) = self
             .todos
@@ -1094,16 +1128,17 @@ impl AppState {
         let Some(text) = self.todos.items.get(index).map(|item| item.text.clone()) else {
             return false;
         };
-        self.record_todo_yank(crate::clipboard::copy_to_clipboard(&text))
+        let ok = crate::clipboard::copy_to_clipboard(&text);
+        self.record_todo_yank(index, &text, ok)
     }
 
-    /// Stamp the `copied` flash for a successful yank. Pure separation
+    /// Stamp the yank feedback for a successful copy. Pure separation
     /// from the I/O above so the feedback policy is unit-testable
     /// without touching the real clipboard or tmux (same shape as
     /// `record_notices_copy_result`).
-    fn record_todo_yank(&mut self, success: bool) -> bool {
+    fn record_todo_yank(&mut self, index: usize, text: &str, success: bool) -> bool {
         if success {
-            self.set_flash("copied");
+            self.todos.yank_flash = Some((index, text.to_string(), Instant::now()));
         }
         success
     }
@@ -2574,26 +2609,61 @@ mod tests {
         // also keeps the test off the real clipboard/tmux path.
         let mut state = state_with(vec![]);
         assert!(!state.yank_todo_selected());
-        assert!(state.flash.is_none(), "nothing copied, nothing flashed");
-    }
-
-    #[test]
-    fn a_successful_yank_flashes_copied() {
-        let mut state = state_with(vec![]);
-        assert!(state.record_todo_yank(true));
-        assert_eq!(
-            state.take_flash().map(|(_, text)| text).as_deref(),
-            Some("copied")
+        assert!(
+            state.todos.yank_flash.is_none(),
+            "nothing copied, nothing lit"
         );
     }
 
     #[test]
-    fn a_failed_yank_sets_no_flash() {
-        // Every clipboard sink failing must stay silent — a `[copied]`
-        // flash for a copy that never landed would be a lie.
+    fn a_successful_yank_stamps_the_row_highlight() {
         let mut state = state_with(vec![]);
-        assert!(!state.record_todo_yank(false));
+        assert!(state.record_todo_yank(2, "resume claude", true));
+        assert_eq!(
+            state
+                .todos
+                .yank_flash
+                .as_ref()
+                .map(|(i, t, _)| (*i, t.as_str())),
+            Some((2, "resume claude"))
+        );
+        // The row highlight replaced the banner: the yank sets no flash.
         assert!(state.flash.is_none());
+    }
+
+    #[test]
+    fn a_failed_yank_sets_no_highlight() {
+        // Every clipboard sink failing must stay silent — a lit row for
+        // a copy that never landed would be a lie.
+        let mut state = state_with(vec![]);
+        assert!(!state.record_todo_yank(0, "text", false));
+        assert!(state.todos.yank_flash.is_none());
+    }
+
+    #[test]
+    fn the_yank_highlight_keys_on_index_and_text_and_lapses() {
+        // The highlight is a 1 s window keyed by index AND text: an
+        // external edit that shifts indices inside the window must not
+        // light the wrong row, and a lapsed stamp lights nothing.
+        let mut state = state_with(vec![]);
+        let lapsed = std::time::Instant::now()
+            .checked_sub(TodoState::YANK_FEEDBACK_DURATION)
+            .expect("monotonic clock predates the test");
+        state.todos.yank_flash = Some((0, "old text".into(), lapsed));
+        assert!(!state.todos.yank_flash_active(0, "old text"), "lapsed");
+        assert!(!state.todos.yank_flash_showing(), "lapsed");
+
+        state.todos.yank_flash = Some((1, "old text".into(), std::time::Instant::now()));
+        assert!(
+            !state.todos.yank_flash_active(0, "old text"),
+            "index mismatch"
+        );
+        assert!(
+            !state.todos.yank_flash_active(1, "new text"),
+            "text mismatch"
+        );
+        assert!(state.todos.yank_flash_active(1, "old text"));
+        assert!(state.todos.yank_flash_showing());
     }
 
     // ─── r (resume a recognized command) ─────────────────────────────

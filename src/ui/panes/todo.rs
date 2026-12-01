@@ -320,7 +320,20 @@ pub(super) fn render_todo_panel(frame: &mut Frame, state: &mut AppState, area: R
         } else {
             accent
         };
-        let body_style = if item.done {
+        // The yank feedback: the copied row's text lights up in the
+        // accent for a beat. Color in place of a banner — the old
+        // bottom-row `copied` flash cleared and repainted the sidebar's
+        // last row, covering the final task. Done items keep their
+        // strike-through; the highlight shifts their fg, it doesn't
+        // resurrect them.
+        let yank_flashing = state.todos.yank_flash_active(index, &item.text);
+        let body_style = if yank_flashing {
+            if item.done {
+                done_text_style.fg(theme.accent)
+            } else {
+                accent
+            }
+        } else if item.done {
             done_text_style
         } else {
             text_style
@@ -1505,49 +1518,42 @@ mod tests {
         ");
     }
 
-    /// Render the panel plus the flash banner in draw order (the banner
-    /// rides the whole-sidebar bottom row, after the panel), so the
-    /// `copied` yank feedback can be locked in as a frame.
-    fn render_panel_with_flash(state: &mut AppState, width: u16, height: u16) -> String {
-        let area = Rect::new(0, 0, width, height);
-        let backend = TestBackend::new(width, height);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|frame| {
-                render_todo_panel(frame, state, area);
-                crate::ui::panes::render_flash_banner_into(frame, state, area);
-            })
-            .unwrap();
-        let buf = terminal.backend().buffer().clone();
-        let area = buf.area;
-        let mut lines = Vec::new();
-        for y in area.y..area.y + area.height {
-            let mut line = String::new();
-            for x in area.x..area.x + area.width {
-                line.push_str(buf[(x, y)].symbol());
-            }
-            lines.push(line.trim_end().to_string());
-        }
-        lines.join("\n")
+    #[test]
+    fn yank_lights_the_row_instead_of_a_banner() {
+        // `y` under Todos focus copies the selected item's text and
+        // lights the row in the accent for a beat — color in place of
+        // the old bottom-row `copied` banner, which cleared and
+        // repainted the sidebar's last row and covered the final task.
+        // The frame is otherwise the focused panel: nothing added,
+        // nothing covered, the banner row blank.
+        let mut state = state_chrome_state();
+        state.todos.yank_flash = Some((0, "Buy milk".into(), std::time::Instant::now()));
+        let output = render_panel_styled(&mut state, 40, 8);
+        insta::assert_snapshot!(output, @"
+        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]2[fg:153,bold]/[fg:153,bold]3[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
+        [[fg:153,bg:236] [fg:153,bg:236]][fg:153,bg:236] [fg:153,bg:236]B[fg:153,bg:236]u[fg:153,bg:236]y[fg:153,bg:236] [fg:153,bg:236]m[fg:153,bg:236]i[fg:153,bg:236]l[fg:153,bg:236]k[fg:153,bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236]
+        [[fg:153] [fg:153]][fg:153] [fg:153]R[fg:255]e[fg:255]a[fg:255]d[fg:255] [fg:255]t[fg:255]h[fg:255]e[fg:255] [fg:255]t[fg:255]m[fg:255]u[fg:255]x[fg:255] [fg:255]c[fg:255]h[fg:255]a[fg:255]n[fg:255]g[fg:255]e[fg:255]l[fg:255]o[fg:255]g[fg:255] [fg:255]a[fg:255]n[fg:255]d[fg:255] [fg:255]t[fg:255]r[fg:255]y[fg:255] [fg:255]t[fg:255]h[fg:255]e[fg:255]
+         [fg:153] [fg:153] [fg:153] [fg:153]n[fg:255]e[fg:255]w[fg:255] [fg:255]p[fg:255]a[fg:255]s[fg:255]t[fg:255]e[fg:255] [fg:255]b[fg:255]e[fg:255]h[fg:255]a[fg:255]v[fg:255]i[fg:255]o[fg:255]u[fg:255]r[fg:255]
+        [[fg:240]✓[fg:240]][fg:240] [fg:240]S[fg:244,crossed]e[fg:244,crossed]n[fg:244,crossed]d[fg:244,crossed] [fg:244,crossed]t[fg:244,crossed]h[fg:244,crossed]e[fg:244,crossed] [fg:244,crossed]i[fg:244,crossed]n[fg:244,crossed]v[fg:244,crossed]o[fg:244,crossed]i[fg:244,crossed]c[fg:244,crossed]e[fg:244,crossed]
+        ");
     }
 
     #[test]
-    fn yank_flashes_copied_on_the_bottom_row() {
-        // `y` under Todos focus copies the selected item's text and
-        // confirms with the existing flash banner on the sidebar's
-        // bottom row (accent, 4 s) — no new chrome.
-        let mut state = todo_state();
-        state.set_flash("copied");
-        let output = render_panel_with_flash(&mut state, 40, 8);
+    fn yank_highlight_lapses_back_to_the_selection_style() {
+        // Past the feedback window the row renders exactly like the
+        // focused selection again — nothing stays lit.
+        let mut state = state_chrome_state();
+        let lapsed = std::time::Instant::now()
+            .checked_sub(crate::state::TodoState::YANK_FEEDBACK_DURATION)
+            .expect("monotonic clock predates the test");
+        state.todos.yank_flash = Some((0, "Buy milk".into(), lapsed));
+        let output = render_panel_styled(&mut state, 40, 6);
         insta::assert_snapshot!(output, @"
-        ─ □ todos · 2/3─────────────────────────
-        [ ] Buy milk
-        [ ] Read the tmux changelog and try the
-            new paste behaviour
-        [✓] Send the invoice
-
-
-        copied
+        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]2[fg:153,bold]/[fg:153,bold]3[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
+        [[fg:153,bg:236] [fg:153,bg:236]][fg:153,bg:236] [fg:153,bg:236]B[fg:255,bg:236]u[fg:255,bg:236]y[fg:255,bg:236] [fg:255,bg:236]m[fg:255,bg:236]i[fg:255,bg:236]l[fg:255,bg:236]k[fg:255,bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236]
+        [[fg:153] [fg:153]][fg:153] [fg:153]R[fg:255]e[fg:255]a[fg:255]d[fg:255] [fg:255]t[fg:255]h[fg:255]e[fg:255] [fg:255]t[fg:255]m[fg:255]u[fg:255]x[fg:255] [fg:255]c[fg:255]h[fg:255]a[fg:255]n[fg:255]g[fg:255]e[fg:255]l[fg:255]o[fg:255]g[fg:255] [fg:255]a[fg:255]n[fg:255]d[fg:255] [fg:255]t[fg:255]r[fg:255]y[fg:255] [fg:255]t[fg:255]h[fg:255]e[fg:255]
+         [fg:153] [fg:153] [fg:153] [fg:153]n[fg:255]e[fg:255]w[fg:255] [fg:255]p[fg:255]a[fg:255]s[fg:255]t[fg:255]e[fg:255] [fg:255]b[fg:255]e[fg:255]h[fg:255]a[fg:255]v[fg:255]i[fg:255]o[fg:255]u[fg:255]r[fg:255]
+        [[fg:240]✓[fg:240]][fg:240] [fg:240]S[fg:244,crossed]e[fg:244,crossed]n[fg:244,crossed]d[fg:244,crossed] [fg:244,crossed]t[fg:244,crossed]h[fg:244,crossed]e[fg:244,crossed] [fg:244,crossed]i[fg:244,crossed]n[fg:244,crossed]v[fg:244,crossed]o[fg:244,crossed]i[fg:244,crossed]c[fg:244,crossed]e[fg:244,crossed]
         ");
     }
 
