@@ -9,7 +9,7 @@
 //! rides the refresh tick with one `stat`, like the manual panel.
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use super::{AppState, Focus};
 use crate::project_todo::ProjectTodoItem;
@@ -48,9 +48,41 @@ pub struct ProjectTodoState {
     /// and the height sizing and the render both ask for the same wrap
     /// every frame (same audit J6 that motivated the manual panel's).
     wrap_cache: Option<Vec<ProjectWrapEntry>>,
+    /// Yank feedback, mirroring the manual panel's `TodoState.yank_flash`:
+    /// the item last copied with `y` as (index, text, stamp). The
+    /// renderer lights the row's text in the accent while the stamp is
+    /// inside [`ProjectTodoState::YANK_FEEDBACK_DURATION`]. The text
+    /// rides along so an external write that shifts indices inside the
+    /// window can't light the wrong row.
+    pub(crate) yank_flash: Option<(usize, String, Instant)>,
 }
 
 impl ProjectTodoState {
+    /// How long the yanked row's accent highlight stays lit after a
+    /// successful copy — one second, matching the manual panel's
+    /// [`crate::state::TodoState::YANK_FEEDBACK_DURATION`] and the
+    /// notices popup's `[copied]` window.
+    pub const YANK_FEEDBACK_DURATION: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// Whether the yank feedback for `index` is inside its display
+    /// window — and only if the item there still holds the text that
+    /// was copied, so an external write that shifts indices inside the
+    /// window can't light the wrong row. The render side lights the
+    /// row's text in the accent while this holds.
+    pub(crate) fn yank_flash_active(&self, index: usize, text: &str) -> bool {
+        self.yank_flash.as_ref().is_some_and(|(idx, stamped, at)| {
+            *idx == index && stamped == text && at.elapsed() < Self::YANK_FEEDBACK_DURATION
+        })
+    }
+
+    /// Whether any yank feedback is still lit, whatever the row — the
+    /// animation gate repaints until it lapses.
+    pub(crate) fn yank_flash_showing(&self) -> bool {
+        self.yank_flash
+            .as_ref()
+            .is_some_and(|(_, _, at)| at.elapsed() < Self::YANK_FEEDBACK_DURATION)
+    }
+
     /// Poll for the current tick: re-discover when the focused project
     /// changed (and every tick while nothing is discovered, so a file
     /// created later — a branch switch landing `TODO.md` — appears on
@@ -468,6 +500,45 @@ impl AppState {
         self.toggle_project_todo_at(index);
     }
 
+    /// Copy the selected item's text (checkbox stripped — items never
+    /// carry it) to the clipboard. A no-op with no selection (empty
+    /// list, a stale index after an external write, or a hidden
+    /// completed item — audit B-20): nothing to copy, no feedback. A
+    /// successful copy lights the yanked row (see
+    /// `ProjectTodoState::yank_flash`), the same accent flash the
+    /// manual panel's `y` gives; every sink failing stays silent,
+    /// matching the manual panel's and the notices popup's copy
+    /// policy.
+    pub fn yank_project_todo_selected(&mut self) -> bool {
+        let Some(index) = self
+            .project_todos
+            .selected_visible_index(self.global.todo_hide_completed)
+        else {
+            return false;
+        };
+        let Some(text) = self
+            .project_todos
+            .items
+            .get(index)
+            .map(|item| item.text.clone())
+        else {
+            return false;
+        };
+        let ok = crate::clipboard::copy_to_clipboard(&text);
+        self.record_project_todo_yank(index, &text, ok)
+    }
+
+    /// Stamp the yank feedback for a successful copy. Pure separation
+    /// from the I/O above so the feedback policy is unit-testable
+    /// without touching the real clipboard or tmux (same shape as
+    /// `record_todo_yank`).
+    fn record_project_todo_yank(&mut self, index: usize, text: &str, success: bool) -> bool {
+        if success {
+            self.project_todos.yank_flash = Some((index, text.to_string(), Instant::now()));
+        }
+        success
+    }
+
     /// Toggle the item at `index` (click path and keyboard share this).
     pub fn toggle_project_todo_at(&mut self, index: usize) {
         let Some(path) = self.project_todos.path.clone() else {
@@ -539,6 +610,89 @@ mod tests {
             line,
             raw: format!("- [{}] {text}", if done { 'x' } else { ' ' }),
         }
+    }
+
+    #[test]
+    fn yank_flash_guards_index_and_text() {
+        // The flash only lights the row that still holds the copied
+        // text — an external write that shifts indices inside the
+        // feedback window must not light the wrong row.
+        let mut state = AppState::new("%99".into());
+        state.record_project_todo_yank(0, "first", true);
+        assert!(state.project_todos.yank_flash_active(0, "first"));
+        assert!(!state.project_todos.yank_flash_active(1, "first"));
+        assert!(
+            !state.project_todos.yank_flash_active(0, "other"),
+            "a rewritten line must not light"
+        );
+        assert!(state.project_todos.yank_flash_showing());
+
+        // Past the window nothing is lit.
+        let lapsed = Instant::now().checked_sub(ProjectTodoState::YANK_FEEDBACK_DURATION);
+        if let Some(lapsed) = lapsed {
+            state.project_todos.yank_flash = Some((0, "first".into(), lapsed));
+            assert!(!state.project_todos.yank_flash_active(0, "first"));
+            assert!(!state.project_todos.yank_flash_showing());
+        }
+    }
+
+    #[test]
+    fn yank_records_the_flash_only_on_success() {
+        // Pure policy: a successful copy stamps (index, text, now), a
+        // failed one stays silent (every sink failing matches the
+        // manual panel's copy policy).
+        let mut state = AppState::new("%99".into());
+        assert!(state.record_project_todo_yank(2, "ship it", true));
+        assert_eq!(
+            state
+                .project_todos
+                .yank_flash
+                .as_ref()
+                .map(|(i, t, _)| (*i, t.as_str())),
+            Some((2, "ship it"))
+        );
+        assert!(!state.record_project_todo_yank(3, "other", false));
+        assert_eq!(
+            state
+                .project_todos
+                .yank_flash
+                .as_ref()
+                .map(|(i, t, _)| (*i, t.as_str())),
+            Some((2, "ship it")),
+            "a failed copy must not clobber the last successful stamp"
+        );
+    }
+
+    #[test]
+    fn yank_project_todo_selected_is_inert_without_a_selection() {
+        // No items → the yank returns before touching the clipboard and
+        // no row highlight is fabricated. (A populated-list yank would
+        // shell out to real tmux, so the success path is covered by the
+        // `record_project_todo_yank` policy tests above.)
+        let mut state = AppState::new("%99".into());
+        state.project_todos.visible = true;
+        assert!(!state.yank_project_todo_selected());
+        assert!(state.project_todos.yank_flash.is_none());
+
+        // A selected index pointing past the list (stale after an
+        // external write) is equally inert.
+        state.project_todos.items.push(item("one", false, 0));
+        state.project_todos.selected = 9;
+        assert!(!state.yank_project_todo_selected());
+        assert!(state.project_todos.yank_flash.is_none());
+    }
+
+    #[test]
+    fn yank_project_todo_selected_reports_a_failing_sink_silently() {
+        // With tmux forced to fail, the copy fails: the method reports
+        // false and stamps no feedback, like the manual panel.
+        let _tmux_down = crate::tmux::test_fail_tmux::install();
+        let mut state = AppState::new("%99".into());
+        state.project_todos.visible = true;
+        state.project_todos.items.push(item("one", false, 0));
+        state.project_todos.selected = 0;
+        assert!(!state.yank_project_todo_selected());
+        assert!(state.project_todos.yank_flash.is_none());
     }
 
     #[test]

@@ -150,6 +150,20 @@ pub(super) fn render_project_todo_panel(frame: &mut Frame, state: &mut AppState,
         } else {
             text_style
         };
+        // The yank feedback: the copied row's text lights up in the
+        // accent for a beat, the same in-place highlight the manual
+        // panel's `y` gives. Done items keep their strike-through; the
+        // highlight shifts their fg, it doesn't resurrect them.
+        let yank_flashing = state.project_todos.yank_flash_active(index, &item.text);
+        let body_style = if yank_flashing {
+            if item.done {
+                done_text_style.fg(theme.accent)
+            } else {
+                accent
+            }
+        } else {
+            body_style
+        };
         let row_style = if is_selected {
             body_style.bg(row_bg)
         } else {
@@ -334,6 +348,7 @@ mod tests {
     use crate::project_todo::ProjectTodoItem;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
 
     fn item(text: &str, done: bool, line: usize) -> ProjectTodoItem {
         ProjectTodoItem {
@@ -492,5 +507,90 @@ mod tests {
             .unwrap();
         let bg = terminal.backend().buffer().cell((0, 2)).unwrap().bg;
         assert_ne!(bg, ratatui::style::Color::Reset, "selection paints a wash");
+    }
+
+    /// Render the panel and dump the buffer WITH style annotations
+    /// (`sym[fg:255,bg:239,bold]`) — same helper shape as the manual
+    /// panel's `render_panel_styled`, so the yank-flash snapshots lock
+    /// in the exact fg/bg of every cell.
+    fn render_panel_styled(state: &mut AppState, width: u16, height: u16) -> String {
+        let area = Rect::new(0, 0, width, height);
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_project_todo_panel(frame, state, area))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let area = buf.area;
+        let mut lines = Vec::new();
+        for y in area.y..area.y + area.height {
+            let mut line = String::new();
+            for x in area.x..area.x + area.width {
+                let cell = &buf[(x, y)];
+                line.push_str(cell.symbol());
+                let mut attrs = Vec::new();
+                if let Color::Indexed(n) = cell.fg {
+                    attrs.push(format!("fg:{n}"));
+                }
+                if let Color::Indexed(n) = cell.bg {
+                    attrs.push(format!("bg:{n}"));
+                }
+                if cell.modifier.contains(Modifier::BOLD) {
+                    attrs.push("bold".into());
+                }
+                if cell.modifier.contains(Modifier::CROSSED_OUT) {
+                    attrs.push("crossed".into());
+                }
+                if !attrs.is_empty() {
+                    line.push_str(&format!("[{}]", attrs.join(",")));
+                }
+            }
+            lines.push(line.trim_end().to_string());
+        }
+        lines.join("\n").trim_end().to_string()
+    }
+
+    /// The yank-flash fixture: the panel focused, first item selected.
+    fn flash_fixture() -> AppState {
+        let mut state = project_state();
+        state.focus_state.sidebar_focused = true;
+        state.focus_state.focus = Focus::ProjectTodos;
+        state.project_todos.selected = 0;
+        state
+    }
+
+    #[test]
+    fn yank_lights_the_row_instead_of_a_banner() {
+        // Same in-place feedback contract as the manual panel's `y`:
+        // the copied row's text lights up in the accent for a beat —
+        // color instead of a banner row. The selection wash stays; the
+        // checkbox column keeps its own accent, and the done item keeps
+        // its strike-through.
+        let mut state = flash_fixture();
+        state.project_todos.yank_flash =
+            Some((0, "wire the exporter".into(), std::time::Instant::now()));
+        let output = render_panel_styled(&mut state, 30, 3);
+        insta::assert_snapshot!(output, @"
+        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold].[fg:153,bold]m[fg:153,bold]d[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]1[fg:153,bold]/[fg:153,bold]2[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
+        [[fg:153,bg:236] [fg:153,bg:236]][fg:153,bg:236] [fg:153,bg:236]w[fg:153,bg:236]i[fg:153,bg:236]r[fg:153,bg:236]e[fg:153,bg:236] [fg:153,bg:236]t[fg:153,bg:236]h[fg:153,bg:236]e[fg:153,bg:236] [fg:153,bg:236]e[fg:153,bg:236]x[fg:153,bg:236]p[fg:153,bg:236]o[fg:153,bg:236]r[fg:153,bg:236]t[fg:153,bg:236]e[fg:153,bg:236]r[fg:153,bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236]
+        [[fg:240]✓[fg:240]][fg:240] [fg:240]s[fg:244,crossed]h[fg:244,crossed]i[fg:244,crossed]p[fg:244,crossed] [fg:244,crossed]i[fg:244,crossed]t[fg:244,crossed]
+        ");
+    }
+
+    #[test]
+    fn yank_highlight_lapses_back_to_the_selection_style() {
+        // Past the feedback window the row renders exactly like the
+        // focused selection again — nothing stays lit.
+        let mut state = flash_fixture();
+        let lapsed = std::time::Instant::now()
+            .checked_sub(crate::state::ProjectTodoState::YANK_FEEDBACK_DURATION)
+            .expect("monotonic clock predates the test");
+        state.project_todos.yank_flash = Some((0, "wire the exporter".into(), lapsed));
+        let output = render_panel_styled(&mut state, 30, 3);
+        insta::assert_snapshot!(output, @"
+        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold].[fg:153,bold]m[fg:153,bold]d[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]1[fg:153,bold]/[fg:153,bold]2[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
+        [[fg:153,bg:236] [fg:153,bg:236]][fg:153,bg:236] [fg:153,bg:236]w[fg:255,bg:236]i[fg:255,bg:236]r[fg:255,bg:236]e[fg:255,bg:236] [fg:255,bg:236]t[fg:255,bg:236]h[fg:255,bg:236]e[fg:255,bg:236] [fg:255,bg:236]e[fg:255,bg:236]x[fg:255,bg:236]p[fg:255,bg:236]o[fg:255,bg:236]r[fg:255,bg:236]t[fg:255,bg:236]e[fg:255,bg:236]r[fg:255,bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236]
+        [[fg:240]✓[fg:240]][fg:240] [fg:240]s[fg:244,crossed]h[fg:244,crossed]i[fg:244,crossed]p[fg:244,crossed] [fg:244,crossed]i[fg:244,crossed]t[fg:244,crossed]
+        ");
     }
 }
