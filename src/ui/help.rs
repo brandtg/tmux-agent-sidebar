@@ -42,6 +42,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("j / k / ↑ / ↓", "Move selection"),
             ("PgUp / PgDn", "Page the list"),
             ("Space / x / Enter", "Check / uncheck in the file"),
+            ("y", "Copy the selected task"),
             ("H", "Show / hide completed"),
             ("w", "Wrap / truncate task text"),
             ("t / Esc", "Back to the list"),
@@ -246,7 +247,7 @@ mod tests {
         state.toggle_help_popup();
         let output = render_help_text(&mut state, 44, 64);
         insta::assert_snapshot!(output, @"
-        ╭ shortcuts · esc to close ────────────────╮
+        ╭ shortcuts · esc to close · j/k scrolls ──╮
         │ list                                     │
         │ j / k / ↑ / ↓      Move selection        │
         │ g / G              Jump to top / bottom  │
@@ -275,6 +276,7 @@ mod tests {
         │ PgUp / PgDn        Page the list         │
         │ Space / x / Enter  Check / uncheck in    │
         │                    the file              │
+        │ y                  Copy the selected task│
         │ H                  Show / hide completed │
         │ w                  Wrap / truncate task  │
         │                    text                  │
@@ -308,7 +310,6 @@ mod tests {
         │ c                  Toggle compact view   │
         │ w                  List non-agent panes  │
         │ ?                  Toggle this help      │
-        │ q                  Quit                  │
         ╰──────────────────────────────────────────╯
         ");
     }

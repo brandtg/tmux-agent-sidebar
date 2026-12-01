@@ -523,8 +523,9 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
 ///
 /// The section is a view onto the project's own checklist file: it
 /// navigates and toggles (Space / x / Enter flip the marker in the
-/// file), but offers no add, edit, reorder, or delete — the file is
-/// the editing surface, elsewhere. `H` flips the same shared
+/// file) and yanks (`y` copies the selected item), but offers no add,
+/// edit, reorder, or delete — the file is the editing surface,
+/// elsewhere. `H` flips the same shared
 /// hide-completed flag the manual panel uses and `w` flips the same
 /// shared text-wrap flag. Global keys it does not claim (q, c, ?, /)
 /// still work.
@@ -555,6 +556,12 @@ fn handle_project_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
         }
         KeyCode::PageUp => {
             state.page_project_todo_selection(-1);
+        }
+        // Yank: the selected item's text (checkbox stripped) to the
+        // clipboard, with the same accent row flash the manual panel's
+        // `y` gives. Read-only — the file is not touched.
+        KeyCode::Char('y') => {
+            state.yank_project_todo_selected();
         }
         KeyCode::Char('H') => state.toggle_todo_hide_completed(),
         // Global keys stay available, same Ctrl-C guard as elsewhere
@@ -1926,6 +1933,24 @@ mod tests {
         );
         assert!(!state.quit_requested);
         assert_eq!(state.todos.adding, None, "y must not open the add line");
+    }
+
+    #[test]
+    fn project_todo_y_with_nothing_selected_is_inert() {
+        // Same contract as the manual panel's `y`: with no project
+        // checklist items there is nothing to copy, the clipboard is
+        // never touched, and no row highlight is fabricated.
+        let mut state = state_with_three_panes();
+        handle_key_event(key(KeyCode::Char('T')), &mut state);
+        assert_eq!(state.focus_state.focus, Focus::ProjectTodos);
+
+        handle_key_event(key(KeyCode::Char('y')), &mut state);
+
+        assert!(
+            state.project_todos.yank_flash.is_none(),
+            "no selection, no feedback"
+        );
+        assert!(!state.quit_requested);
     }
 
     #[test]

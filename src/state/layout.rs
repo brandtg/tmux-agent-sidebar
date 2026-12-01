@@ -202,6 +202,7 @@ impl AppState {
             .is_some_and(|(_, at)| at.elapsed() < COPIED_FEEDBACK_DURATION);
         // A yanked todo row's accent highlight repaints until it lapses.
         let todo_yank_showing = self.todos.yank_flash_showing();
+        let project_todo_yank_showing = self.project_todos.yank_flash_showing();
         let modal_working = self.is_spawn_input_working() || self.is_remove_confirm_working();
         agent_animating
             || window_animating
@@ -209,6 +210,7 @@ impl AppState {
             || banner_showing
             || copied_showing
             || todo_yank_showing
+            || project_todo_yank_showing
             || modal_working
     }
 
