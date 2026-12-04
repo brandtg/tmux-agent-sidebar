@@ -92,8 +92,11 @@ right-aligned elapsed time) with the last prompt word-wrapped underneath it
 (capped at two detail lines). Status icons flash the same done/waiting
 attention colors as the sidebar rows — the frame redraws every 200ms so a
 finished turn reads as flashing, not static. The pane list itself still
-refreshes once a second while open. Typing narrows the list (fuzzy
-subsequence match, word-boundary and streak matches rank first); a left
+refreshes once a second while open. Typing narrows the list: every
+whitespace-separated word you type must appear contiguously (case-
+insensitive) in a row's visible fields — agent, repo/worktree, and the
+displayed title — so a query only keeps rows it visibly matches; the
+survivors rank by a word-boundary/streak scorer. A left
 click on an entry jumps straight to its pane (the sidebar's one-click
 agent-row convention), and the wheel steps the selection.
 
@@ -110,8 +113,8 @@ The popup size is configurable with `@sidebar_switch_width` /
 
 | Key                 | Action                                             |
 | ------------------- | -------------------------------------------------- |
-| type                | Filter the list (fuzzy match over all row fields)  |
-| `↑` / `↓` / `Ctrl-n` / `Ctrl-p` | Move the selection                      |
+| type                | Filter the list (case-insensitive substring over agent, repo/worktree, and the displayed title) |
+| `↑` / `↓` / `Ctrl-n` / `Ctrl-p` / `Ctrl-j` / `Ctrl-k` | Move the selection |
 | `←` / `→` / `Home` / `End` | Move the cursor within the query           |
 | `Enter`             | Close the popup and jump to the selected pane      |
 | `Ctrl-u` / `Ctrl-w` | Clear the query / delete the word before cursor    |
