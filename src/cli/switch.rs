@@ -1,10 +1,12 @@
 //! The `switch` subcommand: a native quick switcher over live agent panes.
 //!
 //! fzf-shaped but self-contained — the plugin ships a single binary with no
-//! runtime deps, so the fuzzy finder is a small scorer of our own (see
-//! [`fuzzy_score`]) and the UI is the same ratatui-in-a-tmux-popup pattern
-//! the overview uses. The pane list (one `list-panes -a` snapshot), the
-//! jump (`select_pane`'s switch-client → select-window → select-pane
+//! runtime deps, so the matcher is our own: a contiguous-substring gate
+//! over the row's visible fields plus a small subsequence scorer that
+//! ranks the survivors (see [`fuzzy_score`]), and the UI is the same
+//! ratatui-in-a-tmux-popup pattern the overview uses. The pane list (one
+//! `list-panes -a` snapshot), the jump (`select_pane`'s switch-client →
+//! select-window → select-pane
 //! chain, proven from inside the overview's popup), and the popup spawn
 //! (the `--popup --popup-client` pattern shared with the overview) are all
 //! reused; the new surface is just the query → rank → select loop.
@@ -123,7 +125,8 @@ const MRU_OPTION: &str = "@sidebar_switch_mru";
 const MRU_MAX: usize = 32;
 
 /// One agent pane as the switcher sees it: the identity the jump needs
-/// (the pane id) plus the searchable and renderable text.
+/// (the pane id) plus the renderable text; the searchable set is the
+/// identity line only (see [`SwitchEntry::haystack`]).
 struct SwitchEntry {
     pane_id: String,
     status: PaneStatus,
@@ -141,19 +144,16 @@ struct SwitchEntry {
     /// name, else the tmux session.
     title: String,
     /// Last prompt/response text the hook layer captured, whitespace-
-    /// collapsed to one line.
+    /// collapsed to one line. Rendered under the identity line, never
+    /// searched.
     prompt: String,
-    /// Everything searchable as one char sequence: the identity-line
-    /// vocabulary — agent label, repo/worktree label, and the three
-    /// session names (agent session title, tmux window, tmux session).
-    /// The prompt and the worktree branch are deliberately absent: a
-    /// query must only match what the row itself shows, or the filter
-    /// drops rows for reasons invisible on screen (a word mentioned
-    /// somewhere in the conversation killed its agent's row). The title
-    /// is one of the three names at a time, so window and tmux session
-    /// join it explicitly — all three stay searchable whichever one the
-    /// row displays. Matching happens against this ([`fuzzy_score`]
-    /// folds case itself).
+    /// Everything searchable as one char sequence: exactly the identity
+    /// line's visible vocabulary — agent label, repo/worktree label, and
+    /// the displayed title. The title is one of the three session names
+    /// at a time (agent session → window → tmux session), so whichever
+    /// name the row shows is searchable; the two it does not show are
+    /// not. Matching is a contiguous-substring gate against this — a
+    /// query only keeps rows it visibly matches (see [`SwitchState::requery`]).
     haystack: Vec<char>,
 }
 
@@ -180,20 +180,13 @@ fn entry_from_info(info: &PaneInfo) -> SwitchEntry {
         info.tmux_session.clone()
     };
     let prompt = info.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-    // The searchable set is the identity line and the names behind the
-    // title: agent, repo (worktree), and the agent-session / window /
-    // tmux-session names. The prompt is rendered below the line but
-    // never matched — filtering on conversation text made agents vanish
-    // for words the row does not show. The branch is likewise row-
-    // invisible (only the worktree name is displayed).
+    // The searchable set is the identity line and nothing else: agent,
+    // repo (worktree), and the one title the row displays. Hidden names
+    // (the window/tmux session the title did not pick), the branch, and
+    // the prompt are all row-invisible — matching any of them drops rows
+    // in for reasons nothing on screen explains.
     let mut haystack = String::new();
-    for field in [
-        info.agent.label(),
-        &repo_label,
-        &title,
-        info.window_name.as_str(),
-        info.tmux_session.as_str(),
-    ] {
+    for field in [info.agent.label(), &repo_label, &title] {
         if field.is_empty() {
             continue;
         }
@@ -307,28 +300,54 @@ const CONSECUTIVE_BONUS: i64 = 4;
 /// gap stops punishing after this many so one big jump cannot dominate.
 const GAP_PENALTY_CAP: i64 = 6;
 
+/// Case-fold one char for matching — ASCII and simple Unicode folds; the
+/// same simplification the scorer makes.
+fn fold_char(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+/// Whether one query token appears contiguously (case-insensitively) in
+/// the haystack. This is the match gate: a token like "work" must appear
+/// as the letters w-o-r-k in a row — scattered letters do not count, so
+/// "work" can no longer land on a title via Q**w**en → **o**n →
+/// spa**rk**. An empty token matches everything.
+fn haystack_contains_token(token: &[char], haystack: &[char]) -> bool {
+    if token.is_empty() {
+        return true;
+    }
+    haystack.windows(token.len()).any(|w| {
+        w.iter()
+            .zip(token)
+            .all(|(h, q)| fold_char(*h) == fold_char(*q))
+    })
+}
+
 /// Greedy subsequence score: each query char matches the earliest still-
 /// available target position, then earns bonuses for boundaries and
 /// streaks and pays for the gap it jumped. Case-insensitive. `None` when
 /// the query is not a subsequence at all; `Some(0)` for an empty query —
 /// everything matches, and the stable sort keeps collection order.
 ///
-/// Greedy-earliest is deliberately simple: the target is one short line
-/// of fields, not a document, and the stable tiebreak (score desc, then
-/// encounter order) is the behavior users expect from a switcher.
+/// This is the ranker, not the gate: [`SwitchState::requery`] first
+/// requires every query token to appear contiguously
+/// ([`haystack_contains_token`]), then this scores the survivors — a
+/// contiguous run beats a buried one via the boundary and streak
+/// bonuses. Greedy-earliest is deliberately simple: the target is one
+/// short line of fields, not a document, and the stable tiebreak (score
+/// desc, then encounter order) is the behavior users expect from a
+/// switcher.
 fn fuzzy_score(query: &[char], target: &[char]) -> Option<i64> {
     if query.is_empty() {
         return Some(0);
     }
-    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
     let mut score = 0i64;
     let mut prev: Option<usize> = None;
     let mut ti = 0usize;
     for &qc in query {
-        let ql = fold(qc);
+        let ql = fold_char(qc);
         let mut hit = None;
         while ti < target.len() {
-            if fold(target[ti]) == ql {
+            if fold_char(target[ti]) == ql {
                 hit = Some(ti);
                 break;
             }
@@ -389,15 +408,37 @@ impl SwitchState {
         state
     }
 
-    /// Re-rank against the current query. Ties keep entry order (the
-    /// sort is stable), so an empty query displays the recency order.
+    /// Re-rank against the current query. The gate first: every
+    /// whitespace-separated query token must appear contiguously (case-
+    /// folded) in an entry's haystack — see [`haystack_contains_token`].
+    /// Survivors rank by the subsequence scorer, one token at a time
+    /// (a token is a substring of the haystack, so the scorer always
+    /// finds an embedding; the `unwrap_or(0)` only keeps the compiler
+    /// honest), summed across tokens. Ties keep entry order (the sort
+    /// is stable), so an empty query displays the recency order.
     fn requery(&mut self) {
         let query: Vec<char> = self.query.chars().to_vec();
+        let tokens: Vec<Vec<char>> = query
+            .split(|c| c.is_whitespace())
+            .filter(|t| !t.is_empty())
+            .map(|t| t.to_vec())
+            .collect();
         let mut ranked: Vec<(usize, i64)> = self
             .entries
             .iter()
             .enumerate()
-            .filter_map(|(i, e)| fuzzy_score(&query, &e.haystack).map(|score| (i, score)))
+            .filter(|(_, e)| {
+                tokens
+                    .iter()
+                    .all(|t| haystack_contains_token(t, &e.haystack))
+            })
+            .map(|(i, e)| {
+                let score = tokens
+                    .iter()
+                    .map(|t| fuzzy_score(t, &e.haystack).unwrap_or(0))
+                    .sum();
+                (i, score)
+            })
             .collect();
         ranked.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
         self.ranked = ranked;
@@ -1402,7 +1443,11 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_matches_subsequences_case_insensitively() {
+    fn fuzzy_score_ranks_subsequences_case_insensitively() {
+        // fuzzy_score is the ranker, not the gate: requery first requires
+        // every token to appear contiguously (see the gate tests), then
+        // this scores survivors — so a scattered embedding still scores
+        // here even though it would never survive the gate.
         assert!(score("ccs", "Claude Code session").is_some());
         assert!(score("SW", "repo switcher").is_some());
         assert!(score("z", "Claude Code session").is_none());
@@ -1718,7 +1763,11 @@ mod tests {
         info.prompt = "do the thing".into();
         let entry = entry_from_info(&info);
         let haystack: String = entry.haystack.iter().collect();
-        assert_eq!(haystack, "claude project (wt) title win sess");
+        // Exactly the identity line: agent, repo (worktree), displayed
+        // title. The hidden names (window/tmux session the title did not
+        // pick), the branch, and the prompt are row-invisible and
+        // deliberately unsearchable.
+        assert_eq!(haystack, "claude project (wt) title");
         // The pane id is deliberately absent: jumping needs it, matching
         // does not (a typed "%1" must not summon pane %1).
         assert!(!haystack.contains("%1"));
@@ -1747,14 +1796,81 @@ mod tests {
         state.query.set("branchy");
         state.query_changed();
         assert!(state.ranked.is_empty());
-        // The displayed vocabulary still matches: the session title, the
-        // window and tmux session names (even when the title shadows
-        // them), and the repo/worktree label.
-        for query in ["alpha", "win", "sess", "wt", "project"] {
+        // The hidden names behind the title are row-invisible too: only
+        // "alpha" (the displayed title) is searchable, not the window or
+        // tmux session the title precedence passed over.
+        for query in ["win", "sess"] {
+            state.query.set(query);
+            state.query_changed();
+            assert!(state.ranked.is_empty(), "query '{query}' should not match");
+        }
+        // The displayed vocabulary still matches: the title and the
+        // repo/worktree label.
+        for query in ["alpha", "wt", "project"] {
             state.query.set(query);
             state.query_changed();
             assert_eq!(state.ranked.len(), 1, "query '{query}' should match");
         }
+    }
+
+    #[test]
+    fn scattered_letters_do_not_match() {
+        // The reported regression: query "work" kept an opencode row
+        // titled "Qwen4-35B-A3B-FP8 on dgx-spark-0" — the old whole-
+        // query subsequence match rode Q**w**en → **o**n → spa**rk**.
+        // The gate requires "work" contiguous, so the row drops.
+        let mut info = make_info(AgentType::OpenCode, PaneStatus::Running, "%1");
+        info.window_name = "config".into();
+        info.session_name = "Qwen4-35B-A3B-FP8 on dgx-spark-0".into();
+        let mut state = SwitchState::new(vec![entry_from_info(&info)], Vec::new(), None);
+        state.query.set("work");
+        state.query_changed();
+        assert!(state.ranked.is_empty());
+        // A token that is actually in the title still matches.
+        state.query.set("qwen");
+        state.query_changed();
+        assert_eq!(state.ranked.len(), 1);
+    }
+
+    #[test]
+    fn substring_gate_matches_midword_and_case_insensitively() {
+        let mut info = make_info(AgentType::OpenCode, PaneStatus::Running, "%1");
+        info.session_name = "Qwen4-35B-A3B-FP8 on dgx-spark-0".into();
+        let mut state = SwitchState::new(vec![entry_from_info(&info)], Vec::new(), None);
+        // Mid-word, case-folded both ways.
+        for query in ["PEN", "park", "FP8"] {
+            state.query.set(query);
+            state.query_changed();
+            assert_eq!(state.ranked.len(), 1, "query '{query}' should match");
+        }
+    }
+
+    #[test]
+    fn multi_token_query_requires_every_token() {
+        let mut work = make_info(AgentType::Claude, PaneStatus::Running, "%1");
+        work.session_name = "work-ff".into();
+        let mut config = make_info(AgentType::OpenCode, PaneStatus::Running, "%2");
+        config.path = "/home/user/config".into();
+        config.session_name = "config review".into();
+        let mut state = SwitchState::new(
+            vec![entry_from_info(&work), entry_from_info(&config)],
+            Vec::new(),
+            None,
+        );
+        // Both tokens must appear in a row: only %1 has "work" and...
+        // neither row has both — nothing matches.
+        state.query.set("work config");
+        state.query_changed();
+        assert!(state.ranked.is_empty());
+        // Split differently, %1 matches both tokens ("work", "ff").
+        state.query.set("work ff");
+        state.query_changed();
+        assert_eq!(state.ranked.len(), 1);
+        assert_eq!(state.selected_pane_id(), Some("%1"));
+        // A whitespace-only query behaves like an empty one.
+        state.query.set("   ");
+        state.query_changed();
+        assert_eq!(state.ranked.len(), 2);
     }
 
     // ─── keys ────────────────────────────────────────────────────────
