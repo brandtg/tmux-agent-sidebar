@@ -39,11 +39,11 @@
 //! about what you are searching for), and clearing the query falls back
 //! to the recency default.
 //!
-//! Keys: type to filter, ↑/↓ (or Ctrl-N/Ctrl-P) to move, Enter to jump —
-//! the popup closes and the invoking client lands on the pane — Esc or
-//! Ctrl-C to leave without jumping. Line editing is the shared
-//! [`LineEdit`] vocabulary (arrows, home/end, Ctrl-U clear, Ctrl-W kill
-//! word).
+//! Keys: type to filter, ↑/↓ (or Ctrl-N/Ctrl-P, Ctrl-J/Ctrl-K) to move,
+//! Enter to jump — the popup closes and the invoking client lands on the
+//! pane — Esc or Ctrl-C to leave without jumping. Line editing is the
+//! shared [`LineEdit`] vocabulary (arrows, home/end, Ctrl-U clear,
+//! Ctrl-W kill word).
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -143,9 +143,17 @@ struct SwitchEntry {
     /// Last prompt/response text the hook layer captured, whitespace-
     /// collapsed to one line.
     prompt: String,
-    /// Everything searchable as one char sequence: the fields above plus
-    /// the worktree branch and the tmux session/window names. Pre-lowered
-    /// matching happens against this ([`fuzzy_score`] folds case itself).
+    /// Everything searchable as one char sequence: the identity-line
+    /// vocabulary — agent label, repo/worktree label, and the three
+    /// session names (agent session title, tmux window, tmux session).
+    /// The prompt and the worktree branch are deliberately absent: a
+    /// query must only match what the row itself shows, or the filter
+    /// drops rows for reasons invisible on screen (a word mentioned
+    /// somewhere in the conversation killed its agent's row). The title
+    /// is one of the three names at a time, so window and tmux session
+    /// join it explicitly — all three stay searchable whichever one the
+    /// row displays. Matching happens against this ([`fuzzy_score`]
+    /// folds case itself).
     haystack: Vec<char>,
 }
 
@@ -172,16 +180,19 @@ fn entry_from_info(info: &PaneInfo) -> SwitchEntry {
         info.tmux_session.clone()
     };
     let prompt = info.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    // The searchable set is the identity line and the names behind the
+    // title: agent, repo (worktree), and the agent-session / window /
+    // tmux-session names. The prompt is rendered below the line but
+    // never matched — filtering on conversation text made agents vanish
+    // for words the row does not show. The branch is likewise row-
+    // invisible (only the worktree name is displayed).
     let mut haystack = String::new();
     for field in [
         info.agent.label(),
         &repo_label,
         &title,
-        info.worktree.name.as_str(),
-        info.worktree.branch.as_str(),
         info.window_name.as_str(),
         info.tmux_session.as_str(),
-        prompt.as_str(),
     ] {
         if field.is_empty() {
             continue;
@@ -518,6 +529,19 @@ fn handle_key(state: &mut SwitchState, key: KeyEvent) -> KeyOutcome {
             KeyOutcome::Continue
         }
         KeyCode::Char('n') if ctrl => {
+            state.move_selection(1);
+            KeyOutcome::Continue
+        }
+        // Ctrl-J / Ctrl-K mirror Ctrl-N / Ctrl-P — hands land in
+        // different places on the keyboard. Ctrl-J is byte 0x0A, which
+        // crossterm maps in raw mode to Char('j') + CONTROL (Enter is
+        // 0x0D — the same reasoning the todo reorder keys document in
+        // app/input.rs), so it can never collide with the Enter jump.
+        KeyCode::Char('k') if ctrl => {
+            state.move_selection(-1);
+            KeyOutcome::Continue
+        }
+        KeyCode::Char('j') if ctrl => {
             state.move_selection(1);
             KeyOutcome::Continue
         }
@@ -1694,13 +1718,43 @@ mod tests {
         info.prompt = "do the thing".into();
         let entry = entry_from_info(&info);
         let haystack: String = entry.haystack.iter().collect();
-        assert_eq!(
-            haystack,
-            "claude project (wt) title wt feat/wt win sess do the thing"
-        );
+        assert_eq!(haystack, "claude project (wt) title win sess");
         // The pane id is deliberately absent: jumping needs it, matching
         // does not (a typed "%1" must not summon pane %1).
         assert!(!haystack.contains("%1"));
+    }
+
+    #[test]
+    fn query_matches_only_identity_line_fields() {
+        let mut info = make_info(AgentType::Claude, PaneStatus::Running, "%1");
+        info.tmux_session = "sess".into();
+        info.window_name = "win".into();
+        info.worktree = WorktreeMetadata {
+            name: "wt".into(),
+            branch: "feat/branchy".into(),
+        };
+        info.session_name = "alpha".into();
+        info.prompt = "the conversation mentions zebra".into();
+        let mut state = SwitchState::new(vec![entry_from_info(&info)], Vec::new(), None);
+        // The prompt renders underneath the row but never matches:
+        // filtering on conversation text dropped agents for words the
+        // row itself does not show.
+        state.query.set("zebra");
+        state.query_changed();
+        assert!(state.ranked.is_empty());
+        // Same for the worktree branch — the row shows the worktree
+        // name, not the branch.
+        state.query.set("branchy");
+        state.query_changed();
+        assert!(state.ranked.is_empty());
+        // The displayed vocabulary still matches: the session title, the
+        // window and tmux session names (even when the title shadows
+        // them), and the repo/worktree label.
+        for query in ["alpha", "win", "sess", "wt", "project"] {
+            state.query.set(query);
+            state.query_changed();
+            assert_eq!(state.ranked.len(), 1, "query '{query}' should match");
+        }
     }
 
     // ─── keys ────────────────────────────────────────────────────────
@@ -1764,6 +1818,22 @@ mod tests {
         assert_eq!(state.selected, 1);
         handle_key(&mut state, ctrl(KeyCode::Char('p')));
         assert_eq!(state.selected, 0);
+    }
+
+    #[test]
+    fn ctrl_j_and_ctrl_k_mirror_the_arrows() {
+        let mut state = state(vec![entry("%1"), entry("%2")]);
+        handle_key(&mut state, ctrl(KeyCode::Char('j')));
+        assert_eq!(state.selected, 1);
+        // Off the top: clamped, same as the arrows.
+        handle_key(&mut state, ctrl(KeyCode::Char('k')));
+        handle_key(&mut state, ctrl(KeyCode::Char('k')));
+        assert_eq!(state.selected, 0);
+        // The chords move instead of typing into the query — Ctrl-J is
+        // raw-mode 0x0A and must never act as Enter or a literal 'j'.
+        assert_eq!(state.query.content(), "");
+        handle_key(&mut state, ctrl(KeyCode::Char('j')));
+        assert_eq!(state.selected, 1);
     }
 
     #[test]

@@ -110,8 +110,8 @@ The popup size is configurable with `@sidebar_switch_width` /
 
 | Key                 | Action                                             |
 | ------------------- | -------------------------------------------------- |
-| type                | Filter the list (fuzzy match over all row fields)  |
-| `↑` / `↓` / `Ctrl-n` / `Ctrl-p` | Move the selection                      |
+| type                | Filter the list (fuzzy match over agent, repo/worktree, and session/window/tmux names) |
+| `↑` / `↓` / `Ctrl-n` / `Ctrl-p` / `Ctrl-j` / `Ctrl-k` | Move the selection |
 | `←` / `→` / `Home` / `End` | Move the cursor within the query           |
 | `Enter`             | Close the popup and jump to the selected pane      |
 | `Ctrl-u` / `Ctrl-w` | Clear the query / delete the word before cursor    |
