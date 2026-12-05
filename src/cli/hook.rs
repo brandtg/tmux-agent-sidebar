@@ -259,20 +259,40 @@ fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> (i32, bool) 
         AgentEvent::SubagentStart {
             agent_type,
             agent_id,
+            child_session_id,
             ..
         } => {
             // No id → the event is dropped unread (see on_subagent_start):
             // a pure no-op, not worth a sidebar poke.
             let mutated = agent_id.as_deref().is_some_and(|id| !id.is_empty());
             (
-                handlers::on_subagent_start(pane, &agent_type, agent_id.as_deref()),
+                handlers::on_subagent_start(
+                    pane,
+                    &agent_type,
+                    agent_id.as_deref(),
+                    child_session_id.as_deref(),
+                ),
                 mutated,
             )
         }
-        AgentEvent::SubagentStop { agent_id, .. } => {
-            let mutated = agent_id.as_deref().is_some_and(|id| !id.is_empty());
+        AgentEvent::SubagentStop {
+            agent_id,
+            child_session_id,
+            ..
+        } => {
+            // Either key can drain: `agent_id` for agents whose stop payload
+            // carries it, the child session id for Hermes (whose stop payload
+            // never carries a subagent id). Same optimistic `mutated` rule as
+            // the id-only path: a drain key present means a write is likely.
+            let mutated = agent_id.as_deref().is_some_and(|id| !id.is_empty())
+                || child_session_id.as_deref().is_some_and(|s| !s.is_empty());
             (
-                handlers::on_subagent_stop(pane, agent_id.as_deref(), None),
+                handlers::on_subagent_stop(
+                    pane,
+                    agent_id.as_deref(),
+                    child_session_id.as_deref(),
+                    None,
+                ),
                 mutated,
             )
         }

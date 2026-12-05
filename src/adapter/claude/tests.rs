@@ -390,6 +390,7 @@ fn subagent_start() {
         AgentEvent::SubagentStart {
             agent_type: "Explore".into(),
             agent_id: None,
+            child_session_id: None,
             session_id: None,
         }
     );
@@ -404,6 +405,7 @@ fn subagent_start_captures_agent_id() {
         AgentEvent::SubagentStart {
             agent_type: "Explore".into(),
             agent_id: Some("sub-42".into()),
+            child_session_id: None,
             session_id: Some("sess-9".into()),
         }
     );
@@ -424,6 +426,7 @@ fn subagent_stop() {
         AgentEvent::SubagentStop {
             agent_type: "Plan".into(),
             agent_id: None,
+            child_session_id: None,
             last_message: "".into(),
             transcript_path: "".into(),
             session_id: None,
@@ -446,6 +449,7 @@ fn subagent_stop_captures_full_payload() {
         AgentEvent::SubagentStop {
             agent_type: "Explore".into(),
             agent_id: Some("sub-42".into()),
+            child_session_id: None,
             last_message: "Found the bug at main.rs:42".into(),
             transcript_path: "/tmp/sub-transcript.json".into(),
             session_id: Some("sess-9".into()),

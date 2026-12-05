@@ -251,6 +251,9 @@ impl EventAdapter for ClaudeAdapter {
                 Some(AgentEvent::SubagentStart {
                     agent_type: agent_type.into(),
                     agent_id: optional_str(input, "agent_id"),
+                    // Claude's payload has no separate child-session field:
+                    // `agent_id` is the child's identity and its drain key.
+                    child_session_id: None,
                     session_id: optional_str(input, "session_id"),
                 })
             }
@@ -262,6 +265,7 @@ impl EventAdapter for ClaudeAdapter {
                 Some(AgentEvent::SubagentStop {
                     agent_type: agent_type.into(),
                     agent_id: optional_str(input, "agent_id"),
+                    child_session_id: None,
                     last_message: json_str(input, "last_assistant_message").into(),
                     transcript_path: json_str(input, "agent_transcript_path").into(),
                     session_id: optional_str(input, "session_id"),

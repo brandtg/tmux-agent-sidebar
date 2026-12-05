@@ -93,11 +93,27 @@ pub enum AgentEvent {
     SubagentStart {
         agent_type: String,
         agent_id: Option<String>,
+        /// The child's own session id, distinct from the parent-level
+        /// `session_id` below. Hermes' `subagent_start` carries both
+        /// `child_subagent_id` and `child_session_id`; its stop event
+        /// carries only the session id (see [`Self::SubagentStop`]), so
+        /// the start handler records this mapping and the stop handler
+        /// uses it to find the entry to drain when no subagent id is
+        /// available.
+        child_session_id: Option<String>,
         session_id: Option<String>,
     },
     SubagentStop {
         agent_type: String,
         agent_id: Option<String>,
+        /// The child's own session id — the drain key when `agent_id` is
+        /// absent. Hermes' `subagent_stop` wire payload never carries
+        /// `child_subagent_id` (only `child_session_id`, `child_role`,
+        /// `child_summary`, `child_status`, `tool_call_history`,
+        /// `duration_ms`), so without this field every Hermes child stop
+        /// would drop unread and its `@pane_subagents` entry would strand
+        /// the row as a phantom live subagent forever.
+        child_session_id: Option<String>,
         last_message: String,
         transcript_path: String,
         session_id: Option<String>,
@@ -314,11 +330,13 @@ mod tests {
             AgentEvent::SubagentStart {
                 agent_type: "Explore".into(),
                 agent_id: Some("sub-1".into()),
+                child_session_id: None,
                 session_id: Some("s-sub-start".into()),
             },
             AgentEvent::SubagentStop {
                 agent_type: "Explore".into(),
                 agent_id: Some("sub-1".into()),
+                child_session_id: None,
                 last_message: String::new(),
                 transcript_path: String::new(),
                 session_id: Some("s-sub-stop".into()),
