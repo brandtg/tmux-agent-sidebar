@@ -101,6 +101,15 @@ pub const PANE_SUBAGENTS: &str = "@pane_subagents";
 /// child's session id and route through this list (see
 /// `cli::hook::resolve`). Cleared only on real session teardown.
 pub const PANE_SUBAGENT_ROUTES: &str = "@pane_subagent_routes";
+/// Comma-separated `child_session_id:id` mapping recorded at subagent
+/// start, drained at stop. Hermes' `subagent_stop` payload never carries
+/// `child_subagent_id` (only `child_session_id`, role, summary, status…),
+/// so the stop handler resolves the drain key for [`PANE_SUBAGENTS`]
+/// through this list instead of dropping the event. Unlike the routing
+/// copy it lives and dies with the liveness guard: appended under the
+/// same per-pane flock, drained entry-by-entry as children stop, and
+/// cleared wherever [`PANE_SUBAGENTS`] is cleared.
+pub const PANE_SUBAGENT_SESSIONS: &str = "@pane_subagent_sessions";
 /// Reason the pane is in `waiting` status (`permission`,
 /// `session_resumed`, etc.).
 pub const PANE_WAIT_REASON: &str = "@pane_wait_reason";
@@ -157,6 +166,7 @@ pub const AGENT_PANE_META_KEYS: &[&str] = &[
     PANE_PROMPT_SOURCE,
     PANE_SUBAGENTS,
     PANE_SUBAGENT_ROUTES,
+    PANE_SUBAGENT_SESSIONS,
     PANE_CWD,
     PANE_LAUNCH_CWD,
     PANE_PERMISSION_MODE,

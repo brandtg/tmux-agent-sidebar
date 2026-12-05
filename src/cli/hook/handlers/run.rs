@@ -318,6 +318,7 @@ pub(in crate::cli::hook) fn on_stop(
         let children_live = ctx.agent == crate::tmux::HERMES_AGENT && !subagents.is_empty();
         if !children_live {
             tmux::unset_pane_option(pane, tmux::PANE_SUBAGENTS);
+            tmux::unset_pane_option(pane, tmux::PANE_SUBAGENT_SESSIONS);
         }
         children_live
     });
@@ -420,6 +421,7 @@ pub(in crate::cli::hook) fn on_stop_failure(
         let children_live = ctx.agent == crate::tmux::HERMES_AGENT && !subagents.is_empty();
         if !children_live {
             tmux::unset_pane_option(pane, tmux::PANE_SUBAGENTS);
+            tmux::unset_pane_option(pane, tmux::PANE_SUBAGENT_SESSIONS);
         }
         children_live
     });
@@ -1060,6 +1062,7 @@ mod tests {
             tmux::PANE_SUBAGENTS,
             "general-purpose:sub-1,general-purpose:sub-2",
         );
+        tmux::test_mock::set(pane, tmux::PANE_SUBAGENT_SESSIONS, "child-sess-1:sub-1");
         let ctx = AgentContext {
             agent: "claude",
             cwd: "/repo",
@@ -1082,6 +1085,10 @@ mod tests {
         assert!(
             !tmux::test_mock::contains(pane, tmux::PANE_SUBAGENTS),
             "parent Stop must clear stale subagent list"
+        );
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_SUBAGENT_SESSIONS),
+            "parent Stop must clear the session mapping with the liveness list"
         );
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
@@ -1140,6 +1147,7 @@ mod tests {
             tmux::PANE_SUBAGENTS,
             "general-purpose:sub-1,general-purpose:sub-2",
         );
+        tmux::test_mock::set(pane, tmux::PANE_SUBAGENT_SESSIONS, "child-sess-1:sub-1");
         let ctx = AgentContext {
             agent: "claude",
             cwd: "/repo",
@@ -1176,6 +1184,7 @@ mod tests {
         let _guard = tmux::test_mock::install();
         let pane = "%STOPFAIL_HERMES_CHILDREN";
         tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, "delegate:child-1");
+        tmux::test_mock::set(pane, tmux::PANE_SUBAGENT_SESSIONS, "child-sess-1:child-1");
         let log_path = crate::activity::log_file_path(pane);
         let _ = fs::remove_file(&log_path);
         let ctx = AgentContext {
@@ -1200,6 +1209,11 @@ mod tests {
             tmux::test_mock::get(pane, tmux::PANE_SUBAGENTS).as_deref(),
             Some("delegate:child-1"),
             "live Hermes children must survive StopFailure"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_SUBAGENT_SESSIONS).as_deref(),
+            Some("child-sess-1:child-1"),
+            "the session mapping must survive alongside the liveness list"
         );
         let log = fs::read_to_string(&log_path).unwrap_or_default();
         assert!(
@@ -1291,6 +1305,7 @@ mod tests {
         let _guard = tmux::test_mock::install();
         let pane = "%STOP_HERMES_CHILDREN";
         tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, "leaf:child-1");
+        tmux::test_mock::set(pane, tmux::PANE_SUBAGENT_SESSIONS, "child-sess-1:child-1");
         tmux::test_mock::set(pane, tmux::PANE_STARTED_AT, "123");
         let ctx = AgentContext {
             agent: "hermes",
@@ -1315,6 +1330,11 @@ mod tests {
             tmux::test_mock::get(pane, tmux::PANE_SUBAGENTS).as_deref(),
             Some("leaf:child-1"),
             "async children must survive the parent Stop so the final SubagentStop can drain them"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_SUBAGENT_SESSIONS).as_deref(),
+            Some("child-sess-1:child-1"),
+            "the session mapping must survive so the final SubagentStop can drain it"
         );
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),

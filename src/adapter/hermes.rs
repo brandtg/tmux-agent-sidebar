@@ -236,6 +236,7 @@ impl EventAdapter for HermesAdapter {
                 Some(AgentEvent::SubagentStart {
                     agent_type: role.into(),
                     agent_id: optional_str(&extra(input), "child_subagent_id"),
+                    child_session_id: optional_str(&extra(input), "child_session_id"),
                     session_id: optional_str(input, "session_id"),
                 })
             }
@@ -250,6 +251,12 @@ impl EventAdapter for HermesAdapter {
                 Some(AgentEvent::SubagentStop {
                     agent_type: role.into(),
                     agent_id: optional_str(&extra(input), "child_subagent_id"),
+                    // Hermes' stop payload never carries `child_subagent_id`
+                    // (upstream fires it with `child_session_id`, `child_role`,
+                    // `child_summary`, `child_status`, `tool_call_history`,
+                    // `duration_ms` only) — the session id is the drain key
+                    // the start handler recorded the entry under.
+                    child_session_id: optional_str(&extra(input), "child_session_id"),
                     last_message: json_str(&extra(input), "child_summary").into(),
                     transcript_path: String::new(),
                     session_id: optional_str(input, "session_id"),
@@ -642,7 +649,7 @@ mod tests {
                 "subagent-start",
                 &payload(
                     "subagent_start",
-                    json!({"child_role": "leaf", "child_subagent_id": "sa-1", "child_goal": "do it"}),
+                    json!({"child_role": "leaf", "child_subagent_id": "sa-1", "child_session_id": "child-sess-1", "child_goal": "do it"}),
                 ),
             )
             .unwrap();
@@ -650,32 +657,42 @@ mod tests {
             AgentEvent::SubagentStart {
                 agent_type,
                 agent_id,
+                child_session_id,
                 session_id,
             } => {
                 assert_eq!(agent_type, "leaf");
                 assert_eq!(agent_id, Some("sa-1".into()));
+                assert_eq!(child_session_id, Some("child-sess-1".into()));
                 assert_eq!(session_id, Some("sess_h1".into()));
             }
             other => panic!("expected SubagentStart, got {:?}", other),
         }
 
+        // The real Hermes stop contract (tools/delegate_tool_results.py
+        // `_fire_subagent_stop_hooks`): `child_session_id` + role/summary/
+        // status, and NO `child_subagent_id` — the session id is the only
+        // key that identifies the child on stop.
         let stop = adapter
             .parse(
                 "subagent-stop",
                 &payload(
                     "subagent_stop",
-                    json!({"child_role": "leaf", "child_summary": "done", "child_status": "completed"}),
+                    json!({"child_role": "leaf", "child_session_id": "child-sess-1", "child_summary": "done", "child_status": "completed"}),
                 ),
             )
             .unwrap();
         match stop {
             AgentEvent::SubagentStop {
                 agent_type,
+                agent_id,
+                child_session_id,
                 last_message,
                 session_id,
                 ..
             } => {
                 assert_eq!(agent_type, "leaf");
+                assert_eq!(agent_id, None, "the stop payload carries no subagent id");
+                assert_eq!(child_session_id, Some("child-sess-1".into()));
                 assert_eq!(last_message, "done");
                 assert_eq!(session_id, Some("sess_h1".into()));
             }
