@@ -371,10 +371,50 @@ impl AppState {
         }
     }
 
+    /// Whether the section would render anything for the focused
+    /// project: a discovered checklist file carrying items (or a
+    /// surfaced error row). Mirrors the exact gate
+    /// [`crate::ui::panes::project_todo::panel_height`] applies, so
+    /// `T` never opens or focuses a section that draws zero rows.
+    fn project_section_can_render(&self) -> bool {
+        self.project_todos.path.is_some()
+            && (self.project_todos.total_count() > 0 || self.project_todos.error.is_some())
+    }
+
+    /// `T` pressed with nothing to show: explain instead of opening an
+    /// invisible section. Opening (and focusing) a zero-row section is
+    /// how the shared flag once got stuck off — the user sees no
+    /// change, presses `T` again, and the "focused → close" step
+    /// persists the closure to every sidebar.
+    fn flash_missing_checklist(&mut self) {
+        let name = self
+            .resolve_project_dir()
+            .as_deref()
+            .and_then(|dir| dir.file_name())
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "the focused project".to_string());
+        let msg = if self.project_todos.path.is_some() {
+            format!("checklist in {name} is empty")
+        } else {
+            format!("no checklist file in {name}")
+        };
+        self.set_flash(msg);
+    }
+
     /// Three-state `T` behavior, mirroring `t` for the manual panel:
-    /// hidden → open + focus; focused → close; visible → focus.
+    /// hidden → open + focus; focused → close; visible → focus. The
+    /// open and focus steps skip when the focused project has no
+    /// checklist file — the section would render zero rows, and
+    /// opening it invisibly lets the next `T` close (and globally
+    /// persist) a section the user never saw; the flash explains
+    /// instead. Closing a focused section stays unconditional: the
+    /// user is looking at it.
     pub fn toggle_project_todo_panel(&mut self) {
         if !self.project_todos.visible {
+            if !self.project_section_can_render() {
+                self.flash_missing_checklist();
+                return;
+            }
             self.global.set_project_todos_visible(true);
             self.project_todos.visible = true;
             self.focus_state.focus = Focus::ProjectTodos;
@@ -385,6 +425,10 @@ impl AppState {
             self.project_todos.visible = false;
             self.focus_state.focus = Focus::Panes;
         } else {
+            if !self.project_section_can_render() {
+                self.flash_missing_checklist();
+                return;
+            }
             self.focus_state.focus = Focus::ProjectTodos;
             self.project_todos
                 .clamp_selection(self.global.todo_hide_completed);
@@ -955,6 +999,7 @@ mod tests {
     fn three_state_toggle_opens_focuses_and_closes() {
         let _tmux_down = crate::tmux::test_fail_tmux::install();
         let mut state = AppState::new("%99".into());
+        state.project_todos.path = Some(std::path::PathBuf::from("/repo/todo.txt"));
         state.project_todos.items.push(item("one", false, 0));
 
         state.toggle_project_todo_panel();
@@ -971,6 +1016,79 @@ mod tests {
         state.toggle_project_todo_panel();
         assert!(state.project_todos.visible);
         assert_eq!(state.focus_state.focus, Focus::ProjectTodos);
+    }
+
+    #[test]
+    fn t_without_a_checklist_flashes_instead_of_opening() {
+        let _tmux_down = crate::tmux::test_fail_tmux::install();
+        let mut state = AppState::new("%99".into());
+
+        // Hidden section, nothing discovered: `T` must not open (and
+        // focus) a zero-row section — the next `T` would then close it
+        // and persist the closure to every sidebar. The flash names
+        // the focused project's repo.
+        state.repo_groups = vec![group("alpha", &[("%1", "/repo/alpha")])];
+        state.focus_state.focused_pane_id = Some("%1".into());
+        state.toggle_project_todo_panel();
+        assert!(!state.project_todos.visible);
+        assert_eq!(state.focus_state.focus, Focus::Panes);
+        let (kind, msg) = state.take_flash().expect("a flash explains why");
+        assert_eq!(kind, crate::state::FlashKind::Info);
+        assert!(msg.contains("no checklist file"), "{msg}");
+        assert!(msg.contains("alpha"), "{msg}");
+
+        // Same gate on the visible-but-unfocused path: `T` focuses
+        // only when there is something to show.
+        state.project_todos.visible = true;
+        state.toggle_project_todo_panel();
+        assert_eq!(state.focus_state.focus, Focus::Panes);
+        assert!(state.take_flash().is_some());
+    }
+
+    #[test]
+    fn t_opens_when_the_project_has_a_checklist() {
+        let _tmux_down = crate::tmux::test_fail_tmux::install();
+        let mut state = AppState::new("%99".into());
+        state.project_todos.path = Some(std::path::PathBuf::from("/repo/todo.txt"));
+        state.project_todos.items.push(item("one", false, 0));
+
+        state.toggle_project_todo_panel();
+        assert!(state.project_todos.visible);
+        assert_eq!(state.focus_state.focus, Focus::ProjectTodos);
+        assert!(state.take_flash().is_none());
+    }
+
+    #[test]
+    fn t_on_an_empty_checklist_says_so_instead_of_opening() {
+        let _tmux_down = crate::tmux::test_fail_tmux::install();
+        let mut state = AppState::new("%99".into());
+        // A discovered file with zero parsed items renders no rows —
+        // same gate as a missing file, but the flash says "empty"
+        // rather than claiming the project has no checklist file.
+        state.project_todos.path = Some(std::path::PathBuf::from("/repo/todo.txt"));
+
+        state.toggle_project_todo_panel();
+        assert!(!state.project_todos.visible);
+        let (_, msg) = state.take_flash().expect("a flash explains why");
+        assert!(msg.contains("empty"), "{msg}");
+        assert!(!msg.contains("no checklist file"), "{msg}");
+    }
+
+    #[test]
+    fn t_closes_a_focused_section_even_when_it_rendered_nothing() {
+        // The focus moved to a project without a checklist while the
+        // section stayed focused (refresh cleared the list, focus did
+        // not): closing stays the documented "focused → close" step —
+        // the user is looking at the section and pressing `T` means
+        // it. The gate only guards opening and entering.
+        let _tmux_down = crate::tmux::test_fail_tmux::install();
+        let mut state = AppState::new("%99".into());
+        state.project_todos.visible = true;
+        state.focus_state.focus = Focus::ProjectTodos;
+
+        state.toggle_project_todo_panel();
+        assert!(!state.project_todos.visible);
+        assert_eq!(state.focus_state.focus, Focus::Panes);
     }
 
     #[test]

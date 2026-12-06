@@ -26,7 +26,7 @@ description: Every shortcut in the sidebar, the worktree spawn modal, and the cl
 | `c`            | Toggle compact view (one line per agent)                      |
 | `w`            | Toggle listing non-agent panes (long-running tasks); while a TODO panel has focus, toggles task-text wrap instead |
 | `t`            | Open the TODO panel; focus it when open, close it when focused |
-| `T`            | Open / close the project TODO section (focused project's checklist file) |
+| `T`            | Open / close the project TODO section (focused project's checklist file); when the focused project has no checklist file it explains instead of opening |
 | `f`            | Flag / unflag the selected agent (orange inbox-pin marker)    |
 | `?`            | Show keyboard reference popup                                 |
 | `Esc`          | Return focus or close the popup                               |
