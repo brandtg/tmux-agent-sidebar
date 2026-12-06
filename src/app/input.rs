@@ -1939,8 +1939,17 @@ mod tests {
     fn project_todo_y_with_nothing_selected_is_inert() {
         // Same contract as the manual panel's `y`: with no project
         // checklist items there is nothing to copy, the clipboard is
-        // never touched, and no row highlight is fabricated.
+        // never touched, and no row highlight is fabricated. (A
+        // populated-list yank would shell out to real tmux, so the
+        // success path is covered by the `record_project_todo_yank`
+        // policy tests in state/project_todo.rs instead.)
+        //
+        // The section focuses only when it renders something; the
+        // error row is the zero-item state that still renders, so it
+        // carries the fixture into the focused panel.
         let mut state = state_with_three_panes();
+        state.project_todos.path = Some(std::path::PathBuf::from("/repo/todo.txt"));
+        state.project_todos.error = Some("read failed: boom".into());
         handle_key_event(key(KeyCode::Char('T')), &mut state);
         assert_eq!(state.focus_state.focus, Focus::ProjectTodos);
 
