@@ -18,6 +18,17 @@
 //! again. The fallback re-resolves the pane from the payload's session
 //! id, which every Claude hook payload carries:
 //!
+//! Hermes has the mirror-image env trap: its shell hooks fire from the
+//! profile's shared gateway daemon (the turn loop lives there), so
+//! `$TMUX_PANE` is the pane that happened to launch the gateway first —
+//! correct for that one TUI and wrong for every other (observed live
+//! 2026-12-05: two hermes TUIs in windows 1 and 3 of one tmux session;
+//! every window-3 event arrived stamped with window 1's pane). Hermes
+//! events therefore try the TUI session map before the env route: each
+//! TUI process exports its active session id (a scratch file the TUI
+//! rewrites on every session change) next to `TMUX_PANE`, and that pair
+//! is ground truth (see `hermes_session_pane`).
+//!
 //! 1. Exact binding: the pane whose `@pane_session_id` equals the
 //!    payload's session id. Trusted — the pane claims this session.
 //! 2. Subagent entry: the pane whose `@pane_subagent_routes` list
@@ -67,6 +78,15 @@ pub(crate) enum PaneRoute {
     /// semantics do not fork per-OS.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Inherited,
+    /// Resolved via the hermes TUI session map: the payload's session id
+    /// matched the active-session file of a live hermes TUI process on
+    /// this tmux server. Ground truth — the TUI owns the session — so
+    /// identity writes are allowed; re-binding the true pane is what
+    /// heals the bindings the gateway-stamped env route corrupted.
+    /// Constructed on Linux only (the map reads /proc), same as
+    /// [`PaneRoute::Inherited`].
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    SessionMap,
     /// Resolved via a subagent-list entry — a guess that must not
     /// rewrite the pane's session identity.
     Guessed,
@@ -97,6 +117,19 @@ pub(crate) fn resolve_hook_pane(agent: &str, session_id: Option<&str>) -> (Strin
     // a bound pane or a route entry (audit 2026-11-25 M-hook-4; the same
     // fix `handle_activity_log` got per audit 2026-11-16 #6).
     let agent = crate::event::canonical_agent_name(agent).unwrap_or(agent);
+    // Hermes first: the gateway daemon's `$TMUX_PANE` names whichever
+    // pane launched it, not the TUI whose turn fired this event (see the
+    // module docs), so the env route below would pin every TUI's events
+    // to that one pane. The session map is authoritative when it has the
+    // payload's session id; everything else falls through to the env
+    // route, which stays correct for non-TUI hermes runs spawned in-pane.
+    #[cfg(target_os = "linux")]
+    if agent == crate::tmux::HERMES_AGENT
+        && let Some(sid) = session_id.filter(|sid| !sid.is_empty())
+        && let Some(pane) = hermes_session_pane(sid)
+    {
+        return (pane, PaneRoute::SessionMap);
+    }
     if let Ok(pane) = std::env::var("TMUX_PANE")
         && !pane.is_empty()
     {
@@ -294,6 +327,113 @@ fn proc_environ(pid: u32) -> Option<Vec<(String, String)>> {
             .collect(),
     )
 }
+
+// ─── hermes TUI session map (Linux only: /proc reads) ───────────────────────
+//
+// Hermes fires its shell hooks from the profile's shared gateway daemon
+// (`hermes gateway run`): the turn loop that invokes the hooks lives in
+// the gateway, so every hook inherits the gateway's environment —
+// including the `TMUX_PANE` of whichever pane happened to launch the
+// gateway first. With two hermes TUIs in one tmux session, every later
+// TUI's events arrived stamped with the first pane and overwrote its row
+// (observed live 2026-12-05, windows 1 and 3 of session Qwen4).
+//
+// The ground truth lives in the TUI process tree instead: the launcher
+// exports `HERMES_TUI_ACTIVE_SESSION_FILE` — a scratch JSON the TUI
+// rewrites on every session create/attach/resume (`writeActiveSessionFile`
+// in `ui-tui`) — alongside `TMUX_PANE` into the TUI process. Scanning
+// /proc for processes carrying both yields the authoritative
+// session→pane mapping, independent of which process spawned the hook.
+
+/// The pane whose live hermes TUI currently hosts `session_id`.
+///
+/// `None` also covers ambiguity — two TUIs attached to one session
+/// (resuming the same session in two panes) must not route to either:
+/// like `pick_bound`, an ambiguous match drops the event into the
+/// ordinary routes rather than compounding the corruption.
+///
+/// Cost: one `/proc/<pid>/environ` read per readable process per hermes
+/// event. The TUI itself already snapshots every process each poll tick,
+/// so the per-event spend is in line with the rest of the pipeline.
+#[cfg(target_os = "linux")]
+fn hermes_session_pane(session_id: &str) -> Option<String> {
+    hermes_session_pane_against(session_id, &own_tmux_socket()?)
+}
+
+/// [`hermes_session_pane`] against an explicit socket — the scan itself,
+/// split out so tests can drive it with a known socket instead of the
+/// harness's own (which may or may not sit in a tmux pane, and shares
+/// the process env with the env-mutating `own_tmux_socket` test).
+#[cfg(target_os = "linux")]
+fn hermes_session_pane_against(session_id: &str, own_socket: &str) -> Option<String> {
+    let mut panes: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        // Unreadable (kernel threads, other users, vanished): not a TUI
+        // we can see — skip rather than abort the scan.
+        let Some(env) = proc_environ(pid) else {
+            continue;
+        };
+        let Some(file) =
+            env_value(&env, "HERMES_TUI_ACTIVE_SESSION_FILE").filter(|file| !file.is_empty())
+        else {
+            continue;
+        };
+        let Some(pane) = env_value(&env, "TMUX_PANE").filter(|pane| !pane.is_empty()) else {
+            continue;
+        };
+        // Server isolation: a TUI on another socket (the user's live
+        // server, seen from a scoped-server test) must never claim the
+        // event — the same guard the ancestry walk applies to ancestors.
+        let socket_matches = env_value(&env, "TMUX")
+            .and_then(|tmux| tmux.split(',').next())
+            .is_some_and(|socket| socket == own_socket);
+        if !socket_matches {
+            continue;
+        }
+        if parse_active_session_file(file).is_some_and(|sid| sid == session_id) {
+            panes.push(pane.to_string());
+        }
+    }
+    // Several processes of one TUI (node, the gateway it spawned, tool
+    // children) all carry the same pair — dedupe them. What must remain
+    // is exactly one pane; anything else is ambiguous.
+    panes.sort_unstable();
+    panes.dedup();
+    match panes.as_slice() {
+        [pane] => Some(pane.clone()),
+        _ => None,
+    }
+}
+
+/// The `session_id` inside a `HERMES_TUI_ACTIVE_SESSION_FILE` scratch
+/// JSON (`{"session_id": "…"}`, written by the TUI on every session
+/// change). Reads are capped: the path comes from a process environment,
+/// so a cap keeps a spoofed or device-backed path from becoming an
+/// unbounded read.
+#[cfg(target_os = "linux")]
+fn parse_active_session_file(path: &str) -> Option<String> {
+    use std::io::Read;
+
+    let mut raw = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(HERMES_SESSION_FILE_MAX_BYTES)
+        .read_to_end(&mut raw)
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    value
+        .get("session_id")?
+        .as_str()
+        .filter(|sid| !sid.is_empty())
+        .map(str::to_string)
+}
+
+/// Scratch session files are ~70 bytes; 64 KiB is generous headroom.
+#[cfg(target_os = "linux")]
+const HERMES_SESSION_FILE_MAX_BYTES: u64 = 64 * 1024;
 
 /// The pane that has already bound this exact session id — at most one
 /// can exist, and a pane whose agent label differs belongs to another
@@ -589,8 +729,19 @@ mod tests {
             // socket base is `TMUX_TMPDIR` or `/tmp` only, so a host
             // with a redirected `TMPDIR` still resolves the stock
             // `/tmp/tmux-<uid>/default`.
+            //
+            // The redirected TMPDIR must point at a directory that
+            // exists for the whole mutation window: `cargo test --lib`
+            // runs tests on parallel threads, and any test creating a
+            // tempfile during the window (park's tempdir() raced this
+            // exact window, 2026-12-05) reads `TMPDIR` too and would
+            // fail with NotFound on a path we never created. The path
+            // is fixed and process-independent because `temp_dir()`
+            // itself consults `TMPDIR` — unusable mid-mutation.
             std::env::remove_var("TMUX_TMPDIR");
-            std::env::set_var("TMPDIR", "/tmp/tmpdir-fallback");
+            let fallback = std::path::Path::new("/tmp/hermes-socket-fallback");
+            let created_fallback = std::fs::create_dir_all(fallback).is_ok();
+            std::env::set_var("TMPDIR", fallback);
             assert_eq!(
                 own_tmux_socket().as_deref(),
                 Some(format!("/tmp/tmux-{uid}/default").as_str())
@@ -598,6 +749,9 @@ mod tests {
 
             // Neither set: `/tmp`.
             std::env::remove_var("TMPDIR");
+            if created_fallback {
+                let _ = std::fs::remove_dir(fallback);
+            }
             assert_eq!(
                 own_tmux_socket().as_deref(),
                 Some(format!("/tmp/tmux-{uid}/default").as_str())
@@ -616,5 +770,143 @@ mod tests {
                 None => std::env::remove_var("TMPDIR"),
             }
         }
+    }
+
+    // ─── hermes TUI session map (Linux: /proc) ───────────────────────
+
+    /// A scratch active-session file the way the hermes TUI writes it
+    /// (`{"session_id": "…"}`), at a path unique to this test run;
+    /// deleted on drop.
+    #[cfg(target_os = "linux")]
+    struct SessionFile(std::path::PathBuf);
+
+    #[cfg(target_os = "linux")]
+    impl SessionFile {
+        fn write(session_id: &str, tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "hermes-tui-active-session-test-{tag}-{}.json",
+                std::process::id()
+            ));
+            std::fs::write(&path, format!(r#"{{"session_id": "{session_id}"}}"#))
+                .expect("write session scratch file");
+            Self(path)
+        }
+
+        fn env_value(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for SessionFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn parse_active_session_file_reads_the_tui_scratch_json() {
+        let file = SessionFile::write("scratch-sess-1", "parse");
+        assert_eq!(
+            parse_active_session_file(&file.env_value()).as_deref(),
+            Some("scratch-sess-1")
+        );
+
+        // Malformed JSON and a missing field degrade to None rather than
+        // panicking — a corrupt scratch file must just lose the map route.
+        let junk = std::env::temp_dir().join(format!(
+            "hermes-tui-active-session-test-junk-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&junk, "not json").expect("write junk");
+        assert_eq!(parse_active_session_file(junk.to_str().unwrap()), None);
+        std::fs::write(&junk, r#"{"other": 1}"#).expect("write fieldless");
+        assert_eq!(parse_active_session_file(junk.to_str().unwrap()), None);
+        let _ = std::fs::remove_file(&junk);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn hermes_map_resolves_a_live_tui_session() {
+        // A TUI-shaped process: TMUX + TMUX_PANE for the socket the scan
+        // is told is ours, plus the active-session file pointing at the
+        // session under test. This is the gateway-era replacement for the
+        // env route: the payload's session id maps to the TUI's pane, not
+        // to whoever spawned the hook.
+        let socket = "/tmp/hermes-map-test-socket";
+        let tmux_env = format!("{socket},123,0");
+        let file = SessionFile::write("map-sess-1", "resolve");
+        spawn_with_env(
+            &[
+                ("TMUX", tmux_env.as_str()),
+                ("TMUX_PANE", "%77"),
+                ("HERMES_TUI_ACTIVE_SESSION_FILE", file.env_value().as_str()),
+            ],
+            "HERMES_TUI_ACTIVE_SESSION_FILE",
+        );
+        assert_eq!(
+            hermes_session_pane_against("map-sess-1", socket).as_deref(),
+            Some("%77")
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn hermes_map_rejects_tuis_on_a_foreign_socket() {
+        // The TUI lives on another tmux server: a matching session id
+        // must not pull the event off this server (same isolation guard
+        // as the ancestry walk).
+        let foreign = "/tmp/hermes-map-foreign-socket";
+        let tmux_env = format!("{foreign},9,0");
+        let file = SessionFile::write("map-sess-3", "foreign");
+        spawn_with_env(
+            &[
+                ("TMUX", tmux_env.as_str()),
+                ("TMUX_PANE", "%83"),
+                ("HERMES_TUI_ACTIVE_SESSION_FILE", file.env_value().as_str()),
+            ],
+            "HERMES_TUI_ACTIVE_SESSION_FILE",
+        );
+        assert_eq!(
+            hermes_session_pane_against("map-sess-3", "/tmp/hermes-map-test-socket"),
+            None
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn hermes_map_rejects_two_tuis_on_one_session() {
+        // Resuming the same session in two panes makes the map ambiguous;
+        // routing to either would compound the corruption, so the event
+        // falls through to the ordinary routes instead.
+        let socket = "/tmp/hermes-map-test-socket";
+        let tmux_a = format!("{socket},1,0");
+        let tmux_b = format!("{socket},2,0");
+        let file_a = SessionFile::write("map-sess-2", "amb-a");
+        let file_b = SessionFile::write("map-sess-2", "amb-b");
+        spawn_with_env(
+            &[
+                ("TMUX", tmux_a.as_str()),
+                ("TMUX_PANE", "%81"),
+                (
+                    "HERMES_TUI_ACTIVE_SESSION_FILE",
+                    file_a.env_value().as_str(),
+                ),
+            ],
+            "HERMES_TUI_ACTIVE_SESSION_FILE",
+        );
+        spawn_with_env(
+            &[
+                ("TMUX", tmux_b.as_str()),
+                ("TMUX_PANE", "%82"),
+                (
+                    "HERMES_TUI_ACTIVE_SESSION_FILE",
+                    file_b.env_value().as_str(),
+                ),
+            ],
+            "HERMES_TUI_ACTIVE_SESSION_FILE",
+        );
+        assert_eq!(hermes_session_pane_against("map-sess-2", socket), None);
     }
 }

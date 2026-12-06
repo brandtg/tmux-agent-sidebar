@@ -239,11 +239,14 @@ Per-pane file-based state:
 Agent hooks (hook.sh)
   → CLI `hook` subcommand (cli/hook.rs)
     → resolve_adapter() (event.rs) → adapter.parse() → AgentEvent
-    → resolve_hook_pane() (cli/hook/resolve.rs) ← $TMUX_PANE, or a
-      session-id fallback, then a process-ancestry walk when the session
-      id matches no pane (Claude bg-pty-host continuation forks / async
-      subagent hosts; the walk requires the ancestor's TMUX socket to
-      match the hook's own)
+    → resolve_hook_pane() (cli/hook/resolve.rs) ← the hermes TUI session
+      map first (hermes fires hooks from its shared gateway daemon, so
+      $TMUX_PANE is whatever pane launched the gateway; each TUI exports
+      its active session id next to TMUX_PANE in /proc instead), then
+      $TMUX_PANE, or a session-id fallback, then a process-ancestry walk
+      when the session id matches no pane (Claude bg-pty-host
+      continuation forks / async subagent hosts; the walk requires the
+      ancestor's TMUX socket to match the hook's own)
     → handle_event() writes @pane_* tmux options + /tmp activity log files
                         ↓
 TUI main loop (app::run in app.rs; submodules app/{setup,workers,input,render})
