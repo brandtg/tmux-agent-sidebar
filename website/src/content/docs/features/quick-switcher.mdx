@@ -19,6 +19,8 @@ Set `@sidebar_switch_key` in `tmux.conf` (before loading the plugin) — it's op
 
 Each entry renders like a sidebar row: a status icon (running entries ride the spinner pulse; a finished or waiting agent flashes the sidebar's attention colors), the agent, repo/worktree and session title, right-aligned elapsed time, and the last prompt word-wrapped underneath (capped at two detail lines). The pane list refreshes once a second while open, so an agent that starts or dies mid-query still lands in — or leaves — the list, and the selection stays pinned to its pane across refreshes.
 
+While the sidebar's show-windows mode is on (`w` — the live `@sidebar_show_windows`, or its landing default when unset), the sidebar's process windows join the list too: the same panes it renders as △/▲ rows appear with the same triangle vocabulary — hollow for an idle shell, solid magenta for a busy program, pulsing magenta for a task — the program name bright and its arguments muted, plus the repo context. They filter, select, and jump exactly like agent rows. The finished-task exit flash stays sidebar-only: that tracking lives in the sidebar process, where the popup child cannot see it.
+
 ## Jump history
 
 Every jump is recorded in the `@sidebar_switch_mru` tmux option (most recent first, 32 entries), so the recency ordering survives restarts. Typing a query switches ranking to relevance — recency is no opinion about what you're searching for — and clearing the query restores the recency default.
