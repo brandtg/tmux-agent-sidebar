@@ -81,7 +81,8 @@ and `✕` closes the popup — both clickable.
 
 ## Quick switcher
 
-A fuzzy finder over live agent panes, opened from anywhere: set
+A fuzzy finder over live agent panes — plus the sidebar's process windows while
+show-windows mode (`w`) is on — opened from anywhere: set
 `@sidebar_switch_key` in `tmux.conf` (before loading the plugin), e.g.
 `set -g @sidebar_switch_key s` gives `prefix + s`. The underlying command is
 bindable by hand too:

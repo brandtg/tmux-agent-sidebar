@@ -1,4 +1,4 @@
-//! The `switch` subcommand: a native quick switcher over live agent panes.
+//! The `switch` subcommand: a native quick switcher over live panes.
 //!
 //! fzf-shaped but self-contained — the plugin ships a single binary with no
 //! runtime deps, so the matcher is our own: a contiguous-substring gate
@@ -11,25 +11,34 @@
 //! (the `--popup --popup-client` pattern shared with the overview) are all
 //! reused; the new surface is just the query → rank → select loop.
 //!
-//! Agents only, like the sidebar: panes whose `@pane_agent` (or foreground
-//! command, or process ancestry for shimmed launchers) resolves to an
-//! `AgentType`. The snapshot refreshes once a second while open so an
+//! Agent panes always: panes whose `@pane_agent` (or foreground command,
+//! or process ancestry for shimmed launchers) resolves to an `AgentType`.
+//! While the sidebar's show-windows mode is on (`w` — the live
+//! `@sidebar_show_windows`, or the landing default when it is unset), the
+//! non-agent panes join the list too: the same process windows the
+//! sidebar renders as △/▲ rows, read from the same parse, with the same
+//! triangle vocabulary. The finished-task exit flash stays sidebar-only —
+//! that tracking lives in the sidebar process, where this popup child
+//! cannot see it. The snapshot refreshes once a second while open so an
 //! agent that starts or dies mid-query still lands in (or leaves) the
-//! list, and the selection stays pinned to its pane across refreshes —
-//! an index would silently move it onto a different agent, the lesson the
-//! overview's grid learned first.
+//! list — and a `w` toggle lands in (or out of) the window rows just as
+//! fast — and the selection stays pinned to its pane across refreshes:
+//! an index would silently move it onto a different agent, the lesson
+//! the overview's grid learned first.
 //!
 //! The status icon reads like the sidebar's rows: a Running entry rides
 //! the spinner pulse and an attention flag (`@pane_attention`, the
 //! done/waiting state) overrides with its own ramp, so a finished turn
 //! flashes in the popup exactly as it does in the sidebar.
 //!
-//! Rows are two-level like the sidebar's: the identity line (status
-//! icon, agent, repo/worktree, session title, right-aligned elapsed)
-//! plus the last prompt word-wrapped underneath it. A left click on a
-//! row jumps straight to its pane — the sidebar's one-click agent-row
-//! convention (click = activate; the popup closes either way) — and the
-//! wheel steps the selection like the arrows.
+//! Agent rows are two-level like the sidebar's: the identity line
+//! (status icon, agent, repo/worktree, session title, right-aligned
+//! elapsed) plus the last prompt word-wrapped underneath it. Window rows
+//! are the sidebar's single-line process rows: triangle, program, args,
+//! repo. A left click on a row jumps straight to its pane — the
+//! sidebar's one-click agent-row convention (click = activate; the
+//! popup closes either way) — and the wheel steps the selection like
+//! the arrows.
 //!
 //! Ordering is recency-first so `<key> <enter> <key> <enter>` bounces
 //! between the two agents you are working in, alt-tab style. Every jump
@@ -72,7 +81,8 @@ use ratatui::{
 use crate::SPINNER_PULSE;
 use crate::line_edit::LineEdit;
 use crate::session;
-use crate::tmux::{self, AgentType, PaneAttention, PaneInfo, PaneStatus};
+use crate::state::GlobalState;
+use crate::tmux::{self, AgentType, OtherPane, PaneAttention, PaneInfo, PaneStatus, WindowStatus};
 use crate::ui::colors::ColorTheme;
 use crate::ui::icons::StatusIcons;
 use crate::ui::text::{display_width, elapsed_label, wrap_text};
@@ -124,29 +134,24 @@ const MRU_OPTION: &str = "@sidebar_switch_mru";
 /// covers any real agent set and keeps the option trivially small.
 const MRU_MAX: usize = 32;
 
-/// One agent pane as the switcher sees it: the identity the jump needs
-/// (the pane id) plus the renderable text; the searchable set is the
-/// identity line only (see [`SwitchEntry::haystack`]).
+/// One switcher row: the identity the jump needs (the pane id) plus the
+/// renderable text; the searchable set is the identity line only (see
+/// [`SwitchEntry::haystack`]).
 struct SwitchEntry {
     pane_id: String,
-    status: PaneStatus,
-    /// The `@pane_attention` flag from the snapshot — drives the icon's
-    /// done/waiting flash, exactly like the sidebar's rows.
-    attention: PaneAttention,
-    agent: AgentType,
-    /// Turn start epoch seconds, for the identity line's right-aligned
-    /// elapsed label (the sidebar status row's shape).
-    started_at: Option<u64>,
+    /// What the row represents — an agent pane, or a non-agent process
+    /// window listed while the sidebar's show-windows mode is on.
+    kind: EntryKind,
     /// Repo basename, plus the worktree name in parens when the pane has
-    /// one — the same identity the sidebar's row leads with.
+    /// one — the same identity the sidebar's row leads with. Window rows
+    /// carry the cwd basename only: worktree metadata is agent-parse
+    /// territory, and the row needs the context, not the git detail.
     repo_label: String,
     /// Row title: the agent session's name when known, else the window
-    /// name, else the tmux session.
+    /// name, else the tmux session. Empty for window rows — the sidebar's
+    /// process rows carry no name of their own (the window header does),
+    /// and the program is the row's identity.
     title: String,
-    /// Last prompt/response text the hook layer captured, whitespace-
-    /// collapsed to one line. Rendered under the identity line, never
-    /// searched.
-    prompt: String,
     /// Everything searchable as one char sequence: exactly the identity
     /// line's visible vocabulary — agent label, repo/worktree label, and
     /// the displayed title. The title is one of the three session names
@@ -155,6 +160,58 @@ struct SwitchEntry {
     /// not. Matching is a contiguous-substring gate against this — a
     /// query only keeps rows it visibly matches (see [`SwitchState::requery`]).
     haystack: Vec<char>,
+}
+
+/// What a row represents. The two kinds share the jump identity (the
+/// pane id) and the repo context, but nothing else: an agent row leads
+/// with its agent label and prompt, a window row with the triangle and
+/// the program the sidebar's window row renders.
+enum EntryKind {
+    Agent {
+        agent: AgentType,
+        status: PaneStatus,
+        /// The `@pane_attention` flag from the snapshot — drives the icon's
+        /// done/waiting flash, exactly like the sidebar's rows.
+        attention: PaneAttention,
+        /// Turn start epoch seconds, for the identity line's right-aligned
+        /// elapsed label (the sidebar status row's shape).
+        started_at: Option<u64>,
+        /// Last prompt/response text the hook layer captured, whitespace-
+        /// collapsed to one line. Rendered under the identity line, never
+        /// searched.
+        prompt: String,
+    },
+    /// A non-agent pane, as the sidebar's show-windows mode lists it:
+    /// the same [`OtherPane`] parse the sidebar's window rows consume
+    /// (sidebar pane and unhooked/shimmed agents excluded, command
+    /// resolved through the process snapshot). The finished-task exit
+    /// flash is deliberately absent — that tracking lives in the
+    /// sidebar process's runtime state, not in tmux.
+    Window {
+        status: WindowStatus,
+        /// Resolved foreground program (basename, exe suffix stripped).
+        command: String,
+        /// Cleaned foreground arguments, when resolved.
+        args: Option<String>,
+    },
+}
+
+/// The searchable vocabulary: the identity line's visible fields joined
+/// with single spaces, empty fields dropped. Callers pass exactly what
+/// the row renders — matching anything else drops rows in for reasons
+/// nothing on screen explains.
+fn haystack_for(fields: &[&str]) -> Vec<char> {
+    let mut joined = String::new();
+    for field in fields {
+        if field.is_empty() {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(field);
+    }
+    joined.chars().collect()
 }
 
 /// The last path segment of a repo anchor — `/home/u/proj` → `proj`, with
@@ -185,35 +242,76 @@ fn entry_from_info(info: &PaneInfo) -> SwitchEntry {
     // (the window/tmux session the title did not pick), the branch, and
     // the prompt are all row-invisible — matching any of them drops rows
     // in for reasons nothing on screen explains.
-    let mut haystack = String::new();
-    for field in [info.agent.label(), &repo_label, &title] {
-        if field.is_empty() {
-            continue;
-        }
-        if !haystack.is_empty() {
-            haystack.push(' ');
-        }
-        haystack.push_str(field);
-    }
+    let haystack = haystack_for(&[info.agent.label(), &repo_label, &title]);
     SwitchEntry {
         pane_id: info.pane_id.clone(),
-        status: info.status.clone(),
-        attention: info.attention,
-        agent: info.agent.clone(),
-        started_at: info.started_at,
+        kind: EntryKind::Agent {
+            agent: info.agent.clone(),
+            status: info.status.clone(),
+            attention: info.attention,
+            started_at: info.started_at,
+            prompt,
+        },
         repo_label,
         title,
-        prompt,
-        haystack: haystack.chars().collect(),
+        haystack,
     }
 }
 
-/// One fresh `list-panes -a` pass, flattened to deduplicated agent panes in
-/// tmux's own session → window → pane order. `None` when the listing spawn
-/// failed — the caller keeps its previous frame.
-fn collect_pane_infos() -> Option<Vec<PaneInfo>> {
+/// One non-agent pane as a window row: the program is the identity (the
+/// sidebar's window row leads with it, two-toned with its arguments),
+/// the repo basename is the flat list's context, and the window name
+/// stays hidden — the sidebar keeps it out of the row body too (the
+/// window header carries it there), so it stays unsearchable with it.
+fn window_entry_from_pane(pane: &OtherPane) -> SwitchEntry {
+    let repo_label = path_basename(&pane.path).to_string();
+    let haystack = haystack_for(&[
+        &pane.command,
+        pane.command_args.as_deref().unwrap_or(""),
+        &repo_label,
+    ]);
+    SwitchEntry {
+        pane_id: pane.pane_id.clone(),
+        kind: EntryKind::Window {
+            status: pane.status,
+            command: pane.command.clone(),
+            args: pane.command_args.clone(),
+        },
+        repo_label,
+        title: String::new(),
+        haystack,
+    }
+}
+
+/// Whether the sidebar is currently in show-windows mode — the same
+/// state the sidebar renders: the live `@sidebar_show_windows` when it
+/// carries a value (the `w` toggle writes it), else the landing default
+/// `@sidebar_default_show_windows` a freshly opened sidebar would apply.
+/// A set-but-empty live value reads off, mirroring the sidebar's own
+/// parse.
+fn shows_windows_from_options(opts: &HashMap<String, String>) -> bool {
+    match opts.get(tmux::SIDEBAR_SHOW_WINDOWS) {
+        Some(value) => value.trim() == "1",
+        None => GlobalState::default_show_windows_from_options(opts),
+    }
+}
+
+/// [`shows_windows_from_options`] fed straight from tmux. A failed read
+/// answers `false`: agents-only is the safe set — the switcher never
+/// lists rows the user's sidebar would not show.
+fn sidebar_shows_windows() -> bool {
+    tmux::try_get_all_global_options().is_some_and(|opts| shows_windows_from_options(&opts))
+}
+
+/// One fresh `list-panes -a` pass, flattened to deduplicated panes in
+/// tmux's own session → window → pane order: the agent panes, plus —
+/// while the sidebar's show-windows mode is on — the non-agent panes the
+/// sidebar renders as window rows. `None` when the listing spawn failed
+/// — the caller keeps its previous frame.
+fn collect_pane_infos() -> Option<(Vec<PaneInfo>, Vec<OtherPane>)> {
     let listing = tmux::fetch_pane_listing()?;
     let process_snapshot = tmux::process_snapshot_for_panes(&listing);
+    let show_windows = sidebar_shows_windows();
     let snapshot = tmux::build_session_snapshot_with(&listing, "%switch-none", process_snapshot);
     let mut infos = Vec::new();
     let mut seen = HashSet::new();
@@ -231,7 +329,18 @@ fn collect_pane_infos() -> Option<Vec<PaneInfo>> {
             }
         }
     }
-    Some(infos)
+    let mut windows = Vec::new();
+    if show_windows {
+        for pane in snapshot.other_panes {
+            // The parse already excludes agents, the sidebar pane, and
+            // dedupes grouped-session duplicates; the shared seen set
+            // only pins the invariant.
+            if seen.insert(pane.pane_id.clone()) {
+                windows.push(pane);
+            }
+        }
+    }
+    Some((infos, windows))
 }
 
 /// Build [`SwitchEntry`] rows from raw agent panes, overlaying polled session
@@ -258,6 +367,20 @@ fn entries_from_infos(
             entry_from_info(info)
         })
         .collect()
+}
+
+/// The full row list: agent rows first (with the polled session titles
+/// applied), then — while show-windows mode is on — the window rows in
+/// tmux order behind them. [`SwitchState::refresh`] re-orders both by
+/// jump recency, so the split only decides the never-jumped order.
+fn build_entries(
+    infos: &[PaneInfo],
+    windows: &[OtherPane],
+    session_names: &HashMap<String, String>,
+) -> Vec<SwitchEntry> {
+    let mut entries = entries_from_infos(infos, session_names);
+    entries.extend(windows.iter().map(window_entry_from_pane));
+    entries
 }
 
 // ─── Recency (MRU) memory ────────────────────────────────────────────────────
@@ -926,14 +1049,19 @@ fn visible_layout(state: &SwitchState, width: usize, height: usize) -> Vec<(usiz
 /// Wrapped prompt detail pieces for one entry: the last prompt/response
 /// (whitespace-collapsed at snapshot time) word-wrapped to the indented
 /// width, capped at [`PROMPT_MAX_LINES`] with wrap_text's ellipsis on
-/// the cut. Empty when the entry has no captured text or the popup is
-/// too narrow to indent into.
+/// the cut. Empty when the entry has no captured text, the popup is too
+/// narrow to indent into, or the row is a window row — those are
+/// single-line like the sidebar's, with no text hanging underneath.
 fn detail_pieces(entry: &SwitchEntry, width: usize) -> Vec<String> {
+    let prompt = match &entry.kind {
+        EntryKind::Agent { prompt, .. } => prompt,
+        EntryKind::Window { .. } => return Vec::new(),
+    };
     let wrap_width = width.saturating_sub(PROMPT_INDENT);
-    if entry.prompt.is_empty() || wrap_width == 0 {
+    if prompt.is_empty() || wrap_width == 0 {
         return Vec::new();
     }
-    wrap_text(&entry.prompt, wrap_width, PROMPT_MAX_LINES)
+    wrap_text(prompt, wrap_width, PROMPT_MAX_LINES)
 }
 
 /// Rendered height of one entry: the identity line plus its wrapped
@@ -943,9 +1071,11 @@ fn entry_height(entry: &SwitchEntry, width: usize) -> usize {
     1 + detail_pieces(entry, width).len()
 }
 
-/// One entry's rendered lines: the identity row (status icon, agent,
-/// repo/worktree, session title, right-aligned elapsed) plus the
-/// wrapped prompt detail rows. The selection bar is a row-wide
+/// One entry's rendered lines: the identity row plus the wrapped detail
+/// rows (agent rows only). The identity row leads differently per kind —
+/// an agent row carries its agent label and elapsed, a window row the
+/// triangle and program of the sidebar's window row — but shares the
+/// fit, elapsed, and padding tail. The selection bar is a row-wide
 /// background, so every line pads out to the full width.
 fn entry_lines(
     entry: &SwitchEntry,
@@ -959,28 +1089,72 @@ fn entry_lines(
     // Icon color mirrors the sidebar's status row (ui::panes::row::status):
     // a Running entry rides the spinner pulse, an attention flag overrides
     // with its own ramp (Done breathes green, Notification holds the
-    // waiting color), and the plain status color is the fallback.
-    let running_pulse = (entry.status == PaneStatus::Running)
-        .then(|| Color::Indexed(SPINNER_PULSE[spinner_frame % SPINNER_PULSE.len()]));
-    let icon_color = running_pulse
-        .or_else(|| theme.attention_color(entry.attention, spinner_frame))
-        .unwrap_or_else(|| theme.status_color(&entry.status));
-    let mut pieces: Vec<(String, Style)> = vec![
-        (
-            icons.status_icon(&entry.status).to_string(),
-            Style::default().fg(icon_color),
-        ),
-        ("  ".to_string(), Style::default()),
-        (
-            entry.agent.label().to_string(),
-            Style::default().fg(agent_color(theme, &entry.agent)),
-        ),
-        ("  ".to_string(), Style::default()),
-        (
-            entry.repo_label.clone(),
-            Style::default().fg(theme.text_active),
-        ),
-    ];
+    // waiting color), and the plain status color is the fallback. Window
+    // rows take the sidebar's triangle family (ui::panes::row::window_row)
+    // instead — no attention ramp, no elapsed: a window has neither a
+    // hook flag nor a turn start.
+    let mut pieces: Vec<(String, Style)> = Vec::new();
+    let elapsed = match &entry.kind {
+        EntryKind::Agent {
+            agent,
+            status,
+            attention,
+            started_at,
+            ..
+        } => {
+            let running_pulse = (*status == PaneStatus::Running)
+                .then(|| Color::Indexed(SPINNER_PULSE[spinner_frame % SPINNER_PULSE.len()]));
+            let icon_color = running_pulse
+                .or_else(|| theme.attention_color(*attention, spinner_frame))
+                .unwrap_or_else(|| theme.status_color(status));
+            pieces.push((
+                icons.status_icon(status).to_string(),
+                Style::default().fg(icon_color),
+            ));
+            pieces.push(("  ".to_string(), Style::default()));
+            pieces.push((
+                agent.label().to_string(),
+                Style::default().fg(agent_color(theme, agent)),
+            ));
+            pieces.push(("  ".to_string(), Style::default()));
+            pieces.push((
+                entry.repo_label.clone(),
+                Style::default().fg(theme.text_active),
+            ));
+            Some((elapsed_label(*started_at, now), status.is_active()))
+        }
+        EntryKind::Window {
+            status,
+            command,
+            args,
+        } => {
+            // Hollow = idle, solid magenta = busy, solid pulsing magenta =
+            // task — the same vocabulary the sidebar's rows paint, so a
+            // stack of processes reads alike in both surfaces.
+            let (icon, icon_color) = match status {
+                WindowStatus::Idle => ("\u{25B3}", theme.status_idle),
+                WindowStatus::Busy => ("\u{25B2}", theme.process),
+                WindowStatus::Task => ("\u{25B2}", theme.process_pulse_color(spinner_frame)),
+            };
+            pieces.push((icon.to_string(), Style::default().fg(icon_color)));
+            pieces.push(("  ".to_string(), Style::default()));
+            pieces.push((command.clone(), Style::default().fg(theme.text_active)));
+            // Two-tone like the sidebar: the interpreter bright, what it
+            // runs muted.
+            if let Some(args) = args
+                && !args.is_empty()
+            {
+                pieces.push(("  ".to_string(), Style::default()));
+                pieces.push((args.clone(), Style::default().fg(theme.text_muted)));
+            }
+            pieces.push(("  ".to_string(), Style::default()));
+            pieces.push((
+                entry.repo_label.clone(),
+                Style::default().fg(theme.text_active),
+            ));
+            None
+        }
+    };
     if !entry.title.is_empty() {
         pieces.push(("  ".to_string(), Style::default()));
         pieces.push((entry.title.clone(), Style::default().fg(theme.text_active)));
@@ -1008,21 +1182,23 @@ fn entry_lines(
     // Right-aligned elapsed label, the sidebar status row's shape:
     // active statuses bright, the rest muted. Dropped when the identity
     // fields ran to the edge or no one-column gap can separate them.
+    // Agent rows only — a window row has no turn start to measure.
     if used < width {
-        let elapsed = elapsed_label(entry.started_at, now);
-        let elapsed_w = display_width(&elapsed);
-        if elapsed_w > 0 && elapsed_w < width - used {
-            let fg = if entry.status.is_active() {
-                theme.text_active
-            } else {
-                theme.text_muted
-            };
-            spans.push(Span::styled(
-                " ".repeat(width - used - elapsed_w),
-                Style::default(),
-            ));
-            spans.push(Span::styled(elapsed, Style::default().fg(fg)));
-            used = width;
+        if let Some((elapsed, active)) = elapsed {
+            let elapsed_w = display_width(&elapsed);
+            if elapsed_w > 0 && elapsed_w < width - used {
+                let fg = if active {
+                    theme.text_active
+                } else {
+                    theme.text_muted
+                };
+                spans.push(Span::styled(
+                    " ".repeat(width - used - elapsed_w),
+                    Style::default(),
+                ));
+                spans.push(Span::styled(elapsed, Style::default().fg(fg)));
+                used = width;
+            }
         }
     }
     if used < width {
@@ -1127,14 +1303,16 @@ fn run_tui() -> io::Result<i32> {
         });
         let mut session_names: HashMap<String, String> = HashMap::new();
         let mut last_infos: Vec<PaneInfo> = Vec::new();
+        let mut last_windows: Vec<OtherPane> = Vec::new();
 
         let mut state = SwitchState::new(Vec::new(), load_mru(), current_pane);
-        if let Some(infos) = collect_pane_infos() {
+        if let Some((infos, windows)) = collect_pane_infos() {
             last_infos = infos;
+            last_windows = windows;
             while let Ok(names) = names_rx.try_recv() {
                 session_names = names;
             }
-            state.refresh(entries_from_infos(&last_infos, &session_names));
+            state.refresh(build_entries(&last_infos, &last_windows, &session_names));
         }
         let mut last_refresh = Instant::now();
         let started = Instant::now();
@@ -1148,15 +1326,16 @@ fn run_tui() -> io::Result<i32> {
             if last_refresh.elapsed() >= REFRESH {
                 // A failed listing keeps the previous frame — one tmux
                 // hiccup must not blank the list mid-query.
-                if let Some(infos) = collect_pane_infos() {
+                if let Some((infos, windows)) = collect_pane_infos() {
                     last_infos = infos;
-                    state.refresh(entries_from_infos(&last_infos, &session_names));
+                    last_windows = windows;
+                    state.refresh(build_entries(&last_infos, &last_windows, &session_names));
                 } else if names_updated && !last_infos.is_empty() {
-                    state.refresh(entries_from_infos(&last_infos, &session_names));
+                    state.refresh(build_entries(&last_infos, &last_windows, &session_names));
                 }
                 last_refresh = Instant::now();
             } else if names_updated && !last_infos.is_empty() {
-                state.refresh(entries_from_infos(&last_infos, &session_names));
+                state.refresh(build_entries(&last_infos, &last_windows, &session_names));
             }
 
             // The pulse rides wall-clock time, so the ramp stays in phase
@@ -1338,7 +1517,7 @@ pub fn cmd_switch(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tmux::{PaneAttention, PermissionMode, WorktreeMetadata};
+    use crate::tmux::{OtherPane, PaneAttention, PermissionMode, WindowStatus, WorktreeMetadata};
     use insta::assert_snapshot;
     use ratatui::{backend::TestBackend, buffer::Buffer};
 
@@ -1368,6 +1547,34 @@ mod tests {
             sidebar_spawned: false,
             bg_shell_cmd: None,
             bg_shell_pid: None,
+            pane_title: String::new(),
+            flagged: false,
+        }
+    }
+
+    fn make_other_pane(
+        pane_id: &str,
+        command: &str,
+        args: Option<&str>,
+        status: WindowStatus,
+    ) -> OtherPane {
+        OtherPane {
+            session_name: "sess".into(),
+            session_attached: true,
+            window_id: "@1".into(),
+            window_index: 0,
+            window_name: "devwin".into(),
+            window_active: false,
+            pane_id: pane_id.into(),
+            pane_active: false,
+            attention: PaneAttention::None,
+            path: "/home/user/project".into(),
+            command: command.into(),
+            command_args: args.map(str::to_string),
+            pane_pid: None,
+            status,
+            last_cmd: None,
+            last_exit: None,
             pane_title: String::new(),
             flagged: false,
         }
@@ -1747,7 +1954,10 @@ mod tests {
         let mut info = make_info(AgentType::Claude, PaneStatus::Running, "%1");
         info.prompt = "fix  the\nlogin   bug".into();
         let entry = entry_from_info(&info);
-        assert_eq!(entry.prompt, "fix the login bug");
+        let EntryKind::Agent { prompt, .. } = &entry.kind else {
+            panic!("agent entry expected");
+        };
+        assert_eq!(prompt, "fix the login bug");
     }
 
     #[test]
@@ -2385,5 +2595,195 @@ mod tests {
             "hook-provided @pane_session_title must outrank polled names"
         );
         assert_eq!(entries[2].title, "fallback-win");
+    }
+
+    // ─── window rows (show-windows mode) ─────────────────────────────
+
+    #[test]
+    fn shows_windows_follows_the_sidebar_state() {
+        let opts = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<HashMap<String, String>>()
+        };
+        // The live value wins over the landing default.
+        assert!(shows_windows_from_options(&opts(&[(
+            tmux::SIDEBAR_SHOW_WINDOWS,
+            "1"
+        )])));
+        assert!(!shows_windows_from_options(&opts(&[
+            (tmux::SIDEBAR_SHOW_WINDOWS, "0"),
+            (tmux::SIDEBAR_DEFAULT_SHOW_WINDOWS, "1"),
+        ])));
+        // No live value: the default a freshly opened sidebar lands on
+        // decides — the same parse the sidebar applies.
+        assert!(shows_windows_from_options(&opts(&[(
+            tmux::SIDEBAR_DEFAULT_SHOW_WINDOWS,
+            "on"
+        )])));
+        assert!(shows_windows_from_options(&opts(&[(
+            tmux::SIDEBAR_DEFAULT_SHOW_WINDOWS,
+            "TRUE"
+        )])));
+        // Nothing set: agents-only, the default landing.
+        assert!(!shows_windows_from_options(&opts(&[])));
+        // A set-but-empty live value reads off, mirroring the sidebar.
+        assert!(!shows_windows_from_options(&opts(&[(
+            tmux::SIDEBAR_SHOW_WINDOWS,
+            ""
+        )])));
+    }
+
+    #[test]
+    fn window_entry_carries_the_sidebar_row_identity() {
+        let pane = make_other_pane("%9", "node", Some("server.js"), WindowStatus::Task);
+        let entry = window_entry_from_pane(&pane);
+        assert_eq!(entry.pane_id, "%9");
+        let EntryKind::Window {
+            status,
+            command,
+            args,
+        } = &entry.kind
+        else {
+            panic!("window entry expected");
+        };
+        assert_eq!(*status, WindowStatus::Task);
+        assert_eq!(command, "node");
+        assert_eq!(args.as_deref(), Some("server.js"));
+        // The flat list's repo context; the worktree detail stays out.
+        assert_eq!(entry.repo_label, "project");
+        // The window name is hidden like the sidebar's row keeps it, so
+        // the row carries no title.
+        assert!(entry.title.is_empty());
+        let haystack: String = entry.haystack.iter().collect();
+        assert_eq!(haystack, "node server.js project");
+    }
+
+    #[test]
+    fn window_rows_match_on_visible_fields_only() {
+        let mut pane = make_other_pane("%9", "node", Some("server.js"), WindowStatus::Idle);
+        pane.path = "/home/user/webapp".into();
+        let mut state = state(vec![entry("%1"), window_entry_from_pane(&pane)]);
+        // The identity line's vocabulary matches: program, args, repo.
+        for query in ["node", "server.js", "webapp"] {
+            state.query.set(query);
+            state.query_changed();
+            assert_eq!(
+                state.ranked.len(),
+                1,
+                "query '{query}' should match the window row"
+            );
+            assert_eq!(state.selected_pane_id(), Some("%9"));
+        }
+        // The hidden window name does not: the sidebar's row does not
+        // show it, so nothing on screen explains a match on it.
+        state.query.set("devwin");
+        state.query_changed();
+        assert!(state.ranked.is_empty());
+        // Agent rows stay matchable beside them.
+        state.query.set("claude");
+        state.query_changed();
+        assert_eq!(state.selected_pane_id(), Some("%1"));
+    }
+
+    #[test]
+    fn window_rows_jump_and_click_like_agent_rows() {
+        let mut state = state(vec![
+            entry("%1"),
+            window_entry_from_pane(&make_other_pane(
+                "%9",
+                "node",
+                Some("server.js"),
+                WindowStatus::Busy,
+            )),
+        ]);
+        // Down selects the window row; Enter jumps to its pane.
+        handle_key(&mut state, key(KeyCode::Down));
+        assert_eq!(
+            handle_key(&mut state, key(KeyCode::Enter)),
+            KeyOutcome::Jump("%9".into())
+        );
+        // A click on the row maps to the same pane (results rows 2..8:
+        // %1 owns row 2, the window row row 3).
+        assert_eq!(
+            handle_click(&mut state, 80, 10, 5, 3),
+            KeyOutcome::Jump("%9".into())
+        );
+    }
+
+    #[test]
+    fn window_triangles_paint_the_sidebar_process_family() {
+        let theme = ColorTheme::default();
+        // Task rides the pulsing process ramp, Busy the static magenta,
+        // Idle the idle color — the sidebar's window-row vocabulary.
+        let task = state(vec![window_entry_from_pane(&make_other_pane(
+            "%9",
+            "make",
+            None,
+            WindowStatus::Task,
+        ))]);
+        assert_eq!(icon_fg(&task, 0), theme.process_pulse_color(0));
+        assert_eq!(icon_fg(&task, 2), theme.process_pulse_color(2));
+        let busy = state(vec![window_entry_from_pane(&make_other_pane(
+            "%9",
+            "vim",
+            None,
+            WindowStatus::Busy,
+        ))]);
+        assert_eq!(icon_fg(&busy, 0), theme.process);
+        let idle = state(vec![window_entry_from_pane(&make_other_pane(
+            "%9",
+            "zsh",
+            None,
+            WindowStatus::Idle,
+        ))]);
+        assert_eq!(icon_fg(&idle, 3), theme.status_idle);
+    }
+
+    #[test]
+    fn snapshot_window_rows_join_the_agent_list() {
+        let mut claude = make_info(AgentType::Claude, PaneStatus::Running, "%1");
+        claude.session_name = "fix the switcher".into();
+        let state = state(vec![
+            entry_from_info(&claude),
+            window_entry_from_pane(&make_other_pane("%2", "zsh", None, WindowStatus::Idle)),
+            window_entry_from_pane(&make_other_pane(
+                "%3",
+                "node",
+                Some("server.js"),
+                WindowStatus::Task,
+            )),
+        ]);
+        assert_snapshot!(render_frame(&state, 80, 10), @"
+        ┌ switch ──────────────────────────────────────────────────────────────────────┐
+        │>                                                                             │
+        │●  claude  project  fix the switcher                                          │
+        │△  zsh  project                                                               │
+        │▲  node  server.js  project                                                   │
+        │                                                                              │
+        │                                                                              │
+        │                                                                              │
+        │↑↓ select · click/enter jump · esc close                                      │
+        └──────────────────────────────────────────────────────────────────────────────┘
+        ");
+    }
+
+    #[test]
+    fn snapshot_window_row_truncates_with_an_ellipsis() {
+        let state = state(vec![window_entry_from_pane(&make_other_pane(
+            "%2",
+            "node",
+            Some("a very long argument string that keeps going and going"),
+            WindowStatus::Busy,
+        ))]);
+        assert_snapshot!(render_frame(&state, 60, 6), @"
+        ┌ switch ──────────────────────────────────────────────────┐
+        │>                                                         │
+        │▲  node  a very long argument string that keeps going and…│
+        │                                                          │
+        │↑↓ select · click/enter jump · esc close                  │
+        └──────────────────────────────────────────────────────────┘
+        ");
     }
 }
