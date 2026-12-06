@@ -110,6 +110,13 @@ pub const PANE_SUBAGENT_ROUTES: &str = "@pane_subagent_routes";
 /// same per-pane flock, drained entry-by-entry as children stop, and
 /// cleared wherever [`PANE_SUBAGENTS`] is cleared.
 pub const PANE_SUBAGENT_SESSIONS: &str = "@pane_subagent_sessions";
+/// Marker written when a parent's `Stop` landed while subagents were
+/// still live: the pane stays `running` (it is still working through its
+/// children) and the final idle downgrade is deferred to the last
+/// `SubagentStop`'s drain, which keys off this marker to tell that state
+/// apart from a parent genuinely mid-turn. Cleared by the drain, by the
+/// next `UserPromptSubmit`, and by the teardown sweeps.
+pub const PANE_STOP_PENDING: &str = "@pane_stop_pending";
 /// Reason the pane is in `waiting` status (`permission`,
 /// `session_resumed`, etc.).
 pub const PANE_WAIT_REASON: &str = "@pane_wait_reason";
@@ -167,6 +174,7 @@ pub const AGENT_PANE_META_KEYS: &[&str] = &[
     PANE_SUBAGENTS,
     PANE_SUBAGENT_ROUTES,
     PANE_SUBAGENT_SESSIONS,
+    PANE_STOP_PENDING,
     PANE_CWD,
     PANE_LAUNCH_CWD,
     PANE_PERMISSION_MODE,

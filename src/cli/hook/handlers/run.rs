@@ -21,6 +21,37 @@ pub(in crate::cli::hook) fn on_user_prompt_submit(
     ctx: &AgentContext<'_>,
     prompt: &str,
 ) -> i32 {
+    // A previous turn may have ended with subagents still live (async
+    // Task children keep running past the parent's Stop; a failed turn
+    // never reaches their SubagentStop at all). A new user turn reclaims
+    // the pane: drop the leftover liveness list and the deferred-Stop
+    // marker so the subagent guard unstrands and this turn's children
+    // start from a clean list. The routing copy survives, so the old
+    // children's events still resolve; their later SubagentStops become
+    // no-ops. Runs before `set_agent_meta` so the parent-owned
+    // permission-mode write is not filtered by the guard the list keeps
+    // closed. Read-gated: a failed read skips the cleanup rather than
+    // reading as "nothing to clear" (audit 2026-11-26 L-hook-3 posture).
+    let leftovers = tmux::get_pane_options(pane, &[tmux::PANE_STOP_PENDING, tmux::PANE_SUBAGENTS])
+        .is_some_and(|reads| reads.iter().any(|v| !v.is_empty()));
+    if leftovers {
+        with_subagent_lock(pane, || {
+            tmux::apply_pane_options(
+                pane,
+                &[
+                    tmux::PaneOptionWrite::Unset {
+                        key: tmux::PANE_STOP_PENDING,
+                    },
+                    tmux::PaneOptionWrite::Unset {
+                        key: tmux::PANE_SUBAGENTS,
+                    },
+                    tmux::PaneOptionWrite::Unset {
+                        key: tmux::PANE_SUBAGENT_SESSIONS,
+                    },
+                ],
+            );
+        });
+    }
     set_agent_meta(pane, ctx);
     // One batched write for the notification stamp and the prompt
     // preview; the run clock and wait-reason clear below join it when
@@ -287,40 +318,56 @@ pub(in crate::cli::hook) fn on_stop(
         );
     }
     let bg_shell_live = !tmux::get_pane_option_value(pane, tmux::PANE_BG_CMD).is_empty();
-    // Claude Code `Task` subagents are synchronous: once the parent
-    // reaches Stop, no child should still be running, so any leftover
-    // list is stale state from a missed or mismatched SubagentStop and
-    // is cleared before `mark_task_reset`, whose guard intentionally
-    // skips writes while subagents are active.
+    // A non-empty liveness list at the parent's Stop is live work, not
+    // stale state: Claude Code's async/background Task children keep
+    // running after the parent's turn ends, and a child Stop that
+    // arrives without an `agent_id` (the gate in `cmd_hook` only drops
+    // agent-id-carrying non-subagent events) lands here too. Dropping
+    // the pane to `idle` while children run read as "done" in the
+    // sidebar while the agent was still working.
     //
-    // Only the liveness list is cleared here. The routing copy
-    // (`@pane_subagent_routes`) deliberately survives: async subagent
-    // hosts (`--agent claude --inherit-permission-mode` under bg-pty-host)
-    // keep firing env-scrubbed hook events after the parent's Stop, and
-    // without their route entries those events drop on the floor (see
-    // `cli::hook::resolve`).
+    // The decision and the deferred-state write hold the same per-pane
+    // flock as the subagent start/stop paths, and the deferred status
+    // write happens INSIDE the lock: a concurrent SubagentStop draining
+    // the last child must either run entirely before this decision
+    // (empty read → idle path below) or entirely after it (drain sees
+    // `running` + the marker → resolves the pane); an interleaving
+    // would let the drain's idle downgrade be clobbered by this Stop's
+    // status write, or the marker land after the drain checked it.
     //
-    // Hermes `delegate_task` has an async/background mode: the parent's
-    // turn can end while dispatched children still run, and each child
-    // removes itself via `subagent_stop` when it finishes. For Hermes a
-    // non-empty list is therefore live work, not stale state — keep it
-    // and let the final `subagent_stop` drain it (dropping the pane back
-    // to idle), so the pane doesn't flash idle while children run.
-    //
-    // The read+unset holds the same per-pane flock as the subagent start/
-    // stop paths: a concurrent SubagentStop does a read-modify-write on
-    // this list, and an unlocked unset landing between its read and its
-    // rewrite resurrects the removed children — stranding
-    // `pane_writes_allowed` and tripping the SessionEnd subagent guard
-    // until the next parent Stop re-clears.
+    // Only the liveness list is kept. The routing copy
+    // (`@pane_subagent_routes`) deliberately survives either way: async
+    // subagent hosts (`--agent claude --inherit-permission-mode` under
+    // bg-pty-host) keep firing env-scrubbed hook events after the
+    // parent's Stop, and without their route entries those events drop
+    // on the floor (see `cli::hook::resolve`).
     let children_live = with_subagent_lock(pane, || {
         let subagents = tmux::get_pane_option_value(pane, tmux::PANE_SUBAGENTS);
-        let children_live = ctx.agent == crate::tmux::HERMES_AGENT && !subagents.is_empty();
-        if !children_live {
+        if subagents.is_empty() {
+            // Nothing live: clear leftovers (a stale list would strand
+            // `pane_writes_allowed` and trip the SessionEnd subagent
+            // guard) plus a stale deferred-Stop marker.
             tmux::unset_pane_option(pane, tmux::PANE_SUBAGENTS);
             tmux::unset_pane_option(pane, tmux::PANE_SUBAGENT_SESSIONS);
+            tmux::unset_pane_option(pane, tmux::PANE_STOP_PENDING);
+            false
+        } else if bg_shell_live {
+            // A live bg shell owns the post-turn state: the pane lands
+            // in `background` below and the ps sweep owns its
+            // resolution. The list stays so the children keep draining;
+            // their drains no-op against a background pane with a live
+            // shell.
+            true
+        } else {
+            // Defer the turn's resolution to the children: stay
+            // `running` (the pane is still working through them) and
+            // mark the Stop as pending so the last SubagentStop's drain
+            // knows this running pane is theirs to resolve, not a
+            // parent mid-turn.
+            tmux::set_pane_option(pane, tmux::PANE_STOP_PENDING, "1");
+            set_status(pane, "running");
+            true
         }
-        children_live
     });
     let bg_work_live = bg_shell_live || children_live;
     if bg_work_live {
@@ -334,12 +381,17 @@ pub(in crate::cli::hook) fn on_stop(
     // 2026-11-25 L-hook-2). Children live → keep task state; drained →
     // write the reset marker.
     mark_task_reset_with(pane, !children_live);
-    set_status(pane, resolve_stop_status(bg_work_live));
-    // Flag the finished turn for attention AFTER set_status, which
-    // clears attention for `idle`. The sidebar clears the flag when the
-    // user focuses the pane; a new prompt / activity clears it on the
-    // hook side.
-    set_attention(pane, "done");
+    if !children_live || bg_shell_live {
+        set_status(pane, resolve_stop_status(bg_work_live));
+        // Flag the finished turn for attention AFTER set_status, which
+        // clears attention for `idle`. The sidebar clears the flag when
+        // the user focuses the pane; a new prompt / activity clears it
+        // on the hook side. Skipped when the resolution is deferred to
+        // live children — the turn is not finished; the last
+        // SubagentStop's drain re-raises the flag when it resolves the
+        // pane.
+        set_attention(pane, "done");
+    }
 
     if !bg_work_live {
         // One batched read for the run id and the TaskCompleted stamp
@@ -406,24 +458,23 @@ pub(in crate::cli::hook) fn on_stop_failure(
 ) -> i32 {
     set_agent_meta(pane, ctx);
     set_attention(pane, "clear");
-    // A failed turn never reaches SubagentStop, so leftover children in
-    // `@pane_subagents` are stale and are cleared here, mirroring `on_stop`:
-    // the guard would otherwise stay stranded (`pane_writes_allowed` false),
-    // phantom subagents keep displaying, every identity update drops, and
-    // `on_session_end` bails on the same guard — leaving a zombie row in the
-    // sidebar after the agent exits. Same liveness rule as `on_stop`: Hermes
-    // children remove themselves via `subagent_stop`, so a non-empty Hermes
-    // list is live work; the routing copy (`@pane_subagent_routes`)
-    // deliberately survives either way. The read+unset holds the same
-    // per-pane flock as the subagent start/stop paths (see `on_stop`).
+    // A failed turn never reaches SubagentStop, but children may still
+    // be live (async Task children outlive the parent's failure the
+    // same way they outlive its Stop). A non-empty list is live work:
+    // keep it so the children keep draining, and let the next
+    // `UserPromptSubmit` reclaim the pane (its leftover-list cleanup
+    // unstrands the guard). Same liveness rule as `on_stop`; the
+    // routing copy (`@pane_subagent_routes`) deliberately survives
+    // either way. The read+unset holds the same per-pane flock as the
+    // subagent start/stop paths (see `on_stop`).
     let children_live = with_subagent_lock(pane, || {
         let subagents = tmux::get_pane_option_value(pane, tmux::PANE_SUBAGENTS);
-        let children_live = ctx.agent == crate::tmux::HERMES_AGENT && !subagents.is_empty();
-        if !children_live {
+        if subagents.is_empty() {
             tmux::unset_pane_option(pane, tmux::PANE_SUBAGENTS);
             tmux::unset_pane_option(pane, tmux::PANE_SUBAGENT_SESSIONS);
+            tmux::unset_pane_option(pane, tmux::PANE_STOP_PENDING);
         }
-        children_live
+        !subagents.is_empty()
     });
     clear_run_state(pane);
     // The guard is decided, not re-read: the list above was just settled
@@ -671,6 +722,84 @@ mod tests {
         assert!(
             !tmux::test_mock::contains(pane, tmux::PANE_STARTED_AT),
             "H-agy-3: agy's boot model call must not stamp a ticking run clock on an idle pane"
+        );
+    }
+
+    #[test]
+    fn on_user_prompt_submit_clears_deferred_subagent_state() {
+        // A new user turn reclaims a pane whose previous Stop deferred
+        // to still-running subagents: the leftover liveness list, session
+        // mappings, and the deferred-Stop marker must clear before
+        // `set_agent_meta`, or the guard would filter the parent-owned
+        // permission-mode write.
+        let _guard = tmux::test_mock::install();
+        let pane = "%PROMPT_RECLAIM_SUBAGENTS";
+        tmux::test_mock::set(pane, tmux::PANE_STOP_PENDING, "1");
+        tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, ",Explore:sub-1");
+        tmux::test_mock::set(pane, tmux::PANE_SUBAGENT_SESSIONS, "child-sess-1:sub-1");
+        tmux::test_mock::set(pane, tmux::PANE_PERMISSION_MODE, "plan");
+        let ctx = AgentContext {
+            agent: "claude",
+            cwd: "/repo",
+            permission_mode: "default",
+            worktree: &None,
+            session_id: &None,
+        };
+
+        let exit = on_user_prompt_submit(pane, &ctx, "next turn");
+        assert_eq!(exit, 0);
+
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_STOP_PENDING),
+            "the deferred-Stop marker must clear on a new user turn"
+        );
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_SUBAGENTS),
+            "the leftover liveness list must clear on a new user turn"
+        );
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_SUBAGENT_SESSIONS),
+            "the session mapping must clear with the liveness list"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_PERMISSION_MODE).as_deref(),
+            Some("default"),
+            "the reclaimed pane's permission mode must be writable again"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("running")
+        );
+    }
+
+    #[test]
+    fn on_user_prompt_submit_reclaims_stale_list_without_marker() {
+        // A failed turn leaves live children with no deferred-Stop
+        // marker (StopFailure keeps the list but never sets it). The
+        // cleanup keys on any leftover state, so the next user turn
+        // still reclaims the pane.
+        let _guard = tmux::test_mock::install();
+        let pane = "%PROMPT_RECLAIM_NO_MARKER";
+        tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, ",Explore:sub-1");
+        tmux::test_mock::set(pane, tmux::PANE_PERMISSION_MODE, "plan");
+        let ctx = AgentContext {
+            agent: "claude",
+            cwd: "/repo",
+            permission_mode: "default",
+            worktree: &None,
+            session_id: &None,
+        };
+
+        let exit = on_user_prompt_submit(pane, &ctx, "next turn");
+        assert_eq!(exit, 0);
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_SUBAGENTS),
+            "a stale liveness list must clear on a new user turn"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_PERMISSION_MODE).as_deref(),
+            Some("default"),
+            "the reclaimed pane's permission mode must be writable again"
         );
     }
 
@@ -1054,15 +1183,124 @@ mod tests {
     }
 
     #[test]
-    fn on_stop_clears_stale_subagents() {
+    fn on_stop_with_live_subagents_stays_running() {
+        // Claude's async/background Task children keep running after the
+        // parent's turn ends: a Stop landing on a non-empty liveness list
+        // is live work, so the pane stays `running` (pulsing, still
+        // working) and the resolution is deferred to the last
+        // SubagentStop's drain via the `@pane_stop_pending` marker.
         let _guard = tmux::test_mock::install();
-        let pane = "%STOP_STALE_SUBAGENTS";
+        let pane = "%STOP_LIVE_SUBAGENTS";
         tmux::test_mock::set(
             pane,
             tmux::PANE_SUBAGENTS,
             "general-purpose:sub-1,general-purpose:sub-2",
         );
         tmux::test_mock::set(pane, tmux::PANE_SUBAGENT_SESSIONS, "child-sess-1:sub-1");
+        tmux::test_mock::set(pane, tmux::PANE_STARTED_AT, "1700000000");
+        let ctx = AgentContext {
+            agent: "claude",
+            cwd: "/repo",
+            permission_mode: "default",
+            worktree: &None,
+            session_id: &None,
+        };
+
+        on_stop(
+            pane,
+            &ctx,
+            "",
+            None,
+            Some(desktop_notification::DesktopNotificationSettings {
+                enabled: false,
+                events: Default::default(),
+            }),
+        );
+
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_SUBAGENTS).as_deref(),
+            Some("general-purpose:sub-1,general-purpose:sub-2"),
+            "live children must survive the parent's Stop"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_SUBAGENT_SESSIONS).as_deref(),
+            Some("child-sess-1:sub-1"),
+            "the session mapping survives with the liveness list"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("running"),
+            "the pane must keep looking active while its children run"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STOP_PENDING).as_deref(),
+            Some("1"),
+            "the drain needs the marker to own the resolution"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STARTED_AT).as_deref(),
+            Some("1700000000"),
+            "the run clock must keep ticking across the deferred stop"
+        );
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_ATTENTION),
+            "the turn is not finished; the drain re-raises done attention"
+        );
+    }
+
+    #[test]
+    fn on_stop_bg_shell_and_children_keeps_background_status() {
+        // A live bg shell owns the post-turn state even with children
+        // running: `background` now, list kept so the children keep
+        // draining, no deferred-Stop marker (the drain no-ops against a
+        // background pane with a live shell).
+        let _guard = tmux::test_mock::install();
+        let pane = "%STOP_BG_AND_CHILDREN";
+        tmux::test_mock::set(pane, tmux::PANE_BG_CMD, "npm run dev");
+        tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, ",Explore:sub-1");
+        let ctx = AgentContext {
+            agent: "claude",
+            cwd: "/repo",
+            permission_mode: "default",
+            worktree: &None,
+            session_id: &None,
+        };
+
+        on_stop(
+            pane,
+            &ctx,
+            "",
+            None,
+            Some(desktop_notification::DesktopNotificationSettings {
+                enabled: false,
+                events: Default::default(),
+            }),
+        );
+
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("background")
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_SUBAGENTS).as_deref(),
+            Some(",Explore:sub-1"),
+            "live children must survive the parent's Stop"
+        );
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_STOP_PENDING),
+            "the bg shell owns the resolution; no deferred-Stop marker"
+        );
+    }
+
+    #[test]
+    fn on_stop_clears_leftover_subagent_state_when_drained() {
+        // The empty-list path still clears leftovers: a stale marker or
+        // mapping must not survive a drained Stop, or the next drain
+        // would resolve a pane it does not own.
+        let _guard = tmux::test_mock::install();
+        let pane = "%STOP_STALE_SUBAGENTS";
+        tmux::test_mock::set(pane, tmux::PANE_SUBAGENT_SESSIONS, "child-sess-1:sub-1");
+        tmux::test_mock::set(pane, tmux::PANE_STOP_PENDING, "1");
         let ctx = AgentContext {
             agent: "claude",
             cwd: "/repo",
@@ -1084,11 +1322,15 @@ mod tests {
 
         assert!(
             !tmux::test_mock::contains(pane, tmux::PANE_SUBAGENTS),
-            "parent Stop must clear stale subagent list"
+            "an empty list must stay cleared"
         );
         assert!(
             !tmux::test_mock::contains(pane, tmux::PANE_SUBAGENT_SESSIONS),
-            "parent Stop must clear the session mapping with the liveness list"
+            "leftover session mappings must clear with the list"
+        );
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_STOP_PENDING),
+            "a stale deferred-Stop marker must clear on a drained Stop"
         );
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
@@ -1102,7 +1344,8 @@ mod tests {
         // be the only place the routing list could live, so clearing it
         // stranded every async subagent host still running under
         // bg-pty-host — its env-scrubbed events matched no pane and were
-        // dropped. The liveness guard clears; the routing copy survives.
+        // dropped. The liveness guard stays for live children; the
+        // routing copy survives either way.
         let _guard = tmux::test_mock::install();
         let pane = "%STOP_KEEP_ROUTES";
         tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, ",Explore:sub-1");
@@ -1126,7 +1369,11 @@ mod tests {
             }),
         );
 
-        assert!(!tmux::test_mock::contains(pane, tmux::PANE_SUBAGENTS));
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_SUBAGENTS).as_deref(),
+            Some(",Explore:sub-1"),
+            "live children keep the liveness list"
+        );
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_SUBAGENT_ROUTES).as_deref(),
             Some(",Explore:sub-1"),
@@ -1135,11 +1382,12 @@ mod tests {
     }
 
     #[test]
-    fn on_stop_failure_clears_stale_subagents() {
-        // A failed turn never reaches SubagentStop, so the failure path
-        // must clear the list too (mirroring on_stop): a stranded guard
-        // blocks `pane_writes_allowed` and the SessionEnd subagent check,
-        // leaving dead pane state behind.
+    fn on_stop_failure_keeps_live_subagents() {
+        // A failed turn never reaches SubagentStop, but children may
+        // still be live (async Task children outlive the parent's
+        // failure). A non-empty list is live work: keep it so the
+        // children keep draining, land in `error`, and let the next
+        // UserPromptSubmit reclaim the pane.
         let _guard = tmux::test_mock::install();
         let pane = "%STOPFAIL_SUBAGENTS";
         tmux::test_mock::set(
@@ -1166,9 +1414,46 @@ mod tests {
             }),
         );
 
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_SUBAGENTS).as_deref(),
+            Some("general-purpose:sub-1,general-purpose:sub-2"),
+            "live children must survive the failed turn"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("error")
+        );
+    }
+
+    #[test]
+    fn on_stop_failure_clears_drained_subagent_state() {
+        // The empty-list path still clears leftovers (mirroring on_stop):
+        // a stale marker would let a later drain resolve a pane it does
+        // not own.
+        let _guard = tmux::test_mock::install();
+        let pane = "%STOPFAIL_DRAINED";
+        tmux::test_mock::set(pane, tmux::PANE_STOP_PENDING, "1");
+        let ctx = AgentContext {
+            agent: "claude",
+            cwd: "/repo",
+            permission_mode: "default",
+            worktree: &None,
+            session_id: &None,
+        };
+
+        on_stop_failure(
+            pane,
+            &ctx,
+            "",
+            Some(desktop_notification::DesktopNotificationSettings {
+                enabled: false,
+                events: Default::default(),
+            }),
+        );
+
         assert!(
-            !tmux::test_mock::contains(pane, tmux::PANE_SUBAGENTS),
-            "StopFailure must clear stale subagent list"
+            !tmux::test_mock::contains(pane, tmux::PANE_STOP_PENDING),
+            "StopFailure must clear a stale deferred-Stop marker"
         );
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
@@ -1297,11 +1582,13 @@ mod tests {
     }
 
     #[test]
-    fn on_stop_keeps_async_subagents_for_hermes_and_resolves_background() {
+    fn on_stop_keeps_async_subagents_for_hermes_and_defers_resolution() {
         // Hermes `delegate_task` background mode: children outlive the
         // parent's turn and remove themselves via SubagentStop. The list
-        // is live work, not stale state — it must survive the Stop and
-        // the pane must resolve to `background`, not idle.
+        // is live work, not stale state — it must survive the Stop, and
+        // the pane stays `running` (still working through its children)
+        // until the last drain resolves it, same as Claude's async
+        // children.
         let _guard = tmux::test_mock::install();
         let pane = "%STOP_HERMES_CHILDREN";
         tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, "leaf:child-1");
@@ -1338,7 +1625,13 @@ mod tests {
         );
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
-            Some("background")
+            Some("running"),
+            "the pane must keep looking active while its children run"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STOP_PENDING).as_deref(),
+            Some("1"),
+            "the drain needs the marker to own the resolution"
         );
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STARTED_AT).as_deref(),

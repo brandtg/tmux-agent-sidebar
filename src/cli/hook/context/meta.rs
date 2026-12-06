@@ -92,6 +92,7 @@ pub(in crate::cli::hook) fn clear_all_meta(pane: &str) {
         tmux::PANE_SUBAGENTS,
         tmux::PANE_SUBAGENT_ROUTES,
         tmux::PANE_SUBAGENT_SESSIONS,
+        tmux::PANE_STOP_PENDING,
         tmux::PANE_CWD,
         tmux::PANE_LAUNCH_CWD,
         tmux::PANE_PERMISSION_MODE,

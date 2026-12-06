@@ -45,8 +45,11 @@ pub(in crate::cli::hook) fn on_subagent_start(
     //
     // - `@pane_subagents` is the liveness guard: `pane_writes_allowed`
     //   keeps parent-owned identity writes filtered while children run.
-    //   The parent's Stop clears it (Claude children are synchronous
-    //   within a turn) and each SubagentStop drains one entry.
+    //   Each SubagentStop drains one entry; a parent Stop landing while
+    //   children are still live keeps the list and defers the pane's
+    //   resolution to the last drain (async Task children outlive the
+    //   parent's turn), and the next `UserPromptSubmit` reclaims the
+    //   pane by clearing whatever is left.
     // - `@pane_subagent_routes` is the routing copy consulted by
     //   `resolve` when an env-scrubbed process (async subagent host,
     //   bg-pty-host continuation) fires with only a session id. It
@@ -151,74 +154,103 @@ fn drain_liveness_entry(
         None => {}
         Some(new_val) if new_val.is_empty() => {
             tmux::unset_pane_option(pane, tmux::PANE_SUBAGENTS);
-            // The last async child finished. If the parent's Stop
-            // resolved to `background` because of these children
-            // (`on_stop` keeps the list for Hermes), nothing else
-            // will drop the pane — do it here, but only when no bg
-            // shell keeps `background` alive on its own. Clear the
-            // run clock first (matching `on_stop`'s idle path): the
-            // downgrade write lands idle, and leaving
+            // The last child finished. If the parent's Stop deferred to
+            // these children (`@pane_stop_pending` set, pane left
+            // `running`) or resolved to `background` because of them,
+            // nothing else will drop the pane — do it here, but only
+            // when no bg shell keeps `background` alive on its own.
+            // Clear the run clock first (matching `on_stop`'s idle
+            // path): the downgrade write lands idle, and leaving
             // `@pane_started_at` set would render a forever-growing
             // elapsed label under it (audit 2026-11-25 M-hook-1).
             // Direct option write, mirroring the sweep's downgrade
             // so the `done` attention flag set at Stop survives.
-            if tmux::get_pane_option_value(pane, tmux::PANE_BG_CMD).is_empty()
-                && tmux::get_pane_option_value(pane, tmux::PANE_STATUS) == "background"
-            {
-                clear_run_state(pane);
-                tmux::set_pane_option(pane, tmux::PANE_STATUS, "idle");
-                // The parent's Stop resolved to `background` and
-                // skipped its TaskCompleted notification because these
-                // children were still running (audit B-27): the drain
-                // is the real completion, so fire the deferred
-                // notification here — deduped by the same run-scoped
-                // stamp the Stop path checks, so a racing Stop (or a
-                // later duplicate SubagentStop) cannot double-notify.
-                let (run_id, already_notified) = match tmux::get_pane_options(
-                    pane,
-                    &[
-                        tmux::PANE_NOTIFICATION_RUN_ID,
-                        desktop_notification::task_completed_stamp_key(),
-                    ],
-                ) {
-                    Some(reads) => {
-                        let run_id = reads
-                            .first()
-                            .map(String::as_str)
-                            .and_then(|s| s.parse::<u64>().ok());
-                        let already = desktop_notification::stamp_matches_run(
-                            reads.get(1).map(String::as_str).unwrap_or_default(),
-                            run_id,
-                        );
-                        (run_id, already)
-                    }
-                    // A failed read is no evidence of "not notified":
-                    // skip the deferred notification rather than risk a
-                    // duplicate (mirrors `on_stop`).
-                    None => (None, true),
-                };
-                if !already_notified {
-                    let agent = tmux::get_pane_option_value(pane, tmux::PANE_AGENT);
-                    let _ = notify_lifecycle(
+            //
+            // One batched read for the three options the resolution
+            // inspects. A failed read skips the resolution rather than
+            // reading as "nothing to resolve" (audit 2026-11-26
+            // L-hook-3 posture): the pane keeps its state until the
+            // next prompt reclaims it.
+            if let Some(reads) = tmux::get_pane_options(
+                pane,
+                &[
+                    tmux::PANE_BG_CMD,
+                    tmux::PANE_STATUS,
+                    tmux::PANE_STOP_PENDING,
+                ],
+            ) {
+                let bg_cmd_empty = reads
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or_default()
+                    .is_empty();
+                let status = reads.get(1).map(String::as_str).unwrap_or_default();
+                let stop_pending = !reads
+                    .get(2)
+                    .map(String::as_str)
+                    .unwrap_or_default()
+                    .is_empty();
+                let resolves_pane = bg_cmd_empty
+                    && (status == "background" || (status == "running" && stop_pending));
+                if resolves_pane {
+                    tmux::unset_pane_option(pane, tmux::PANE_STOP_PENDING);
+                    clear_run_state(pane);
+                    tmux::set_pane_option(pane, tmux::PANE_STATUS, "idle");
+                    // The parent's Stop resolved to `background` or
+                    // deferred to these children and skipped its
+                    // TaskCompleted notification because they were
+                    // still running (audit B-27): the drain is the
+                    // real completion, so fire the deferred
+                    // notification here — deduped by the same
+                    // run-scoped stamp the Stop path checks, so a
+                    // racing Stop (or a later duplicate SubagentStop)
+                    // cannot double-notify.
+                    let (run_id, already_notified) = match tmux::get_pane_options(
                         pane,
-                        NotifyLabels::FromPane { agent: &agent },
-                        notifications,
-                        run_id,
-                        NotifyPayload {
-                            kind: DesktopNotificationKind::TaskCompleted,
-                            event: desktop_notification::DesktopNotificationEvent::Stop,
-                            fingerprint_suffix: "stop",
-                            body: &stop_body(""),
-                        },
-                    );
+                        &[
+                            tmux::PANE_NOTIFICATION_RUN_ID,
+                            desktop_notification::task_completed_stamp_key(),
+                        ],
+                    ) {
+                        Some(reads) => {
+                            let run_id = reads
+                                .first()
+                                .map(String::as_str)
+                                .and_then(|s| s.parse::<u64>().ok());
+                            let already = desktop_notification::stamp_matches_run(
+                                reads.get(1).map(String::as_str).unwrap_or_default(),
+                                run_id,
+                            );
+                            (run_id, already)
+                        }
+                        // A failed read is no evidence of "not notified":
+                        // skip the deferred notification rather than risk a
+                        // duplicate (mirrors `on_stop`).
+                        None => (None, true),
+                    };
+                    if !already_notified {
+                        let agent = tmux::get_pane_option_value(pane, tmux::PANE_AGENT);
+                        let _ = notify_lifecycle(
+                            pane,
+                            NotifyLabels::FromPane { agent: &agent },
+                            notifications,
+                            run_id,
+                            NotifyPayload {
+                                kind: DesktopNotificationKind::TaskCompleted,
+                                event: desktop_notification::DesktopNotificationEvent::Stop,
+                                fingerprint_suffix: "stop",
+                                body: &stop_body(""),
+                            },
+                        );
+                    }
+                    // The idle status write above cleared attention;
+                    // re-raise the done flag after it (same order as
+                    // `on_stop`) so the drained pane still flashes the
+                    // finished state until the user focuses it. The
+                    // sidebar clears the flag on focus; a new prompt or
+                    // activity clears it hook-side.
+                    set_attention(pane, "done");
                 }
-                // The idle status write above cleared attention;
-                // re-raise the done flag after it (same order as
-                // `on_stop`) so the drained pane still flashes the
-                // finished state until the user focuses it. The
-                // sidebar clears the flag on focus; a new prompt or
-                // activity clears it hook-side.
-                set_attention(pane, "done");
             }
         }
         Some(new_val) => {
@@ -509,14 +541,14 @@ mod tests {
     }
 
     #[test]
-    fn on_stop_stale_clear_waits_for_the_subagent_lock() {
-        // Audit 2026-11-16 #4: the parent Stop's stale-list clear used to
+    fn on_stop_children_live_waits_for_the_subagent_lock() {
+        // Audit 2026-11-16 #4: the parent Stop's list decision used to
         // read+unset `@pane_subagents` with no flock, so an interleaved
         // SubagentStop's read-modify-write could resurrect the removed
         // children — stranding `pane_writes_allowed` and tripping the
         // SessionEnd subagent guard until the next parent Stop. Hold the
         // lock from a helper thread: on_stop must block until it is
-        // released, and only then clear the list.
+        // released, and only then decide from the settled list.
         //
         // The helper touches nothing but the lockfile — the tmux mock is
         // thread-local, so every pane-option access stays on this thread.
@@ -538,7 +570,7 @@ mod tests {
                 .unwrap();
             assert!(lock_exclusive(&file));
             locked_tx.send(()).unwrap();
-            // Hold long enough that an unlocked clear would finish
+            // Hold long enough that an unlocked read would finish
             // entirely inside this window.
             std::thread::sleep(std::time::Duration::from_millis(300));
             // fd drops here, releasing the flock.
@@ -559,11 +591,22 @@ mod tests {
         assert_eq!(exit, 0);
         assert!(
             elapsed >= std::time::Duration::from_millis(100),
-            "the stale-list clear must wait for the subagent lock (took {elapsed:?})"
+            "the list decision must wait for the subagent lock (took {elapsed:?})"
         );
-        assert!(
-            !tmux::test_mock::contains(pane, tmux::PANE_SUBAGENTS),
-            "Stop must still clear the stale list once the lock is available"
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_SUBAGENTS).as_deref(),
+            Some(",Explore:sub-1,Plan:sub-2"),
+            "live children must survive the parent's Stop"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("running"),
+            "the pane must stay active while its children run"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STOP_PENDING).as_deref(),
+            Some("1"),
+            "the deferred resolution must be marked"
         );
 
         helper.join().unwrap();
@@ -678,7 +721,13 @@ mod tests {
     }
 
     #[test]
-    fn on_subagent_stop_leaves_non_background_status_alone() {
+    fn on_subagent_stop_leaves_running_parent_mid_turn_alone() {
+        // A `running` pane WITHOUT the deferred-Stop marker is a parent
+        // genuinely mid-turn: its last child's SubagentStop fires before
+        // the parent's own Stop (synchronous Task children), and the
+        // drain must not idle the pane out from under it. Only the
+        // marker (set by a Stop that deferred to live children) hands
+        // the resolution to the drain.
         let _guard = tmux::test_mock::install();
         let pane = "%SUB_DRAIN_RUNNING";
         tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, ",leaf:child-1");
@@ -689,7 +738,71 @@ mod tests {
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
             Some("running"),
-            "the downgrade is scoped to the children-live background state"
+            "the downgrade is scoped to the deferred-Stop state"
+        );
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_ATTENTION),
+            "a mid-turn drain must not flag the pane done"
+        );
+        fs::remove_file(crate::paths::pane_lock_path("subagent", pane)).ok();
+    }
+
+    #[test]
+    fn on_subagent_stop_drains_last_deferred_child_to_idle() {
+        // The deferred-Stop flow: the parent's Stop landed while async
+        // children were still running, so the pane stayed `running` with
+        // the `@pane_stop_pending` marker set. The last child's drain
+        // owns the resolution — drop to idle, clear the run clock and
+        // the marker, re-raise the done attention flag.
+        let _guard = tmux::test_mock::install();
+        let pane = "%SUB_DRAIN_DEFERRED";
+        tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, ",Explore:sub-1");
+        tmux::test_mock::set(pane, tmux::PANE_STATUS, "running");
+        tmux::test_mock::set(pane, tmux::PANE_STOP_PENDING, "1");
+        tmux::test_mock::set(pane, tmux::PANE_STARTED_AT, "1700000000");
+
+        on_subagent_stop(pane, Some("sub-1"), None, Some(default_notifications()));
+
+        assert!(!tmux::test_mock::contains(pane, tmux::PANE_SUBAGENTS));
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("idle"),
+            "the last child finishing must resolve the deferred Stop"
+        );
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_STOP_PENDING),
+            "the marker must clear once the resolution lands"
+        );
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_STARTED_AT),
+            "the idle downgrade must clear the run clock"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_ATTENTION).as_deref(),
+            Some("done"),
+            "the drained completion must flag the finished turn"
+        );
+        fs::remove_file(crate::paths::pane_lock_path("subagent", pane)).ok();
+    }
+
+    #[test]
+    fn on_subagent_stop_keeps_running_with_live_bg_shell_and_marker() {
+        // A bg shell alive alongside the deferred children: the drain
+        // must not idle the pane while the shell runs — the shell's own
+        // sweep owns the resolution.
+        let _guard = tmux::test_mock::install();
+        let pane = "%SUB_DRAIN_BG_ALIVE_RUNNING";
+        tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, ",leaf:child-1");
+        tmux::test_mock::set(pane, tmux::PANE_STATUS, "running");
+        tmux::test_mock::set(pane, tmux::PANE_STOP_PENDING, "1");
+        tmux::test_mock::set(pane, tmux::PANE_BG_CMD, "npm run dev");
+
+        on_subagent_stop(pane, Some("child-1"), None, Some(default_notifications()));
+
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("running"),
+            "a live bg shell still owns the pane's resolution"
         );
         fs::remove_file(crate::paths::pane_lock_path("subagent", pane)).ok();
     }
