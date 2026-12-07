@@ -31,13 +31,15 @@
 //! done/waiting state) overrides with its own ramp, so a finished turn
 //! flashes in the popup exactly as it does in the sidebar.
 //!
-//! Agent rows are two-level like the sidebar's: the identity line
-//! (status icon, agent, repo/worktree, session title, right-aligned
-//! elapsed) plus the last prompt word-wrapped underneath it. Window rows
-//! are the sidebar's single-line process rows: triangle, program, args,
-//! repo. A left click on a row jumps straight to its pane — the
-//! sidebar's one-click agent-row convention (click = activate; the
-//! popup closes either way) — and the wheel steps the selection like
+//! Every entry is exactly two lines, uniform across kinds so the list
+//! scans like a column: the location breadcrumb — tmux session › window ›
+//! pane, muted — on top, and the content underneath. An agent row's
+//! content is its status icon, agent label, repo/worktree, and the last
+//! prompt (the session title standing in when no prompt was captured),
+//! with the turn's elapsed right-aligned; a window row's is the triangle,
+//! program, args, and repo. A left click on a row jumps straight to its
+//! pane — the sidebar's one-click agent-row convention (click = activate;
+//! the popup closes either way) — and the wheel steps the selection like
 //! the arrows.
 //!
 //! Ordering is recency-first so `<key> <enter> <key> <enter>` bounces
@@ -85,7 +87,7 @@ use crate::state::GlobalState;
 use crate::tmux::{self, AgentType, OtherPane, PaneAttention, PaneInfo, PaneStatus, WindowStatus};
 use crate::ui::colors::ColorTheme;
 use crate::ui::icons::StatusIcons;
-use crate::ui::text::{display_width, elapsed_label, wrap_text};
+use crate::ui::text::{display_width, elapsed_label};
 
 /// How often the pane snapshot rebuilds while the switcher is open. A
 /// quick switcher is a seconds-long interaction; one spawn a second keeps
@@ -105,14 +107,11 @@ const SESSION_NAMES_REFRESH: Duration = Duration::from_secs(5);
 /// path; the snapshot spawn keeps the [`REFRESH`] cadence.
 const PULSE_TICK: Duration = Duration::from_millis(200);
 
-/// Detail-line indent: the wrapped prompt lines align under the agent
-/// label, one icon + gap in (`●  `).
-const PROMPT_INDENT: usize = 3;
-/// Wrapped prompt lines per entry past the identity line. A cap keeps
-/// one chatty prompt from pushing every other agent off the popup —
-/// "a little bit" of wrap, not the whole transcript; the shared
-/// [`wrap_text`] puts its ellipsis on the cut line.
-const PROMPT_MAX_LINES: usize = 2;
+/// Lines every entry occupies: the location breadcrumb on top, the
+/// content line underneath. Uniform height keeps the list a predictable
+/// grid — every row the same shape, no chatty prompt pushing the rest
+/// down — and makes the scroll window trivial arithmetic.
+const ROW_LINES: usize = 2;
 
 /// Popup geometry defaults: compact and centered (tmux centers when -x/-y
 /// are omitted). A quick switcher is a dialog, not a dashboard — the
@@ -135,30 +134,40 @@ const MRU_OPTION: &str = "@sidebar_switch_mru";
 const MRU_MAX: usize = 32;
 
 /// One switcher row: the identity the jump needs (the pane id) plus the
-/// renderable text; the searchable set is the identity line only (see
-/// [`SwitchEntry::haystack`]).
+/// renderable lines; the searchable set is the rows' visible vocabulary
+/// only (see [`SwitchEntry::haystack`]).
 struct SwitchEntry {
     pane_id: String,
     /// What the row represents — an agent pane, or a non-agent process
     /// window listed while the sidebar's show-windows mode is on.
     kind: EntryKind,
+    /// Line 1 — the location breadcrumb: `tmux session › window › pane`,
+    /// the pane's place in tmux's own hierarchy. Muted so the content
+    /// line carries the color; the same shape on every row is what makes
+    /// the column scannable.
+    location: String,
     /// Repo basename, plus the worktree name in parens when the pane has
     /// one — the same identity the sidebar's row leads with. Window rows
     /// carry the cwd basename only: worktree metadata is agent-parse
     /// territory, and the row needs the context, not the git detail.
     repo_label: String,
-    /// Row title: the agent session's name when known, else the window
-    /// name, else the tmux session. Empty for window rows — the sidebar's
-    /// process rows carry no name of their own (the window header does),
-    /// and the program is the row's identity.
+    /// The agent session's title (hook-provided or a polled rename),
+    /// shown on the content line only when no prompt text was captured.
+    /// The old window-name/tmux-session fallbacks are gone: line 1 spells
+    /// both out, so the title never has to stand in for them. Empty for
+    /// window rows.
     title: String,
-    /// Everything searchable as one char sequence: exactly the identity
-    /// line's visible vocabulary — agent label, repo/worktree label, and
-    /// the displayed title. The title is one of the three session names
-    /// at a time (agent session → window → tmux session), so whichever
-    /// name the row shows is searchable; the two it does not show are
-    /// not. Matching is a contiguous-substring gate against this — a
-    /// query only keeps rows it visibly matches (see [`SwitchState::requery`]).
+    /// Everything searchable as one char sequence: exactly the rows'
+    /// visible vocabulary — agent label, repo/worktree label, the tmux
+    /// session and window names line 1 spells out, and the content-line
+    /// text (the displayed prompt, or the title standing in for it; for
+    /// window rows, the program and args). A name the content line did
+    /// not pick (the title behind a prompt) is row-invisible and stays
+    /// unsearchable — matching it would drop rows in for reasons nothing
+    /// on screen explains. The pane index is a position, not a name, and
+    /// stays unsearchable like a line number. Matching is a
+    /// contiguous-substring gate against this — a query only keeps rows
+    /// it visibly matches (see [`SwitchState::requery`]).
     haystack: Vec<char>,
 }
 
@@ -222,27 +231,68 @@ fn path_basename(path: &str) -> &str {
     &trimmed[start..]
 }
 
-fn entry_from_info(info: &PaneInfo) -> SwitchEntry {
+/// The location breadcrumb (line 1): tmux's own hierarchy, `session ›
+/// window › pane`. The window uses tmux's `index:name` selector spelling
+/// (bare index when the window is unnamed — the same convention as the
+/// sidebar's window headers); the pane level is the pane's `#{pane_index}`,
+/// omitted when unknown (a listing from before the trailing field). Empty
+/// segments drop, so a pane with nothing named yet still renders.
+fn location_label(
+    tmux_session: &str,
+    window_index: i64,
+    window_name: &str,
+    pane_index: Option<i64>,
+) -> String {
+    let window = if window_name.is_empty() {
+        window_index.to_string()
+    } else {
+        format!("{window_index}:{window_name}")
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if !tmux_session.is_empty() {
+        parts.push(tmux_session.to_string());
+    }
+    parts.push(window);
+    if let Some(index) = pane_index {
+        parts.push(index.to_string());
+    }
+    parts.join(" › ")
+}
+
+fn entry_from_info(info: &PaneInfo, pane_index: Option<i64>) -> SwitchEntry {
     let repo = path_basename(info.grouping_anchor()).to_string();
     let repo_label = if info.worktree.name.is_empty() {
         repo
     } else {
         format!("{} ({})", repo, info.worktree.name)
     };
-    let title = if !info.session_name.is_empty() {
-        info.session_name.clone()
-    } else if !info.window_name.is_empty() {
-        info.window_name.clone()
-    } else {
-        info.tmux_session.clone()
-    };
+    // The title is the agent session's name only — line 1 spells out the
+    // tmux session and the window, so the old fallback chain (window
+    // name → tmux session) would just repeat what the breadcrumb shows.
+    let title = info.session_name.clone();
     let prompt = info.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-    // The searchable set is the identity line and nothing else: agent,
-    // repo (worktree), and the one title the row displays. Hidden names
-    // (the window/tmux session the title did not pick), the branch, and
-    // the prompt are all row-invisible — matching any of them drops rows
-    // in for reasons nothing on screen explains.
-    let haystack = haystack_for(&[info.agent.label(), &repo_label, &title]);
+    // The content line shows the prompt when one was captured, the title
+    // standing in when none was — that is the row's searchable text.
+    let text = if prompt.is_empty() { &title } else { &prompt };
+    let location = location_label(
+        &info.tmux_session,
+        info.window_index,
+        &info.window_name,
+        pane_index,
+    );
+    // The searchable set is the rows' visible vocabulary and nothing
+    // else: agent, repo (worktree), the tmux session and window names
+    // line 1 spells out, and the displayed text. The hidden name (the
+    // one the text did not pick), the branch, and the pane index are
+    // row-invisible — matching any of them drops rows in for reasons
+    // nothing on screen explains.
+    let haystack = haystack_for(&[
+        info.agent.label(),
+        &repo_label,
+        &info.tmux_session,
+        &info.window_name,
+        text,
+    ]);
     SwitchEntry {
         pane_id: info.pane_id.clone(),
         kind: EntryKind::Agent {
@@ -252,6 +302,7 @@ fn entry_from_info(info: &PaneInfo) -> SwitchEntry {
             started_at: info.started_at,
             prompt,
         },
+        location,
         repo_label,
         title,
         haystack,
@@ -259,16 +310,24 @@ fn entry_from_info(info: &PaneInfo) -> SwitchEntry {
 }
 
 /// One non-agent pane as a window row: the program is the identity (the
-/// sidebar's window row leads with it, two-toned with its arguments),
-/// the repo basename is the flat list's context, and the window name
-/// stays hidden — the sidebar keeps it out of the row body too (the
-/// window header carries it there), so it stays unsearchable with it.
-fn window_entry_from_pane(pane: &OtherPane) -> SwitchEntry {
+/// sidebar's window row leads with it, two-toned with its arguments), the
+/// repo basename is the flat list's context, and the location breadcrumb
+/// spells out where the pane lives — the tmux session and window names
+/// line 1 shows are searchable with it.
+fn window_entry_from_pane(pane: &OtherPane, pane_index: Option<i64>) -> SwitchEntry {
     let repo_label = path_basename(&pane.path).to_string();
+    let location = location_label(
+        &pane.session_name,
+        pane.window_index,
+        &pane.window_name,
+        pane_index,
+    );
     let haystack = haystack_for(&[
         &pane.command,
         pane.command_args.as_deref().unwrap_or(""),
         &repo_label,
+        &pane.session_name,
+        &pane.window_name,
     ]);
     SwitchEntry {
         pane_id: pane.pane_id.clone(),
@@ -277,6 +336,7 @@ fn window_entry_from_pane(pane: &OtherPane) -> SwitchEntry {
             command: pane.command.clone(),
             args: pane.command_args.clone(),
         },
+        location,
         repo_label,
         title: String::new(),
         haystack,
@@ -303,13 +363,19 @@ fn sidebar_shows_windows() -> bool {
     tmux::try_get_all_global_options().is_some_and(|opts| shows_windows_from_options(&opts))
 }
 
+/// One fresh listing pass: the deduplicated agent panes, the non-agent
+/// window panes (show-windows mode), and the `pane_id → pane index` map
+/// read leniently off the raw listing (the breadcrumb's pane level).
+type PaneSnapshot = (Vec<PaneInfo>, Vec<OtherPane>, HashMap<String, i64>);
+
 /// One fresh `list-panes -a` pass, flattened to deduplicated panes in
 /// tmux's own session → window → pane order: the agent panes, plus —
 /// while the sidebar's show-windows mode is on — the non-agent panes the
 /// sidebar renders as window rows. `None` when the listing spawn failed
 /// — the caller keeps its previous frame.
-fn collect_pane_infos() -> Option<(Vec<PaneInfo>, Vec<OtherPane>)> {
+fn collect_pane_infos() -> Option<PaneSnapshot> {
     let listing = tmux::fetch_pane_listing()?;
+    let pane_indexes = tmux::pane_index_map(&listing);
     let process_snapshot = tmux::process_snapshot_for_panes(&listing);
     let show_windows = sidebar_shows_windows();
     let snapshot = tmux::build_session_snapshot_with(&listing, "%switch-none", process_snapshot);
@@ -340,7 +406,7 @@ fn collect_pane_infos() -> Option<(Vec<PaneInfo>, Vec<OtherPane>)> {
             }
         }
     }
-    Some((infos, windows))
+    Some((infos, windows, pane_indexes))
 }
 
 /// Build [`SwitchEntry`] rows from raw agent panes, overlaying polled session
@@ -350,10 +416,12 @@ fn collect_pane_infos() -> Option<(Vec<PaneInfo>, Vec<OtherPane>)> {
 fn entries_from_infos(
     infos: &[PaneInfo],
     session_names: &HashMap<String, String>,
+    pane_indexes: &HashMap<String, i64>,
 ) -> Vec<SwitchEntry> {
     infos
         .iter()
         .map(|info| {
+            let pane_index = pane_indexes.get(&info.pane_id).copied();
             if info.session_name.is_empty()
                 && let Some(name) = info
                     .session_id
@@ -362,9 +430,9 @@ fn entries_from_infos(
             {
                 let mut enriched = info.clone();
                 enriched.session_name.clone_from(name);
-                return entry_from_info(&enriched);
+                return entry_from_info(&enriched, pane_index);
             }
-            entry_from_info(info)
+            entry_from_info(info, pane_index)
         })
         .collect()
 }
@@ -377,9 +445,14 @@ fn build_entries(
     infos: &[PaneInfo],
     windows: &[OtherPane],
     session_names: &HashMap<String, String>,
+    pane_indexes: &HashMap<String, i64>,
 ) -> Vec<SwitchEntry> {
-    let mut entries = entries_from_infos(infos, session_names);
-    entries.extend(windows.iter().map(window_entry_from_pane));
+    let mut entries = entries_from_infos(infos, session_names, pane_indexes);
+    entries.extend(
+        windows
+            .iter()
+            .map(|pane| window_entry_from_pane(pane, pane_indexes.get(&pane.pane_id).copied())),
+    );
     entries
 }
 
@@ -777,7 +850,7 @@ fn handle_click(
         return KeyOutcome::Continue;
     }
     let y = (row - area.y) as usize;
-    for (pos, y0, h) in visible_layout(state, area.width as usize, area.height as usize) {
+    for (pos, y0, h) in visible_layout(state, area.height as usize) {
         if y >= y0 && y < y0 + h {
             return KeyOutcome::Jump(state.entries[state.ranked[pos].0].pane_id.clone());
         }
@@ -982,7 +1055,7 @@ fn draw_results(
     }
     let width = area.width as usize;
     let height = area.height as usize;
-    for (pos, y, h) in visible_layout(state, width, height) {
+    for (pos, y, h) in visible_layout(state, height) {
         let entry = &state.entries[state.ranked[pos].0];
         let is_selected = pos == state.selected;
         let bg = is_selected.then_some(theme.selection_bg);
@@ -1011,72 +1084,43 @@ fn draw_results(
 }
 
 /// The entries visible in the results window: (ranked position, y
-/// offset, height) from the scroll offset down. The offset is the
-/// stateless minimum that keeps the selection fully inside the window —
-/// the list stays anchored at the top until the selection would run off
-/// the bottom (the same convention the one-line list used). An entry
-/// taller than the window still starts at the offset and clips below.
-fn visible_layout(state: &SwitchState, width: usize, height: usize) -> Vec<(usize, usize, usize)> {
+/// offset, height) from the scroll offset down. Every entry is
+/// [`ROW_LINES`] tall; the offset is the stateless minimum that keeps
+/// the selection fully inside the window — the list stays anchored at
+/// the top until the selection would run off the bottom. An entry taller
+/// than the window still starts at the offset and clips below.
+fn visible_layout(state: &SwitchState, height: usize) -> Vec<(usize, usize, usize)> {
     if state.ranked.is_empty() {
         return Vec::new();
     }
-    let heights: Vec<usize> = state
-        .ranked
-        .iter()
-        .map(|(i, _)| entry_height(&state.entries[*i], width))
-        .collect();
-    let mut prefix = vec![0usize; heights.len() + 1];
-    for (i, h) in heights.iter().enumerate() {
-        prefix[i + 1] = prefix[i] + h;
-    }
-    let sel_end = prefix[state.selected + 1];
+    // The smallest offset whose selected entry's bottom edge fits:
+    // (selected + 1 - offset) * ROW_LINES <= height. The list stays
+    // anchored at the top until the selection would run off; an entry
+    // taller than the window still starts at the offset and clips below.
     let mut offset = 0usize;
-    while offset < state.selected && sel_end - prefix[offset] > height {
+    while offset < state.selected && (state.selected + 1 - offset) * ROW_LINES > height {
         offset += 1;
     }
     let mut layout = Vec::new();
     let mut y = 0usize;
-    for (pos, h) in heights.iter().enumerate().skip(offset) {
+    for (pos, _) in state.ranked.iter().enumerate().skip(offset) {
         if y >= height {
             break;
         }
-        layout.push((pos, y, *h));
-        y += h;
+        layout.push((pos, y, ROW_LINES));
+        y += ROW_LINES;
     }
     layout
 }
 
-/// Wrapped prompt detail pieces for one entry: the last prompt/response
-/// (whitespace-collapsed at snapshot time) word-wrapped to the indented
-/// width, capped at [`PROMPT_MAX_LINES`] with wrap_text's ellipsis on
-/// the cut. Empty when the entry has no captured text, the popup is too
-/// narrow to indent into, or the row is a window row — those are
-/// single-line like the sidebar's, with no text hanging underneath.
-fn detail_pieces(entry: &SwitchEntry, width: usize) -> Vec<String> {
-    let prompt = match &entry.kind {
-        EntryKind::Agent { prompt, .. } => prompt,
-        EntryKind::Window { .. } => return Vec::new(),
-    };
-    let wrap_width = width.saturating_sub(PROMPT_INDENT);
-    if prompt.is_empty() || wrap_width == 0 {
-        return Vec::new();
-    }
-    wrap_text(prompt, wrap_width, PROMPT_MAX_LINES)
-}
-
-/// Rendered height of one entry: the identity line plus its wrapped
-/// detail lines. Drives the scroll window and the click mapping — it
-/// must agree with [`entry_lines`] line for line.
-fn entry_height(entry: &SwitchEntry, width: usize) -> usize {
-    1 + detail_pieces(entry, width).len()
-}
-
-/// One entry's rendered lines: the identity row plus the wrapped detail
-/// rows (agent rows only). The identity row leads differently per kind —
-/// an agent row carries its agent label and elapsed, a window row the
+/// One entry's rendered lines: the location breadcrumb (line 1, muted)
+/// and the content line (line 2). The content leads differently per kind
+/// — an agent row carries its status icon, agent label, repo/worktree,
+/// and last prompt (the session title standing in when no prompt was
+/// captured), with the turn's elapsed right-aligned; a window row the
 /// triangle and program of the sidebar's window row — but shares the
-/// fit, elapsed, and padding tail. The selection bar is a row-wide
-/// background, so every line pads out to the full width.
+/// fit and padding tail. The selection bar is a row-wide background, so
+/// every line pads out to the full width.
 fn entry_lines(
     entry: &SwitchEntry,
     width: usize,
@@ -1086,13 +1130,34 @@ fn entry_lines(
     spinner_frame: usize,
     now: u64,
 ) -> Vec<Line<'static>> {
-    // Icon color mirrors the sidebar's status row (ui::panes::row::status):
-    // a Running entry rides the spinner pulse, an attention flag overrides
-    // with its own ramp (Done breathes green, Notification holds the
-    // waiting color), and the plain status color is the fallback. Window
-    // rows take the sidebar's triangle family (ui::panes::row::window_row)
-    // instead — no attention ramp, no elapsed: a window has neither a
-    // hook flag nor a turn start.
+    let mut line_style = Style::default();
+    if let Some(bg) = bg {
+        line_style = line_style.bg(bg);
+    }
+
+    // Line 1: the location breadcrumb, muted — structure, not content.
+    // One field, so the whole string takes the ellipsis cut.
+    let location = fit_field(&entry.location, width);
+    let location_w = display_width(&location);
+    let mut spans = vec![Span::styled(
+        location,
+        Style::default().fg(theme.text_muted),
+    )];
+    if location_w < width {
+        spans.push(Span::styled(
+            " ".repeat(width - location_w),
+            Style::default(),
+        ));
+    }
+    let mut lines = vec![Line::from(spans).style(line_style)];
+
+    // Line 2: the content. Icon color mirrors the sidebar's status row
+    // (ui::panes::row::status): a Running entry rides the spinner pulse,
+    // an attention flag overrides with its own ramp (Done breathes green,
+    // Notification holds the waiting color), and the plain status color
+    // is the fallback. Window rows take the sidebar's triangle family
+    // (ui::panes::row::window_row) instead — no attention ramp, no
+    // elapsed: a window has neither a hook flag nor a turn start.
     let mut pieces: Vec<(String, Style)> = Vec::new();
     let elapsed = match &entry.kind {
         EntryKind::Agent {
@@ -1100,7 +1165,7 @@ fn entry_lines(
             status,
             attention,
             started_at,
-            ..
+            prompt,
         } => {
             let running_pulse = (*status == PaneStatus::Running)
                 .then(|| Color::Indexed(SPINNER_PULSE[spinner_frame % SPINNER_PULSE.len()]));
@@ -1121,6 +1186,18 @@ fn entry_lines(
                 entry.repo_label.clone(),
                 Style::default().fg(theme.text_active),
             ));
+            // The content text: the last prompt when one was captured,
+            // the session title standing in when none was — one slot,
+            // prompt muted (long live text), title bright (identity).
+            let (text, fg) = if prompt.is_empty() {
+                (entry.title.as_str(), theme.text_active)
+            } else {
+                (prompt.as_str(), theme.text_muted)
+            };
+            if !text.is_empty() {
+                pieces.push(("  ".to_string(), Style::default()));
+                pieces.push((text.to_string(), Style::default().fg(fg)));
+            }
             Some((elapsed_label(*started_at, now), status.is_active()))
         }
         EntryKind::Window {
@@ -1155,10 +1232,6 @@ fn entry_lines(
             None
         }
     };
-    if !entry.title.is_empty() {
-        pieces.push(("  ".to_string(), Style::default()));
-        pieces.push((entry.title.clone(), Style::default().fg(theme.text_active)));
-    }
 
     let mut used = 0usize;
     let mut spans = Vec::new();
@@ -1180,7 +1253,7 @@ fn entry_lines(
         }
     }
     // Right-aligned elapsed label, the sidebar status row's shape:
-    // active statuses bright, the rest muted. Dropped when the identity
+    // active statuses bright, the rest muted. Dropped when the content
     // fields ran to the edge or no one-column gap can separate them.
     // Agent rows only — a window row has no turn start to measure.
     if used < width {
@@ -1204,30 +1277,7 @@ fn entry_lines(
     if used < width {
         spans.push(Span::styled(" ".repeat(width - used), Style::default()));
     }
-    let mut style = Style::default();
-    if let Some(bg) = bg {
-        style = style.bg(bg);
-    }
-    let mut lines = vec![Line::from(spans).style(style)];
-
-    // The wrapped prompt underneath, indented to the agent column. The
-    // indent span carries the selection bg too, so the bar stays solid
-    // across the detail rows.
-    for piece in detail_pieces(entry, width) {
-        let text_w = PROMPT_INDENT + display_width(&piece);
-        let mut spans = vec![
-            Span::styled(" ".repeat(PROMPT_INDENT), Style::default()),
-            Span::styled(piece, Style::default().fg(theme.text_muted)),
-        ];
-        if text_w < width {
-            spans.push(Span::styled(" ".repeat(width - text_w), Style::default()));
-        }
-        let mut style = Style::default();
-        if let Some(bg) = bg {
-            style = style.bg(bg);
-        }
-        lines.push(Line::from(spans).style(style));
-    }
+    lines.push(Line::from(spans).style(line_style));
     lines
 }
 
@@ -1304,15 +1354,22 @@ fn run_tui() -> io::Result<i32> {
         let mut session_names: HashMap<String, String> = HashMap::new();
         let mut last_infos: Vec<PaneInfo> = Vec::new();
         let mut last_windows: Vec<OtherPane> = Vec::new();
+        let mut last_pane_indexes: HashMap<String, i64> = HashMap::new();
 
         let mut state = SwitchState::new(Vec::new(), load_mru(), current_pane);
-        if let Some((infos, windows)) = collect_pane_infos() {
+        if let Some((infos, windows, pane_indexes)) = collect_pane_infos() {
             last_infos = infos;
             last_windows = windows;
+            last_pane_indexes = pane_indexes;
             while let Ok(names) = names_rx.try_recv() {
                 session_names = names;
             }
-            state.refresh(build_entries(&last_infos, &last_windows, &session_names));
+            state.refresh(build_entries(
+                &last_infos,
+                &last_windows,
+                &session_names,
+                &last_pane_indexes,
+            ));
         }
         let mut last_refresh = Instant::now();
         let started = Instant::now();
@@ -1326,16 +1383,32 @@ fn run_tui() -> io::Result<i32> {
             if last_refresh.elapsed() >= REFRESH {
                 // A failed listing keeps the previous frame — one tmux
                 // hiccup must not blank the list mid-query.
-                if let Some((infos, windows)) = collect_pane_infos() {
+                if let Some((infos, windows, pane_indexes)) = collect_pane_infos() {
                     last_infos = infos;
                     last_windows = windows;
-                    state.refresh(build_entries(&last_infos, &last_windows, &session_names));
+                    last_pane_indexes = pane_indexes;
+                    state.refresh(build_entries(
+                        &last_infos,
+                        &last_windows,
+                        &session_names,
+                        &last_pane_indexes,
+                    ));
                 } else if names_updated && !last_infos.is_empty() {
-                    state.refresh(build_entries(&last_infos, &last_windows, &session_names));
+                    state.refresh(build_entries(
+                        &last_infos,
+                        &last_windows,
+                        &session_names,
+                        &last_pane_indexes,
+                    ));
                 }
                 last_refresh = Instant::now();
             } else if names_updated && !last_infos.is_empty() {
-                state.refresh(build_entries(&last_infos, &last_windows, &session_names));
+                state.refresh(build_entries(
+                    &last_infos,
+                    &last_windows,
+                    &session_names,
+                    &last_pane_indexes,
+                ));
             }
 
             // The pulse rides wall-clock time, so the ramp stays in phase
@@ -1541,9 +1614,9 @@ mod tests {
             worktree: WorktreeMetadata::default(),
             session_id: None,
             session_name: String::new(),
-            tmux_session: String::new(),
-            window_index: 0,
-            window_name: String::new(),
+            tmux_session: "sess".into(),
+            window_index: 1,
+            window_name: "win".into(),
             sidebar_spawned: false,
             bg_shell_cmd: None,
             bg_shell_pid: None,
@@ -1581,7 +1654,10 @@ mod tests {
     }
 
     fn entry(pane_id: &str) -> SwitchEntry {
-        entry_from_info(&make_info(AgentType::Claude, PaneStatus::Running, pane_id))
+        entry_from_info(
+            &make_info(AgentType::Claude, PaneStatus::Running, pane_id),
+            Some(3),
+        )
     }
 
     /// A state with no recency history and no known current pane.
@@ -1612,8 +1688,9 @@ mod tests {
         buffer_to_string(terminal.backend().buffer())
     }
 
-    /// The fg of the first results-row cell — the status icon glyph (the
-    /// block border owns column 0, the query line row 1).
+    /// The fg of the first results-row cell — the status icon glyph on
+    /// the content line (the block border owns column 0, the query line
+    /// row 1, the location line row 2, so the icon cell is (1, 3)).
     fn icon_fg(state: &SwitchState, frame: usize) -> Color {
         let theme = ColorTheme::default();
         let icons = StatusIcons::default();
@@ -1622,7 +1699,7 @@ mod tests {
         terminal
             .draw(|f| draw(f, state, &theme, &icons, frame, 0))
             .unwrap();
-        terminal.backend().buffer()[(1, 2)].fg
+        terminal.backend().buffer()[(1, 3)].fg
     }
 
     fn buffer_to_string(buf: &Buffer) -> String {
@@ -1702,7 +1779,7 @@ mod tests {
     fn info_with_haystack(pane_id: &str, agent: AgentType, title: &str) -> SwitchEntry {
         let mut info = make_info(agent, PaneStatus::Running, pane_id);
         info.session_name = title.into();
-        entry_from_info(&info)
+        entry_from_info(&info, None)
     }
 
     #[test]
@@ -1933,27 +2010,45 @@ mod tests {
             name: "feature-x".into(),
             branch: "feat/x".into(),
         };
-        let entry = entry_from_info(&info);
+        let entry = entry_from_info(&info, None);
         assert_eq!(entry.repo_label, "project (feature-x)");
     }
 
     #[test]
-    fn entry_title_falls_back_through_session_window_tmux() {
+    fn entry_title_is_the_session_name_only() {
+        // The old window-name → tmux-session fallbacks are gone: line 1
+        // spells both out as the location breadcrumb, so the title never
+        // stands in for them — it is the agent session's name, or empty.
         let mut info = make_info(AgentType::Claude, PaneStatus::Running, "%1");
-        info.tmux_session = "sess".into();
-        info.window_name = "win".into();
-        let entry = entry_from_info(&info);
-        assert_eq!(entry.title, "win");
+        let entry = entry_from_info(&info, None);
+        assert_eq!(entry.title, "");
         info.session_name = "agent title".into();
-        let entry = entry_from_info(&info);
+        let entry = entry_from_info(&info, None);
         assert_eq!(entry.title, "agent title");
+    }
+
+    #[test]
+    fn location_label_spells_out_the_tmux_hierarchy() {
+        // The full breadcrumb: session › index:name › pane index.
+        assert_eq!(
+            location_label("work", 2, "claude", Some(3)),
+            "work › 2:claude › 3"
+        );
+        // An unnamed window degrades to the bare index — the sidebar's
+        // window-header convention.
+        assert_eq!(location_label("work", 2, "", Some(3)), "work › 2 › 3");
+        // An unknown pane index (a listing from before the trailing
+        // field) drops the leaf rather than guessing.
+        assert_eq!(location_label("work", 2, "claude", None), "work › 2:claude");
+        // Nothing named yet: the window index still renders.
+        assert_eq!(location_label("", 0, "", None), "0");
     }
 
     #[test]
     fn entry_prompt_is_collapsed_to_one_line() {
         let mut info = make_info(AgentType::Claude, PaneStatus::Running, "%1");
         info.prompt = "fix  the\nlogin   bug".into();
-        let entry = entry_from_info(&info);
+        let entry = entry_from_info(&info, None);
         let EntryKind::Agent { prompt, .. } = &entry.kind else {
             panic!("agent entry expected");
         };
@@ -1971,20 +2066,23 @@ mod tests {
         };
         info.session_name = "title".into();
         info.prompt = "do the thing".into();
-        let entry = entry_from_info(&info);
+        let entry = entry_from_info(&info, None);
         let haystack: String = entry.haystack.iter().collect();
-        // Exactly the identity line: agent, repo (worktree), displayed
-        // title. The hidden names (window/tmux session the title did not
-        // pick), the branch, and the prompt are row-invisible and
-        // deliberately unsearchable.
-        assert_eq!(haystack, "claude project (wt) title");
+        // Exactly the rows' visible vocabulary: agent, repo (worktree),
+        // the tmux session and window names line 1 spells out, and the
+        // displayed text (the prompt — the title behind it is
+        // row-invisible). The branch is row-invisible and unsearchable.
+        assert_eq!(haystack, "claude project (wt) sess win do the thing");
         // The pane id is deliberately absent: jumping needs it, matching
-        // does not (a typed "%1" must not summon pane %1).
+        // does not (a typed "%1" must not summon pane %1). The pane
+        // index is a position, not a name — unsearchable like a line
+        // number.
         assert!(!haystack.contains("%1"));
+        assert!(!haystack.contains("feat/wt"));
     }
 
     #[test]
-    fn query_matches_only_identity_line_fields() {
+    fn query_matches_only_visible_fields() {
         let mut info = make_info(AgentType::Claude, PaneStatus::Running, "%1");
         info.tmux_session = "sess".into();
         info.window_name = "win".into();
@@ -1994,29 +2092,32 @@ mod tests {
         };
         info.session_name = "alpha".into();
         info.prompt = "the conversation mentions zebra".into();
-        let mut state = SwitchState::new(vec![entry_from_info(&info)], Vec::new(), None);
-        // The prompt renders underneath the row but never matches:
-        // filtering on conversation text dropped agents for words the
-        // row itself does not show.
+        let mut state = SwitchState::new(vec![entry_from_info(&info, None)], Vec::new(), None);
+        // The prompt shares the content line, so it is searchable: the
+        // gate only ever matched what the row displayed.
         state.query.set("zebra");
         state.query_changed();
-        assert!(state.ranked.is_empty());
+        assert_eq!(state.ranked.len(), 1);
         // Same for the worktree branch — the row shows the worktree
         // name, not the branch.
         state.query.set("branchy");
         state.query_changed();
         assert!(state.ranked.is_empty());
-        // The hidden names behind the title are row-invisible too: only
-        // "alpha" (the displayed title) is searchable, not the window or
-        // tmux session the title precedence passed over.
+        // The title hidden behind the prompt is row-invisible: only the
+        // displayed text, not the name the text picked over, matches.
+        state.query.set("alpha");
+        state.query_changed();
+        assert!(state.ranked.is_empty(), "query 'alpha' should not match");
+        // The location line's names are visible, so they match: the
+        // tmux session and the window name.
         for query in ["win", "sess"] {
             state.query.set(query);
             state.query_changed();
-            assert!(state.ranked.is_empty(), "query '{query}' should not match");
+            assert_eq!(state.ranked.len(), 1, "query '{query}' should match");
         }
-        // The displayed vocabulary still matches: the title and the
+        // The displayed vocabulary still matches: the prompt and the
         // repo/worktree label.
-        for query in ["alpha", "wt", "project"] {
+        for query in ["conversation", "wt", "project"] {
             state.query.set(query);
             state.query_changed();
             assert_eq!(state.ranked.len(), 1, "query '{query}' should match");
@@ -2032,7 +2133,7 @@ mod tests {
         let mut info = make_info(AgentType::OpenCode, PaneStatus::Running, "%1");
         info.window_name = "config".into();
         info.session_name = "Qwen4-35B-A3B-FP8 on dgx-spark-0".into();
-        let mut state = SwitchState::new(vec![entry_from_info(&info)], Vec::new(), None);
+        let mut state = SwitchState::new(vec![entry_from_info(&info, None)], Vec::new(), None);
         state.query.set("work");
         state.query_changed();
         assert!(state.ranked.is_empty());
@@ -2046,7 +2147,7 @@ mod tests {
     fn substring_gate_matches_midword_and_case_insensitively() {
         let mut info = make_info(AgentType::OpenCode, PaneStatus::Running, "%1");
         info.session_name = "Qwen4-35B-A3B-FP8 on dgx-spark-0".into();
-        let mut state = SwitchState::new(vec![entry_from_info(&info)], Vec::new(), None);
+        let mut state = SwitchState::new(vec![entry_from_info(&info, None)], Vec::new(), None);
         // Mid-word, case-folded both ways.
         for query in ["PEN", "park", "FP8"] {
             state.query.set(query);
@@ -2063,7 +2164,7 @@ mod tests {
         config.path = "/home/user/config".into();
         config.session_name = "config review".into();
         let mut state = SwitchState::new(
-            vec![entry_from_info(&work), entry_from_info(&config)],
+            vec![entry_from_info(&work, None), entry_from_info(&config, None)],
             Vec::new(),
             None,
         );
@@ -2220,14 +2321,17 @@ mod tests {
             branch: "feat/wt".into(),
         };
         codex.session_name = "build".into();
-        let state = state(vec![entry_from_info(&claude), entry_from_info(&codex)]);
+        let state = state(vec![
+            entry_from_info(&claude, Some(3)),
+            entry_from_info(&codex, Some(4)),
+        ]);
         assert_snapshot!(render_frame(&state, 80, 10), @"
         ┌ switch ──────────────────────────────────────────────────────────────────────┐
         │>                                                                             │
-        │●  claude  project  fix the switcher                                          │
-        │   add a quick switcher                                                       │
+        │sess › 1:win › 3                                                              │
+        │●  claude  project  add a quick switcher                                      │
+        │sess › 1:win › 4                                                              │
         │○  codex  other-repo (wt)  build                                              │
-        │                                                                              │
         │                                                                              │
         │                                                                              │
         │↑↓ select · click/enter jump · esc close                                      │
@@ -2241,14 +2345,17 @@ mod tests {
         claude.session_name = "fix the switcher".into();
         let mut codex = make_info(AgentType::Codex, PaneStatus::Idle, "%2");
         codex.session_name = "build".into();
-        let mut state = state(vec![entry_from_info(&claude), entry_from_info(&codex)]);
+        let mut state = state(vec![
+            entry_from_info(&claude, Some(3)),
+            entry_from_info(&codex, None),
+        ]);
         state.query.set("swi");
         state.query_changed();
         assert_snapshot!(render_frame(&state, 80, 10), @"
         ┌ switch ──────────────────────────────────────────────────────────────────────┐
         │> swi                                                                         │
+        │sess › 1:win › 3                                                              │
         │●  claude  project  fix the switcher                                          │
-        │                                                                              │
         │                                                                              │
         │                                                                              │
         │                                                                              │
@@ -2290,13 +2397,15 @@ mod tests {
     fn snapshot_long_row_truncates_with_an_ellipsis() {
         let mut claude = make_info(AgentType::Claude, PaneStatus::Running, "%1");
         claude.session_name = "a very long session title that keeps going".into();
-        claude.prompt = "and a long prompt after it too".into();
-        let state = state(vec![entry_from_info(&claude)]);
+        // The prompt shares the content line with the agent and repo, so
+        // a long one takes the ellipsis cut — no wrapped detail rows.
+        claude.prompt = "and a very long prompt that keeps going and going".into();
+        let state = state(vec![entry_from_info(&claude, Some(3))]);
         assert_snapshot!(render_frame(&state, 60, 6), @"
         ┌ switch ──────────────────────────────────────────────────┐
         │>                                                         │
-        │●  claude  project  a very long session title that keeps… │
-        │   and a long prompt after it too                         │
+        │sess › 1:win › 3                                          │
+        │●  claude  project  and a very long prompt that keeps goi…│
         │↑↓ select · click/enter jump · esc close                  │
         └──────────────────────────────────────────────────────────┘
         ");
@@ -2307,7 +2416,7 @@ mod tests {
     fn entry_with_attention(status: PaneStatus, attention: PaneAttention) -> SwitchEntry {
         let mut info = make_info(AgentType::Claude, status, "%1");
         info.attention = attention;
-        entry_from_info(&info)
+        entry_from_info(&info, None)
     }
 
     #[test]
@@ -2357,14 +2466,17 @@ mod tests {
         let mut waiting = make_info(AgentType::Codex, PaneStatus::Waiting, "%2");
         waiting.attention = PaneAttention::Notification;
         waiting.session_name = "needs input".into();
-        let state = state(vec![entry_from_info(&done), entry_from_info(&waiting)]);
+        let state = state(vec![
+            entry_from_info(&done, Some(3)),
+            entry_from_info(&waiting, Some(4)),
+        ]);
         assert_snapshot!(render_frame(&state, 80, 10), @"
         ┌ switch ──────────────────────────────────────────────────────────────────────┐
         │>                                                                             │
+        │sess › 1:win › 3                                                              │
         │○  claude  project  wrote the docs                                            │
+        │sess › 1:win › 4                                                              │
         │◐  codex  project  needs input                                                │
-        │                                                                              │
-        │                                                                              │
         │                                                                              │
         │                                                                              │
         │↑↓ select · click/enter jump · esc close                                      │
@@ -2375,18 +2487,38 @@ mod tests {
     // ─── two-line rows ───────────────────────────────────────────────
 
     #[test]
-    fn entry_height_counts_detail_lines() {
-        // No prompt: identity line only.
-        assert_eq!(entry_height(&entry("%1"), 80), 1);
-        // A short prompt wraps to one detail line.
+    fn every_entry_renders_exactly_two_lines() {
+        // The uniform two-line shape: location breadcrumb + content. A
+        // long prompt truncates onto the content line — no wrapped
+        // detail rows pushing the rest of the list down.
+        let theme = ColorTheme::default();
+        let icons = StatusIcons::default();
         let mut info = make_info(AgentType::Claude, PaneStatus::Running, "%1");
-        info.prompt = "short prompt".into();
-        assert_eq!(entry_height(&entry_from_info(&info), 80), 2);
-        // A long one caps at PROMPT_MAX_LINES detail rows.
         info.prompt = "word ".repeat(60);
+        let agent = entry_from_info(&info, Some(3));
         assert_eq!(
-            entry_height(&entry_from_info(&info), 80),
-            1 + PROMPT_MAX_LINES
+            entry_lines(&agent, 80, &theme, &icons, None, 0, 0).len(),
+            ROW_LINES
+        );
+        let window = window_entry_from_pane(
+            &make_other_pane("%9", "make", None, WindowStatus::Task),
+            None,
+        );
+        assert_eq!(
+            entry_lines(&window, 80, &theme, &icons, None, 0, 0).len(),
+            ROW_LINES
+        );
+        // The content line carries the truncated prompt (ellipsis cut),
+        // not the title behind it.
+        let lines = entry_lines(&agent, 80, &theme, &icons, None, 0, 0);
+        let content: String = lines[1].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(
+            content.contains('…'),
+            "long prompt must cut with an ellipsis"
+        );
+        assert!(
+            display_width(&content) <= 80,
+            "the cut content must fit the row width"
         );
     }
 
@@ -2394,7 +2526,7 @@ mod tests {
     fn results_area_matches_the_frame_geometry() {
         // draw's block + query/hints rows: the results window starts two
         // rows down and ends two above the bottom — the icon cell the
-        // color helpers read is (1, 2).
+        // color helpers read is (1, 3).
         assert_eq!(
             results_area(Rect::new(0, 0, 80, 10)),
             Rect {
@@ -2414,10 +2546,10 @@ mod tests {
         a.prompt = "first prompt".into();
         let mut b = make_info(AgentType::Codex, PaneStatus::Idle, "%2");
         b.prompt = "second prompt".into();
-        let mut s = state(vec![entry_from_info(&a), entry_from_info(&b)]);
-        // At 80x10 the results window is rows 2..8; %1 spans rows 2-3
-        // (identity + detail), %2 rows 4-5. Any line of an entry jumps
-        // to it.
+        let mut s = state(vec![entry_from_info(&a, None), entry_from_info(&b, None)]);
+        // At 80x10 the results window is rows 2..8; every entry is two
+        // lines, so %1 spans rows 2-3 and %2 rows 4-5. Any line of an
+        // entry jumps to it.
         assert_eq!(
             handle_click(&mut s, 80, 10, 5, 2),
             KeyOutcome::Jump("%1".into())
@@ -2428,6 +2560,10 @@ mod tests {
         );
         assert_eq!(
             handle_click(&mut s, 80, 10, 5, 4),
+            KeyOutcome::Jump("%2".into())
+        );
+        assert_eq!(
+            handle_click(&mut s, 80, 10, 5, 5),
             KeyOutcome::Jump("%2".into())
         );
         // Query line, hints row, and the border column are inert.
@@ -2458,38 +2594,35 @@ mod tests {
 
     #[test]
     fn scroll_offset_keeps_the_selection_visible() {
-        // Heights 2 + 1 + 1 in a 3-line window: selecting %3 must scroll
-        // past %1 so %3 fits; %2 and %3 render at the top.
-        let mut a = make_info(AgentType::Claude, PaneStatus::Running, "%1");
-        a.prompt = "first prompt".into();
+        // Every entry is two lines in a 3-line window: selecting %3 must
+        // scroll past %1 and %2 so %3's two rows fit at the top.
         let mut s = SwitchState::new(
-            vec![entry_from_info(&a), entry("%2"), entry("%3")],
+            vec![entry("%1"), entry("%2"), entry("%3")],
             Vec::new(),
             None,
         );
         s.move_selection(2);
-        let layout = visible_layout(&s, 80, 3);
+        let layout = visible_layout(&s, 3);
         let poss: Vec<usize> = layout.iter().map(|(p, _, _)| *p).collect();
-        assert_eq!(poss, vec![1, 2]);
-        assert_eq!(layout[0], (1, 0, 1));
-        assert_eq!(layout[1], (2, 1, 1));
+        assert_eq!(poss, vec![2]);
+        assert_eq!(layout[0], (2, 0, 2));
         // Selection inside the window from the top: no scrolling.
-        let s2 = SwitchState::new(vec![entry_from_info(&a), entry("%2")], Vec::new(), None);
-        assert_eq!(visible_layout(&s2, 80, 10), vec![(0, 0, 2), (1, 2, 1)]);
+        let s2 = SwitchState::new(vec![entry("%1"), entry("%2")], Vec::new(), None);
+        assert_eq!(visible_layout(&s2, 10), vec![(0, 0, 2), (1, 2, 2)]);
     }
 
     #[test]
-    fn snapshot_wrapped_prompt_shows_two_detail_lines() {
+    fn snapshot_prompt_shares_the_content_line() {
         let mut claude = make_info(AgentType::Claude, PaneStatus::Running, "%1");
         claude.session_name = "long turn".into();
         claude.prompt = "alpha beta gamma delta epsilon zeta eta theta iota kappa".into();
-        let state = state(vec![entry_from_info(&claude)]);
+        let state = state(vec![entry_from_info(&claude, None)]);
         assert_snapshot!(render_frame(&state, 40, 8), @"
         ┌ switch ──────────────────────────────┐
         │>                                     │
-        │●  claude  project  long turn         │
-        │   alpha beta gamma delta epsilon     │
-        │   zeta eta theta iota kappa          │
+        │sess › 1:win                          │
+        │●  claude  project  alpha beta gamma… │
+        │                                      │
         │                                      │
         │↑↓ select · enter jump · esc close    │
         └──────────────────────────────────────┘
@@ -2582,7 +2715,7 @@ mod tests {
         names.insert("conv-agy-1".to_string(), "Audit Antigravity".to_string());
         names.insert("ses-oc-1".to_string(), "DB Title".to_string());
 
-        let entries = entries_from_infos(&[agy, opencode, unnamed], &names);
+        let entries = entries_from_infos(&[agy, opencode, unnamed], &names, &HashMap::new());
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].title, "Audit Antigravity");
         let query: Vec<char> = "audit".chars().collect();
@@ -2594,7 +2727,13 @@ mod tests {
             entries[1].title, "Hook Title",
             "hook-provided @pane_session_title must outrank polled names"
         );
-        assert_eq!(entries[2].title, "fallback-win");
+        // No fallback name: the title is the agent session's name or
+        // empty — the window name lives in the location breadcrumb.
+        assert!(entries[2].title.is_empty());
+        assert!(
+            entries[2].location.contains("fallback-win"),
+            "the window name must surface in the breadcrumb"
+        );
     }
 
     // ─── window rows (show-windows mode) ─────────────────────────────
@@ -2638,7 +2777,7 @@ mod tests {
     #[test]
     fn window_entry_carries_the_sidebar_row_identity() {
         let pane = make_other_pane("%9", "node", Some("server.js"), WindowStatus::Task);
-        let entry = window_entry_from_pane(&pane);
+        let entry = window_entry_from_pane(&pane, None);
         assert_eq!(entry.pane_id, "%9");
         let EntryKind::Window {
             status,
@@ -2653,19 +2792,21 @@ mod tests {
         assert_eq!(args.as_deref(), Some("server.js"));
         // The flat list's repo context; the worktree detail stays out.
         assert_eq!(entry.repo_label, "project");
-        // The window name is hidden like the sidebar's row keeps it, so
-        // the row carries no title.
+        // The window row carries no title — the program is the identity —
+        // but the breadcrumb (line 1) spells out where it lives, and the
+        // window name is searchable with it.
         assert!(entry.title.is_empty());
+        assert_eq!(entry.location, "sess › 0:devwin");
         let haystack: String = entry.haystack.iter().collect();
-        assert_eq!(haystack, "node server.js project");
+        assert_eq!(haystack, "node server.js project sess devwin");
     }
 
     #[test]
     fn window_rows_match_on_visible_fields_only() {
         let mut pane = make_other_pane("%9", "node", Some("server.js"), WindowStatus::Idle);
         pane.path = "/home/user/webapp".into();
-        let mut state = state(vec![entry("%1"), window_entry_from_pane(&pane)]);
-        // The identity line's vocabulary matches: program, args, repo.
+        let mut state = state(vec![entry("%1"), window_entry_from_pane(&pane, None)]);
+        // The row's vocabulary matches: program, args, repo.
         for query in ["node", "server.js", "webapp"] {
             state.query.set(query);
             state.query_changed();
@@ -2676,11 +2817,11 @@ mod tests {
             );
             assert_eq!(state.selected_pane_id(), Some("%9"));
         }
-        // The hidden window name does not: the sidebar's row does not
-        // show it, so nothing on screen explains a match on it.
+        // The breadcrumb's window name is visible on line 1, so it
+        // matches like any other displayed field.
         state.query.set("devwin");
         state.query_changed();
-        assert!(state.ranked.is_empty());
+        assert_eq!(state.selected_pane_id(), Some("%9"));
         // Agent rows stay matchable beside them.
         state.query.set("claude");
         state.query_changed();
@@ -2691,12 +2832,10 @@ mod tests {
     fn window_rows_jump_and_click_like_agent_rows() {
         let mut state = state(vec![
             entry("%1"),
-            window_entry_from_pane(&make_other_pane(
-                "%9",
-                "node",
-                Some("server.js"),
-                WindowStatus::Busy,
-            )),
+            window_entry_from_pane(
+                &make_other_pane("%9", "node", Some("server.js"), WindowStatus::Busy),
+                None,
+            ),
         ]);
         // Down selects the window row; Enter jumps to its pane.
         handle_key(&mut state, key(KeyCode::Down));
@@ -2705,9 +2844,10 @@ mod tests {
             KeyOutcome::Jump("%9".into())
         );
         // A click on the row maps to the same pane (results rows 2..8:
-        // %1 owns row 2, the window row row 3).
+        // every entry is two lines — %1 owns rows 2-3, the window row
+        // rows 4-5).
         assert_eq!(
-            handle_click(&mut state, 80, 10, 5, 3),
+            handle_click(&mut state, 80, 10, 5, 4),
             KeyOutcome::Jump("%9".into())
         );
     }
@@ -2717,27 +2857,21 @@ mod tests {
         let theme = ColorTheme::default();
         // Task rides the pulsing process ramp, Busy the static magenta,
         // Idle the idle color — the sidebar's window-row vocabulary.
-        let task = state(vec![window_entry_from_pane(&make_other_pane(
-            "%9",
-            "make",
+        let task = state(vec![window_entry_from_pane(
+            &make_other_pane("%9", "make", None, WindowStatus::Task),
             None,
-            WindowStatus::Task,
-        ))]);
+        )]);
         assert_eq!(icon_fg(&task, 0), theme.process_pulse_color(0));
         assert_eq!(icon_fg(&task, 2), theme.process_pulse_color(2));
-        let busy = state(vec![window_entry_from_pane(&make_other_pane(
-            "%9",
-            "vim",
+        let busy = state(vec![window_entry_from_pane(
+            &make_other_pane("%9", "vim", None, WindowStatus::Busy),
             None,
-            WindowStatus::Busy,
-        ))]);
+        )]);
         assert_eq!(icon_fg(&busy, 0), theme.process);
-        let idle = state(vec![window_entry_from_pane(&make_other_pane(
-            "%9",
-            "zsh",
+        let idle = state(vec![window_entry_from_pane(
+            &make_other_pane("%9", "zsh", None, WindowStatus::Idle),
             None,
-            WindowStatus::Idle,
-        ))]);
+        )]);
         assert_eq!(icon_fg(&idle, 3), theme.status_idle);
     }
 
@@ -2746,24 +2880,25 @@ mod tests {
         let mut claude = make_info(AgentType::Claude, PaneStatus::Running, "%1");
         claude.session_name = "fix the switcher".into();
         let state = state(vec![
-            entry_from_info(&claude),
-            window_entry_from_pane(&make_other_pane("%2", "zsh", None, WindowStatus::Idle)),
-            window_entry_from_pane(&make_other_pane(
-                "%3",
-                "node",
-                Some("server.js"),
-                WindowStatus::Task,
-            )),
+            entry_from_info(&claude, Some(1)),
+            window_entry_from_pane(
+                &make_other_pane("%2", "zsh", None, WindowStatus::Idle),
+                Some(2),
+            ),
+            window_entry_from_pane(
+                &make_other_pane("%3", "node", Some("server.js"), WindowStatus::Task),
+                Some(3),
+            ),
         ]);
         assert_snapshot!(render_frame(&state, 80, 10), @"
         ┌ switch ──────────────────────────────────────────────────────────────────────┐
         │>                                                                             │
+        │sess › 1:win › 1                                                              │
         │●  claude  project  fix the switcher                                          │
+        │sess › 0:devwin › 2                                                           │
         │△  zsh  project                                                               │
+        │sess › 0:devwin › 3                                                           │
         │▲  node  server.js  project                                                   │
-        │                                                                              │
-        │                                                                              │
-        │                                                                              │
         │↑↓ select · click/enter jump · esc close                                      │
         └──────────────────────────────────────────────────────────────────────────────┘
         ");
@@ -2771,17 +2906,20 @@ mod tests {
 
     #[test]
     fn snapshot_window_row_truncates_with_an_ellipsis() {
-        let state = state(vec![window_entry_from_pane(&make_other_pane(
-            "%2",
-            "node",
-            Some("a very long argument string that keeps going and going"),
-            WindowStatus::Busy,
-        ))]);
+        let state = state(vec![window_entry_from_pane(
+            &make_other_pane(
+                "%2",
+                "node",
+                Some("a very long argument string that keeps going and going"),
+                WindowStatus::Busy,
+            ),
+            None,
+        )]);
         assert_snapshot!(render_frame(&state, 60, 6), @"
         ┌ switch ──────────────────────────────────────────────────┐
         │>                                                         │
+        │sess › 0:devwin                                           │
         │▲  node  a very long argument string that keeps going and…│
-        │                                                          │
         │↑↓ select · click/enter jump · esc close                  │
         └──────────────────────────────────────────────────────────┘
         ");
