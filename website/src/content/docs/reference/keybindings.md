@@ -88,13 +88,13 @@ show-windows mode (`w`) is on — opened from anywhere: set
 bindable by hand too:
 `tmux-agent-sidebar switch --popup --popup-client "#{client_name}"` — or run
 `tmux-agent-sidebar switch` full-screen from a shell. Each entry renders as
-exactly two lines: the location breadcrumb — the pane's place in tmux's
-hierarchy, `session › window › pane` — on top in the structural gray the
-sidebar's window headers wear, and the status icon beside the content
-underneath, where the color lives (an agent row's agent, repo/worktree, and
-last prompt, with the session title standing in when no prompt was captured
-and the turn's elapsed time right-aligned; a window row's program, args, and
-repo). Status icons flash the same done/waiting attention colors as the
+exactly one line: the status icon and content on the left — an agent row's
+agent, repo/worktree, and last prompt (with the session title standing in
+when no prompt was captured); a window row's program, args, and repo — and
+the location breadcrumb, the pane's place in tmux's hierarchy, `session ›
+window › pane`, right-aligned in the structural gray the sidebar's window
+headers wear. The content truncates with an ellipsis when the row runs out
+of room. Status icons flash the same done/waiting attention colors as the
 sidebar rows — the frame redraws every 200ms so a finished turn reads as
 flashing, not static. The pane list itself still refreshes once a second
 while open. Typing narrows the list: every whitespace-separated word you
