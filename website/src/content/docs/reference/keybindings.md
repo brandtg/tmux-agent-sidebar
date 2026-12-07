@@ -88,18 +88,24 @@ show-windows mode (`w`) is on — opened from anywhere: set
 bindable by hand too:
 `tmux-agent-sidebar switch --popup --popup-client "#{client_name}"` — or run
 `tmux-agent-sidebar switch` full-screen from a shell. Each entry renders as
-an identity line (status icon, agent, repo/worktree, session title,
-right-aligned elapsed time) with the last prompt word-wrapped underneath it
-(capped at two detail lines). Status icons flash the same done/waiting
-attention colors as the sidebar rows — the frame redraws every 200ms so a
-finished turn reads as flashing, not static. The pane list itself still
-refreshes once a second while open. Typing narrows the list: every
-whitespace-separated word you type must appear contiguously (case-
-insensitive) in a row's visible fields — agent, repo/worktree, and the
-displayed title — so a query only keeps rows it visibly matches; the
-survivors rank by a word-boundary/streak scorer. A left
-click on an entry jumps straight to its pane (the sidebar's one-click
-agent-row convention), and the wheel steps the selection.
+exactly one line: the status icon and content on the left — an agent row's
+agent, repo/worktree, and last prompt (with the session title standing in
+when no prompt was captured); a window row's program, args, and repo — and
+the location breadcrumb, the pane's place in tmux's hierarchy, `session ›
+window`, right-aligned in the structural gray the sidebar's window headers
+wear. The pane level is deliberately absent: once the jump lands you see
+the agent in place, and a pane index is a tmux-internal position, not an
+identity. The content truncates with an ellipsis when the row runs out of
+room. Status icons flash the same done/waiting attention colors as the
+sidebar rows — the frame redraws every 200ms so a finished turn reads as
+flashing, not static. The pane list itself still refreshes once a second
+while open. Typing narrows the list: every whitespace-separated word you
+type must appear contiguously (case-insensitive) in a row's visible fields —
+agent, repo/worktree, the tmux session and window names, and the displayed
+prompt (or title) — so a query only keeps rows it visibly matches; the
+survivors rank by a word-boundary/streak scorer. A left click on an entry
+jumps straight to its pane (the sidebar's one-click agent-row convention),
+and the wheel steps the selection.
 
 The list is ordered by jump recency, and with an empty query the selection
 starts on the first pane that is not the one you are on — so
@@ -114,7 +120,7 @@ The popup size is configurable with `@sidebar_switch_width` /
 
 | Key                 | Action                                             |
 | ------------------- | -------------------------------------------------- |
-| type                | Filter the list (case-insensitive substring over agent, repo/worktree, and the displayed title) |
+| type                | Filter the list (case-insensitive substring over agent, repo/worktree, tmux session/window, and the displayed prompt or title) |
 | `↑` / `↓` / `Ctrl-n` / `Ctrl-p` / `Ctrl-j` / `Ctrl-k` | Move the selection |
 | `←` / `→` / `Home` / `End` | Move the cursor within the query           |
 | `Enter`             | Close the popup and jump to the selected pane      |
