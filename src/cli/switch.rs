@@ -32,15 +32,15 @@
 //! flashes in the popup exactly as it does in the sidebar.
 //!
 //! Every entry is exactly two lines, uniform across kinds so the list
-//! scans like a column: the location breadcrumb — tmux session › window ›
-//! pane, muted — on top, and the content underneath. An agent row's
-//! content is its status icon, agent label, repo/worktree, and the last
-//! prompt (the session title standing in when no prompt was captured),
-//! with the turn's elapsed right-aligned; a window row's is the triangle,
-//! program, args, and repo. A left click on a row jumps straight to its
-//! pane — the sidebar's one-click agent-row convention (click = activate;
-//! the popup closes either way) — and the wheel steps the selection like
-//! the arrows.
+//! scans like a column: the status icon beside the location breadcrumb —
+//! tmux session › window › pane, muted — on top, and the content
+//! indented underneath. An agent row's content is its agent label,
+//! repo/worktree, and the last prompt (the session title standing in
+//! when no prompt was captured), with the turn's elapsed right-aligned;
+//! a window row's is the triangle's program, args, and repo. A left
+//! click on a row jumps straight to its pane — the sidebar's one-click
+//! agent-row convention (click = activate; the popup closes either way)
+//! — and the wheel steps the selection like the arrows.
 //!
 //! Ordering is recency-first so `<key> <enter> <key> <enter>` bounces
 //! between the two agents you are working in, alt-tab style. Every jump
@@ -107,11 +107,14 @@ const SESSION_NAMES_REFRESH: Duration = Duration::from_secs(5);
 /// path; the snapshot spawn keeps the [`REFRESH`] cadence.
 const PULSE_TICK: Duration = Duration::from_millis(200);
 
-/// Lines every entry occupies: the location breadcrumb on top, the
-/// content line underneath. Uniform height keeps the list a predictable
-/// grid — every row the same shape, no chatty prompt pushing the rest
-/// down — and makes the scroll window trivial arithmetic.
+/// Lines every entry occupies: the icon + location breadcrumb on top,
+/// the content line underneath. Uniform height keeps the list a
+/// predictable grid — every row the same shape, no chatty prompt pushing
+/// the rest down — and makes the scroll window trivial arithmetic.
 const ROW_LINES: usize = 2;
+/// Line-2 indent: the content line aligns under the location text, one
+/// icon + gap in (`●  `), so each pair reads as header + content.
+const CONTENT_INDENT: usize = 3;
 
 /// Popup geometry defaults: compact and centered (tmux centers when -x/-y
 /// are omitted). A quick switcher is a dialog, not a dashboard — the
@@ -1113,14 +1116,13 @@ fn visible_layout(state: &SwitchState, height: usize) -> Vec<(usize, usize, usiz
     layout
 }
 
-/// One entry's rendered lines: the location breadcrumb (line 1, muted)
-/// and the content line (line 2). The content leads differently per kind
-/// — an agent row carries its status icon, agent label, repo/worktree,
-/// and last prompt (the session title standing in when no prompt was
-/// captured), with the turn's elapsed right-aligned; a window row the
-/// triangle and program of the sidebar's window row — but shares the
-/// fit and padding tail. The selection bar is a row-wide background, so
-/// every line pads out to the full width.
+/// One entry's rendered lines: the status icon beside the location
+/// breadcrumb (line 1), and the content indented underneath it (line 2).
+/// An agent row's content is its agent label, repo/worktree, and last
+/// prompt (the session title standing in when no prompt was captured),
+/// with the turn's elapsed right-aligned; a window row's is the program
+/// of the sidebar's window row and its args. The selection bar is a
+/// row-wide background, so every line pads out to the full width.
 fn entry_lines(
     entry: &SwitchEntry,
     width: usize,
@@ -1135,29 +1137,17 @@ fn entry_lines(
         line_style = line_style.bg(bg);
     }
 
-    // Line 1: the location breadcrumb, muted — structure, not content.
-    // One field, so the whole string takes the ellipsis cut.
-    let location = fit_field(&entry.location, width);
-    let location_w = display_width(&location);
-    let mut spans = vec![Span::styled(
-        location,
-        Style::default().fg(theme.text_muted),
-    )];
-    if location_w < width {
-        spans.push(Span::styled(
-            " ".repeat(width - location_w),
-            Style::default(),
-        ));
-    }
-    let mut lines = vec![Line::from(spans).style(line_style)];
-
-    // Line 2: the content. Icon color mirrors the sidebar's status row
-    // (ui::panes::row::status): a Running entry rides the spinner pulse,
-    // an attention flag overrides with its own ramp (Done breathes green,
-    // Notification holds the waiting color), and the plain status color
-    // is the fallback. Window rows take the sidebar's triangle family
+    // Line 1: the status icon beside the location breadcrumb. Icon color
+    // mirrors the sidebar's status row (ui::panes::row::status): a
+    // Running entry rides the spinner pulse, an attention flag overrides
+    // with its own ramp (Done breathes green, Notification holds the
+    // waiting color), and the plain status color is the fallback. Window
+    // rows take the sidebar's triangle family
     // (ui::panes::row::window_row) instead — no attention ramp, no
     // elapsed: a window has neither a hook flag nor a turn start.
+    let mut row1: Vec<(String, Style)> = Vec::new();
+    // Line 2 pieces — no icon, it leads line 1 — laid out indented under
+    // the location text.
     let mut pieces: Vec<(String, Style)> = Vec::new();
     let elapsed = match &entry.kind {
         EntryKind::Agent {
@@ -1172,11 +1162,15 @@ fn entry_lines(
             let icon_color = running_pulse
                 .or_else(|| theme.attention_color(*attention, spinner_frame))
                 .unwrap_or_else(|| theme.status_color(status));
-            pieces.push((
+            row1.push((
                 icons.status_icon(status).to_string(),
                 Style::default().fg(icon_color),
             ));
-            pieces.push(("  ".to_string(), Style::default()));
+            row1.push(("  ".to_string(), Style::default()));
+            row1.push((
+                entry.location.clone(),
+                Style::default().fg(theme.text_muted),
+            ));
             pieces.push((
                 agent.label().to_string(),
                 Style::default().fg(agent_color(theme, agent)),
@@ -1213,8 +1207,12 @@ fn entry_lines(
                 WindowStatus::Busy => ("\u{25B2}", theme.process),
                 WindowStatus::Task => ("\u{25B2}", theme.process_pulse_color(spinner_frame)),
             };
-            pieces.push((icon.to_string(), Style::default().fg(icon_color)));
-            pieces.push(("  ".to_string(), Style::default()));
+            row1.push((icon.to_string(), Style::default().fg(icon_color)));
+            row1.push(("  ".to_string(), Style::default()));
+            row1.push((
+                entry.location.clone(),
+                Style::default().fg(theme.text_muted),
+            ));
             pieces.push((command.clone(), Style::default().fg(theme.text_active)));
             // Two-tone like the sidebar: the interpreter bright, what it
             // runs muted.
@@ -1233,52 +1231,76 @@ fn entry_lines(
         }
     };
 
+    // The content line indents under the location text — one icon + gap
+    // in — so the pair reads as header + content, the sidebar's
+    // window-header shape. The indent span carries the selection bg with
+    // the rest of the row.
+    pieces.insert(0, (" ".repeat(CONTENT_INDENT), Style::default()));
+    // Right-aligned elapsed label, the sidebar status row's shape:
+    // active statuses bright, the rest muted. Dropped when the content
+    // fields ran to the edge or no one-column gap can separate them.
+    // Agent rows only — a window row has no turn start to measure.
+    let tail = elapsed.map(|(label, active)| {
+        (
+            label,
+            Style::default().fg(if active {
+                theme.text_active
+            } else {
+                theme.text_muted
+            }),
+        )
+    });
+
+    vec![
+        fit_row(row1, None, width, line_style),
+        fit_row(pieces, tail, width, line_style),
+    ]
+}
+
+/// Lay one row out: pieces left-to-right, the field that crosses the edge
+/// cut to the remaining columns with an ellipsis (any space the cut would
+/// leave dangling right-trimmed); then `tail` right-aligned when a
+/// one-column gap can separate it; then padded out to the full width so
+/// the selection bar stays solid.
+fn fit_row(
+    pieces: Vec<(String, Style)>,
+    tail: Option<(String, Style)>,
+    width: usize,
+    style: Style,
+) -> Line<'static> {
     let mut used = 0usize;
     let mut spans = Vec::new();
-    for (text, style) in pieces {
+    for (text, piece_style) in pieces {
         if used >= width {
             break;
         }
         let piece_width = display_width(&text);
         if used + piece_width <= width {
             used += piece_width;
-            spans.push(Span::styled(text, style));
+            spans.push(Span::styled(text, piece_style));
         } else {
-            // The field that crosses the edge is cut to the remaining
-            // columns, with the ellipsis replacing any space the cut
-            // would leave dangling.
             let cut = fit_field(&text, width - used);
-            spans.push(Span::styled(cut, style));
+            spans.push(Span::styled(cut, piece_style));
             used = width;
         }
     }
-    // Right-aligned elapsed label, the sidebar status row's shape:
-    // active statuses bright, the rest muted. Dropped when the content
-    // fields ran to the edge or no one-column gap can separate them.
-    // Agent rows only — a window row has no turn start to measure.
-    if used < width {
-        if let Some((elapsed, active)) = elapsed {
-            let elapsed_w = display_width(&elapsed);
-            if elapsed_w > 0 && elapsed_w < width - used {
-                let fg = if active {
-                    theme.text_active
-                } else {
-                    theme.text_muted
-                };
-                spans.push(Span::styled(
-                    " ".repeat(width - used - elapsed_w),
-                    Style::default(),
-                ));
-                spans.push(Span::styled(elapsed, Style::default().fg(fg)));
-                used = width;
-            }
+    if let Some((tail_text, tail_style)) = tail
+        && used < width
+    {
+        let tail_w = display_width(&tail_text);
+        if tail_w > 0 && tail_w < width - used {
+            spans.push(Span::styled(
+                " ".repeat(width - used - tail_w),
+                Style::default(),
+            ));
+            spans.push(Span::styled(tail_text, tail_style));
+            used = width;
         }
     }
     if used < width {
         spans.push(Span::styled(" ".repeat(width - used), Style::default()));
     }
-    lines.push(Line::from(spans).style(line_style));
-    lines
+    Line::from(spans).style(style)
 }
 
 /// Cut `text` to at most `room` display columns, ending in an ellipsis,
@@ -1688,9 +1710,9 @@ mod tests {
         buffer_to_string(terminal.backend().buffer())
     }
 
-    /// The fg of the first results-row cell — the status icon glyph on
-    /// the content line (the block border owns column 0, the query line
-    /// row 1, the location line row 2, so the icon cell is (1, 3)).
+    /// The fg of the first results-row cell — the status icon glyph
+    /// leading the icon + location line (the block border owns column 0,
+    /// the query line row 1, so the icon cell is (1, 2)).
     fn icon_fg(state: &SwitchState, frame: usize) -> Color {
         let theme = ColorTheme::default();
         let icons = StatusIcons::default();
@@ -1699,7 +1721,7 @@ mod tests {
         terminal
             .draw(|f| draw(f, state, &theme, &icons, frame, 0))
             .unwrap();
-        terminal.backend().buffer()[(1, 3)].fg
+        terminal.backend().buffer()[(1, 2)].fg
     }
 
     fn buffer_to_string(buf: &Buffer) -> String {
@@ -2328,10 +2350,10 @@ mod tests {
         assert_snapshot!(render_frame(&state, 80, 10), @"
         ┌ switch ──────────────────────────────────────────────────────────────────────┐
         │>                                                                             │
-        │sess › 1:win › 3                                                              │
-        │●  claude  project  add a quick switcher                                      │
-        │sess › 1:win › 4                                                              │
-        │○  codex  other-repo (wt)  build                                              │
+        │●  sess › 1:win › 3                                                           │
+        │   claude  project  add a quick switcher                                      │
+        │○  sess › 1:win › 4                                                           │
+        │   codex  other-repo (wt)  build                                              │
         │                                                                              │
         │                                                                              │
         │↑↓ select · click/enter jump · esc close                                      │
@@ -2354,8 +2376,8 @@ mod tests {
         assert_snapshot!(render_frame(&state, 80, 10), @"
         ┌ switch ──────────────────────────────────────────────────────────────────────┐
         │> swi                                                                         │
-        │sess › 1:win › 3                                                              │
-        │●  claude  project  fix the switcher                                          │
+        │●  sess › 1:win › 3                                                           │
+        │   claude  project  fix the switcher                                          │
         │                                                                              │
         │                                                                              │
         │                                                                              │
@@ -2404,8 +2426,8 @@ mod tests {
         assert_snapshot!(render_frame(&state, 60, 6), @"
         ┌ switch ──────────────────────────────────────────────────┐
         │>                                                         │
-        │sess › 1:win › 3                                          │
-        │●  claude  project  and a very long prompt that keeps goi…│
+        │●  sess › 1:win › 3                                       │
+        │   claude  project  and a very long prompt that keeps goi…│
         │↑↓ select · click/enter jump · esc close                  │
         └──────────────────────────────────────────────────────────┘
         ");
@@ -2473,10 +2495,10 @@ mod tests {
         assert_snapshot!(render_frame(&state, 80, 10), @"
         ┌ switch ──────────────────────────────────────────────────────────────────────┐
         │>                                                                             │
-        │sess › 1:win › 3                                                              │
-        │○  claude  project  wrote the docs                                            │
-        │sess › 1:win › 4                                                              │
-        │◐  codex  project  needs input                                                │
+        │○  sess › 1:win › 3                                                           │
+        │   claude  project  wrote the docs                                            │
+        │◐  sess › 1:win › 4                                                           │
+        │   codex  project  needs input                                                │
         │                                                                              │
         │                                                                              │
         │↑↓ select · click/enter jump · esc close                                      │
@@ -2526,7 +2548,7 @@ mod tests {
     fn results_area_matches_the_frame_geometry() {
         // draw's block + query/hints rows: the results window starts two
         // rows down and ends two above the bottom — the icon cell the
-        // color helpers read is (1, 3).
+        // color helpers read is (1, 2).
         assert_eq!(
             results_area(Rect::new(0, 0, 80, 10)),
             Rect {
@@ -2620,8 +2642,8 @@ mod tests {
         assert_snapshot!(render_frame(&state, 40, 8), @"
         ┌ switch ──────────────────────────────┐
         │>                                     │
-        │sess › 1:win                          │
-        │●  claude  project  alpha beta gamma… │
+        │●  sess › 1:win                       │
+        │   claude  project  alpha beta gamma… │
         │                                      │
         │                                      │
         │↑↓ select · enter jump · esc close    │
@@ -2893,12 +2915,12 @@ mod tests {
         assert_snapshot!(render_frame(&state, 80, 10), @"
         ┌ switch ──────────────────────────────────────────────────────────────────────┐
         │>                                                                             │
-        │sess › 1:win › 1                                                              │
-        │●  claude  project  fix the switcher                                          │
-        │sess › 0:devwin › 2                                                           │
-        │△  zsh  project                                                               │
-        │sess › 0:devwin › 3                                                           │
-        │▲  node  server.js  project                                                   │
+        │●  sess › 1:win › 1                                                           │
+        │   claude  project  fix the switcher                                          │
+        │△  sess › 0:devwin › 2                                                        │
+        │   zsh  project                                                               │
+        │▲  sess › 0:devwin › 3                                                        │
+        │   node  server.js  project                                                   │
         │↑↓ select · click/enter jump · esc close                                      │
         └──────────────────────────────────────────────────────────────────────────────┘
         ");
@@ -2918,8 +2940,8 @@ mod tests {
         assert_snapshot!(render_frame(&state, 60, 6), @"
         ┌ switch ──────────────────────────────────────────────────┐
         │>                                                         │
-        │sess › 0:devwin                                           │
-        │▲  node  a very long argument string that keeps going and…│
+        │▲  sess › 0:devwin                                        │
+        │   node  a very long argument string that keeps going and…│
         │↑↓ select · click/enter jump · esc close                  │
         └──────────────────────────────────────────────────────────┘
         ");
