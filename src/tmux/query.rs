@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
 use crate::process::{ProcessSnapshot, command_basename, process_matches_agent, strip_exe_suffix};
@@ -116,51 +116,8 @@ fn pane_format() -> String {
         q("session_attached"),
         q("pane_title"),
         q(PANE_FLAGGED),
-        // Trailing, switcher-only: the pane level of the switcher's
-        // `session › window › pane` location breadcrumb. Appended last so
-        // every index-based reader above is untouched; parse leniently
-        // (see `raw_field::PANE_INDEX`).
-        q("pane_index"),
     ]
     .join("|")
-}
-
-/// Absolute field indices in the raw `list-panes -F` line for fields only
-/// the switcher consumes. Keep in lock-step with [`pane_format`] like the
-/// parsers above — these read the full line (window prefix included), not
-/// the pane-line suffix [`parse_pane_line`] operates on.
-pub(crate) mod raw_field {
-    /// `pane_id` — the jump key and the map key of [`pane_index_map`].
-    pub const PANE_ID: usize =
-        super::session_line_field::PANE_LINE_OFFSET + super::pane_line_field::PANE_ID;
-    /// `pane_index` — appended after `@sidebar_flagged`, the format's last
-    /// parsed field. Lenient: lines from an older format (or a hand-built
-    /// test line) simply lack it.
-    pub const PANE_INDEX: usize =
-        super::session_line_field::PANE_LINE_OFFSET + super::pane_line_field::FLAGGED + 1;
-}
-
-/// Build the `pane_id → #{pane_index}` map from a raw `list-panes -a`
-/// listing. The pane index is the switcher's location breadcrumb leaf
-/// (`session › window › pane`); it is deliberately not part of
-/// [`PaneInfo`]/[`OtherPane`] — the switcher is its only consumer, so it
-/// is read leniently from the raw line here rather than widening the
-/// shared structs (and every literal constructor of them). Missing or
-/// unparseable indices are skipped; the breadcrumb degrades to
-/// `session › window`.
-pub(crate) fn pane_index_map(listing: &str) -> HashMap<String, i64> {
-    let mut map = HashMap::new();
-    for line in listing.lines() {
-        let fields = split_tmux_fields(line, '|');
-        if let (Some(id), Some(index)) = (
-            fields.get(raw_field::PANE_ID),
-            fields.get(raw_field::PANE_INDEX),
-        ) && let Ok(index) = index.trim().parse::<i64>()
-        {
-            map.insert(id.clone(), index);
-        }
-    }
-    map
 }
 
 fn q(field: &str) -> String {
@@ -1970,52 +1927,6 @@ mod tests {
     fn split_tmux_fields_unescapes_delimiter() {
         let fields = split_tmux_fields("one|two\\|still-two|three", '|');
         assert_eq!(fields, vec!["one", "two|still-two", "three"]);
-    }
-
-    #[test]
-    fn pane_index_map_reads_the_trailing_field_leniently() {
-        // The raw line shape: 6 window fields, the pane-line suffix, then
-        // session_attached/pane_title/flagged and the trailing pane_index
-        // the switcher's breadcrumb reads. pane_id sits in the suffix
-        // (absolute 14) and is the map key.
-        let line_with = |pane_id: &str, pane_index: &str| {
-            let mut fields: Vec<String> = vec![
-                "work".into(),
-                "@3".into(),
-                "2".into(),
-                "claude".into(),
-                "0".into(),
-                "1".into(),
-            ];
-            fields.extend(full_fields().iter().map(|f| f.to_string()));
-            fields[session_line_field::PANE_LINE_OFFSET + pane_line_field::PANE_ID] =
-                pane_id.into();
-            fields.push("1".into()); // session_attached
-            fields.push(String::new()); // pane_title
-            fields.push(String::new()); // @sidebar_flagged
-            fields.push(pane_index.into()); // pane_index
-            fields.join("|")
-        };
-        let listing = format!("{}\n{}\n", line_with("%5", "3"), line_with("%7", "0"));
-        let map = pane_index_map(&listing);
-        assert_eq!(map.get("%5"), Some(&3));
-        assert_eq!(map.get("%7"), Some(&0));
-
-        // A line from an older format (no trailing field) is skipped,
-        // not guessed: the breadcrumb degrades to session › window.
-        let short = {
-            let mut fields: Vec<String> = vec![
-                "work".into(),
-                "@3".into(),
-                "2".into(),
-                "claude".into(),
-                "0".into(),
-                "1".into(),
-            ];
-            fields.extend(full_fields().iter().map(|f| f.to_string()));
-            fields.join("|")
-        };
-        assert!(pane_index_map(&short).is_empty());
     }
 
     #[test]

@@ -92,9 +92,11 @@ exactly one line: the status icon and content on the left — an agent row's
 agent, repo/worktree, and last prompt (with the session title standing in
 when no prompt was captured); a window row's program, args, and repo — and
 the location breadcrumb, the pane's place in tmux's hierarchy, `session ›
-window › pane`, right-aligned in the structural gray the sidebar's window
-headers wear. The content truncates with an ellipsis when the row runs out
-of room. Status icons flash the same done/waiting attention colors as the
+window`, right-aligned in the structural gray the sidebar's window headers
+wear. The pane level is deliberately absent: once the jump lands you see
+the agent in place, and a pane index is a tmux-internal position, not an
+identity. The content truncates with an ellipsis when the row runs out of
+room. Status icons flash the same done/waiting attention colors as the
 sidebar rows — the frame redraws every 200ms so a finished turn reads as
 flashing, not static. The pane list itself still refreshes once a second
 while open. Typing narrows the list: every whitespace-separated word you
