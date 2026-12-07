@@ -88,20 +88,22 @@ show-windows mode (`w`) is on — opened from anywhere: set
 bindable by hand too:
 `tmux-agent-sidebar switch --popup --popup-client "#{client_name}"` — or run
 `tmux-agent-sidebar switch` full-screen from a shell. Each entry renders as
-exactly two lines: the status icon beside a muted location breadcrumb — the
-pane's place in tmux's hierarchy, `session › window › pane` — and the content
-indented underneath it (an agent row's agent, repo/worktree, and last prompt,
-with the session title standing in when no prompt was captured and the turn's
-elapsed time right-aligned; a window row's program, args, and repo). Status
-icons flash the same done/waiting attention colors as the sidebar rows — the
-frame redraws every 200ms so a finished turn reads as flashing, not static. The
-pane list itself still refreshes once a second while open. Typing narrows the
-list: every whitespace-separated word you type must appear contiguously (case-
-insensitive) in a row's visible fields — agent, repo/worktree, the tmux session
-and window names, and the displayed prompt (or title) — so a query only keeps
-rows it visibly matches; the survivors rank by a word-boundary/streak scorer. A
-left click on an entry jumps straight to its pane (the sidebar's one-click
-agent-row convention), and the wheel steps the selection.
+exactly two lines: the location breadcrumb — the pane's place in tmux's
+hierarchy, `session › window › pane` — on top in the structural gray the
+sidebar's window headers wear, and the status icon beside the content
+underneath, where the color lives (an agent row's agent, repo/worktree, and
+last prompt, with the session title standing in when no prompt was captured
+and the turn's elapsed time right-aligned; a window row's program, args, and
+repo). Status icons flash the same done/waiting attention colors as the
+sidebar rows — the frame redraws every 200ms so a finished turn reads as
+flashing, not static. The pane list itself still refreshes once a second
+while open. Typing narrows the list: every whitespace-separated word you
+type must appear contiguously (case-insensitive) in a row's visible fields —
+agent, repo/worktree, the tmux session and window names, and the displayed
+prompt (or title) — so a query only keeps rows it visibly matches; the
+survivors rank by a word-boundary/streak scorer. A left click on an entry
+jumps straight to its pane (the sidebar's one-click agent-row convention),
+and the wheel steps the selection.
 
 The list is ordered by jump recency, and with an empty query the selection
 starts on the first pane that is not the one you are on — so
