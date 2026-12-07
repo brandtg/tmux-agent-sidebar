@@ -52,11 +52,11 @@
 //! about what you are searching for), and clearing the query falls back
 //! to the recency default.
 //!
-//! Keys: type to filter, ↑/↓ (or Ctrl-N/Ctrl-P, Ctrl-J/Ctrl-K) to move,
-//! Enter to jump — the popup closes and the invoking client lands on the
-//! pane — Esc or Ctrl-C to leave without jumping. Line editing is the
-//! shared [`LineEdit`] vocabulary (arrows, home/end, Ctrl-U clear,
-//! Ctrl-W kill word).
+//! Keys: type to filter, ↑/↓ (or Tab/Shift-Tab, Ctrl-N/Ctrl-P,
+//! Ctrl-J/Ctrl-K) to move, Enter to jump — the popup closes and the
+//! invoking client lands on the pane — Esc or Ctrl-C to leave without
+//! jumping. Line editing is the shared [`LineEdit`] vocabulary (arrows,
+//! home/end, Ctrl-U clear, Ctrl-W kill word).
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -707,6 +707,17 @@ fn handle_key(state: &mut SwitchState, key: KeyEvent) -> KeyOutcome {
         }
         KeyCode::Down => {
             state.move_selection(1);
+            KeyOutcome::Continue
+        }
+        // Tab / Shift-Tab mirror Down / Up — the spawn-input form's field
+        // navigation convention (app/input.rs). Crossterm maps Shift+Tab
+        // to BackTab, so no modifier check is needed.
+        KeyCode::Tab => {
+            state.move_selection(1);
+            KeyOutcome::Continue
+        }
+        KeyCode::BackTab => {
+            state.move_selection(-1);
             KeyOutcome::Continue
         }
         KeyCode::Char('p') if ctrl => {
@@ -2142,6 +2153,15 @@ mod tests {
         handle_key(&mut state, ctrl(KeyCode::Char('n')));
         assert_eq!(state.selected, 1);
         handle_key(&mut state, ctrl(KeyCode::Char('p')));
+        assert_eq!(state.selected, 0);
+        // Tab / Shift-Tab (BackTab) mirror the arrows too.
+        handle_key(&mut state, key(KeyCode::Tab));
+        assert_eq!(state.selected, 1);
+        // Off the end: clamped, same as the arrows.
+        handle_key(&mut state, key(KeyCode::Tab));
+        assert_eq!(state.selected, 1);
+        handle_key(&mut state, key(KeyCode::BackTab));
+        handle_key(&mut state, key(KeyCode::BackTab));
         assert_eq!(state.selected, 0);
     }
 
