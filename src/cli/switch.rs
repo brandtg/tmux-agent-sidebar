@@ -35,9 +35,9 @@
 //! scans like a column: the status icon and content on the left — an
 //! agent row's agent label, repo/worktree, and the last prompt (the
 //! session title standing in when no prompt was captured); a window
-//! row's program, args, and repo — and the location breadcrumb (tmux
-//! session › window › pane) right-aligned in the structural gray. The
-//! content truncates with an ellipsis when the row runs out of room. A
+//! row's program, args, and repo — and the tmux session name
+//! right-aligned in the muted gray, kept quiet so the left edge leads.
+//! The content truncates with an ellipsis when the row runs out of room. A
 //! left click on a row jumps straight to its pane — the sidebar's
 //! one-click agent-row convention (click = activate; the popup closes
 //! either way) — and the wheel steps the selection like the arrows.
@@ -108,12 +108,12 @@ const SESSION_NAMES_REFRESH: Duration = Duration::from_secs(5);
 const PULSE_TICK: Duration = Duration::from_millis(200);
 
 /// Lines every entry occupies: one — the content left, the location
-/// breadcrumb right. One line per entry keeps the list a dense, uniform
-/// grid and the scroll window trivial arithmetic.
+/// right. One line per entry keeps the list a dense, uniform grid and
+/// the scroll window trivial arithmetic.
 const ROW_LINES: usize = 1;
-/// Minimum columns between the content and the right-aligned location
-/// breadcrumb — the two never touch, and the breathing room keeps a
-/// full-width row from reading as one unbroken wall of text.
+/// Minimum columns between the content and the right-aligned location —
+/// the two never touch, and the breathing room keeps a full-width row
+/// from reading as one unbroken wall of text.
 const LOCATION_GAP: usize = 4;
 
 /// Popup geometry defaults: compact and centered (tmux centers when -x/-y
@@ -144,10 +144,11 @@ struct SwitchEntry {
     /// What the row represents — an agent pane, or a non-agent process
     /// window listed while the sidebar's show-windows mode is on.
     kind: EntryKind,
-    /// The location breadcrumb, right-aligned on the row in the
-    /// structural gray: `tmux session › window › pane`, the pane's place
-    /// in tmux's own hierarchy. The same shape on every row is what makes
-    /// the right edge scannable.
+    /// The tmux session name, right-aligned on the row in the muted gray:
+    /// the pane's place in tmux's own hierarchy. The window level was
+    /// dropped — `session › index:name` on every row read as noise, and
+    /// the session is the identity that survives a jump. The same shape
+    /// on every row is what makes the right edge scannable.
     location: String,
     /// Repo basename, plus the worktree name in parens when the pane has
     /// one — the same identity the sidebar's row leads with. Window rows
@@ -162,7 +163,7 @@ struct SwitchEntry {
     title: String,
     /// Everything searchable as one char sequence: exactly the rows'
     /// visible vocabulary — agent label, repo/worktree label, the tmux
-    /// session and window names line 1 spells out, and the content-line
+    /// session name the location label shows, and the content-line
     /// text (the displayed prompt, or the title standing in for it; for
     /// window rows, the program and args). A name the content line did
     /// not pick (the title behind a prompt) is row-invisible and stays
@@ -231,27 +232,6 @@ fn path_basename(path: &str) -> &str {
     &trimmed[start..]
 }
 
-/// The location breadcrumb: tmux's own hierarchy, `session › window`.
-/// The window uses tmux's `index:name` selector spelling (bare index when
-/// the window is unnamed — the same convention as the sidebar's window
-/// headers). The pane level is deliberately absent: once the jump lands,
-/// the user sees the agent in place — a pane index is a tmux-internal
-/// position, not an identity. Empty segments drop, so a pane with nothing
-/// named yet still renders.
-fn location_label(tmux_session: &str, window_index: i64, window_name: &str) -> String {
-    let window = if window_name.is_empty() {
-        window_index.to_string()
-    } else {
-        format!("{window_index}:{window_name}")
-    };
-    let mut parts: Vec<String> = Vec::new();
-    if !tmux_session.is_empty() {
-        parts.push(tmux_session.to_string());
-    }
-    parts.push(window);
-    parts.join(" › ")
-}
-
 fn entry_from_info(info: &PaneInfo) -> SwitchEntry {
     let repo = path_basename(info.grouping_anchor()).to_string();
     // The worktree parenthetical carries the worktree name only when it
@@ -262,28 +242,25 @@ fn entry_from_info(info: &PaneInfo) -> SwitchEntry {
     } else {
         format!("{} ({})", repo, info.worktree.name)
     };
-    // The title is the agent session's name only — the breadcrumb spells
-    // out the tmux session and the window, so the old fallback chain
-    // (window name → tmux session) would just repeat what it shows.
+    // The title is the agent session's name only — the location label
+    // spells out the tmux session, so the old fallback chain (window
+    // name → tmux session) would just repeat what it shows.
     let title = info.session_name.clone();
     let prompt = info.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
     // The row shows the prompt when one was captured, the title standing
     // in when none was — that is the row's searchable text.
     let text = if prompt.is_empty() { &title } else { &prompt };
-    let location = location_label(&info.tmux_session, info.window_index, &info.window_name);
+    // The location label is the tmux session name alone: the window level
+    // was dropped — `session › index:name` made every row noisy, and the
+    // session is the identity that survives a jump.
+    let location = info.tmux_session.clone();
     // The searchable set is the rows' visible vocabulary and nothing
-    // else: agent, repo (worktree), the tmux session and window names
-    // the breadcrumb spells out, and the displayed text. The hidden name
-    // (the one the text did not pick) and the branch are row-invisible —
-    // matching any of them drops rows in for reasons nothing on screen
-    // explains.
-    let haystack = haystack_for(&[
-        info.agent.label(),
-        &repo_label,
-        &info.tmux_session,
-        &info.window_name,
-        text,
-    ]);
+    // else: agent, repo (worktree), the tmux session the location label
+    // spells out, and the displayed text. The hidden name (the one the
+    // text did not pick), the window name, and the branch are
+    // row-invisible — matching any of them drops rows in for reasons
+    // nothing on screen explains.
+    let haystack = haystack_for(&[info.agent.label(), &repo_label, &info.tmux_session, text]);
     SwitchEntry {
         pane_id: info.pane_id.clone(),
         kind: EntryKind::Agent {
@@ -301,18 +278,17 @@ fn entry_from_info(info: &PaneInfo) -> SwitchEntry {
 
 /// One non-agent pane as a window row: the program is the identity (the
 /// sidebar's window row leads with it, two-toned with its arguments), the
-/// repo basename is the flat list's context, and the location breadcrumb
-/// spells out where the pane lives — the tmux session and window names
-/// line 1 shows are searchable with it.
+/// repo basename is the flat list's context, and the location label — the
+/// tmux session name — says where the pane lives; the session name it
+/// shows is searchable with it.
 fn window_entry_from_pane(pane: &OtherPane) -> SwitchEntry {
     let repo_label = path_basename(&pane.path).to_string();
-    let location = location_label(&pane.session_name, pane.window_index, &pane.window_name);
+    let location = pane.session_name.clone();
     let haystack = haystack_for(&[
         &pane.command,
         pane.command_args.as_deref().unwrap_or(""),
         &repo_label,
         &pane.session_name,
-        &pane.window_name,
     ]);
     SwitchEntry {
         pane_id: pane.pane_id.clone(),
@@ -1076,12 +1052,12 @@ fn visible_layout(state: &SwitchState, height: usize) -> Vec<(usize, usize, usiz
 }
 
 /// The single line one entry renders: the status icon and content on the
-/// left, the location breadcrumb right-aligned. An agent row's content is
+/// left, the tmux session name right-aligned. An agent row's content is
 /// its status icon, agent label, repo/worktree, and last prompt (the
 /// session title standing in when no prompt was captured); a window row's
 /// is the triangle, the program of the sidebar's window row, and its
-/// args. The content takes whatever width the breadcrumb leaves and
-/// truncates with an ellipsis; the breadcrumb itself truncates only when
+/// args. The content takes whatever width the location leaves and
+/// truncates with an ellipsis; the location itself truncates only when
 /// the popup is too narrow for both. The selection bar is a row-wide
 /// background, so the line pads out to the full width.
 fn entry_lines(
@@ -1175,12 +1151,13 @@ fn entry_lines(
         }
     }
 
-    // The breadcrumb: right-aligned in the structural gray the sidebar's
-    // window headers wear, truncated only when the popup is too narrow
-    // to keep it and the minimum gap.
+    // The session name: right-aligned in the muted gray — one step below
+    // the sidebar's window-header gray so the right edge recedes and the
+    // content leads — truncated only when the popup is too narrow to keep
+    // it and the minimum gap.
     let location = fit_field(&entry.location, width.saturating_sub(LOCATION_GAP));
     let location_w = display_width(&location);
-    // The content budget: everything the breadcrumb does not reserve,
+    // The content budget: everything the location does not reserve,
     // minus the minimum gap between the two — the fields that cross the
     // edge take the ellipsis cut.
     let content_budget = width.saturating_sub(location_w + LOCATION_GAP);
@@ -1201,7 +1178,7 @@ fn entry_lines(
             used = content_budget;
         }
     }
-    // Pad out to the breadcrumb's right-aligned slot, then the breadcrumb.
+    // Pad out to the location's right-aligned slot, then the location.
     if used < width.saturating_sub(location_w) {
         spans.push(Span::styled(
             " ".repeat(width.saturating_sub(location_w) - used),
@@ -1211,7 +1188,7 @@ fn entry_lines(
     if location_w > 0 {
         spans.push(Span::styled(
             location,
-            Style::default().fg(theme.window_header),
+            Style::default().fg(theme.text_inactive),
         ));
     }
     vec![Line::from(spans).style(line_style)]
@@ -1922,9 +1899,9 @@ mod tests {
 
     #[test]
     fn entry_title_is_the_session_name_only() {
-        // The old window-name → tmux-session fallbacks are gone: line 1
-        // spells both out as the location breadcrumb, so the title never
-        // stands in for them — it is the agent session's name, or empty.
+        // The old window-name → tmux-session fallbacks are gone: the
+        // location label spells out the tmux session, so the title never
+        // stands in for it — it is the agent session's name, or empty.
         let mut info = make_info(AgentType::Claude, PaneStatus::Running, "%1");
         let entry = entry_from_info(&info);
         assert_eq!(entry.title, "");
@@ -1934,14 +1911,14 @@ mod tests {
     }
 
     #[test]
-    fn location_label_spells_out_the_tmux_hierarchy() {
-        // The full breadcrumb: session › index:name.
-        assert_eq!(location_label("work", 2, "claude"), "work › 2:claude");
-        // An unnamed window degrades to the bare index — the sidebar's
-        // window-header convention.
-        assert_eq!(location_label("work", 2, ""), "work › 2");
-        // Nothing named yet: the window index still renders.
-        assert_eq!(location_label("", 0, ""), "0");
+    fn location_is_the_tmux_session_name_only() {
+        // The window level was dropped: `session › index:name` made every
+        // row noisy. The location label is the session name alone — an
+        // unnamed window or an unnamed session no longer changes its shape.
+        let mut info = make_info(AgentType::Claude, PaneStatus::Running, "%1");
+        assert_eq!(entry_from_info(&info).location, "sess");
+        info.tmux_session = String::new();
+        assert_eq!(entry_from_info(&info).location, "");
     }
 
     #[test]
@@ -1984,10 +1961,13 @@ mod tests {
         let entry = entry_from_info(&info);
         let haystack: String = entry.haystack.iter().collect();
         // Exactly the rows' visible vocabulary: agent, repo (worktree),
-        // the tmux session and window names line 1 spells out, and the
+        // the tmux session name the location label shows, and the
         // displayed text (the prompt — the title behind it is
-        // row-invisible). The branch is row-invisible and unsearchable.
-        assert_eq!(haystack, "claude project (wt) sess win do the thing");
+        // row-invisible). The branch is row-invisible and unsearchable,
+        // and so is the window name: the location label dropped the
+        // window level, so nothing on the row spells it out.
+        assert_eq!(haystack, "claude project (wt) sess do the thing");
+        assert!(!haystack.contains("win"));
         // The pane id is deliberately absent: jumping needs it, matching
         // does not (a typed "%1" must not summon pane %1). The pane
         // index is a position, not a name — unsearchable like a line
@@ -2023,13 +2003,16 @@ mod tests {
         state.query.set("alpha");
         state.query_changed();
         assert!(state.ranked.is_empty(), "query 'alpha' should not match");
-        // The location line's names are visible, so they match: the
-        // tmux session and the window name.
-        for query in ["win", "sess"] {
-            state.query.set(query);
-            state.query_changed();
-            assert_eq!(state.ranked.len(), 1, "query '{query}' should match");
-        }
+        // The location label's session name is visible, so it matches.
+        state.query.set("sess");
+        state.query_changed();
+        assert_eq!(state.ranked.len(), 1, "query 'sess' should match");
+        // The window name is row-invisible now — the location label
+        // dropped the window level — so it does not match: a query that
+        // surfaces nothing on screen must not summon the row.
+        state.query.set("win");
+        state.query_changed();
+        assert!(state.ranked.is_empty(), "query 'win' should not match");
         // The displayed vocabulary still matches: the prompt and the
         // repo/worktree label.
         for query in ["conversation", "wt", "project"] {
@@ -2240,8 +2223,8 @@ mod tests {
         assert_snapshot!(render_frame(&state, 80, 10), @"
         ┌ switch ──────────────────────────────────────────────────────────────────────┐
         │>                                                                             │
-        │●  claude  project  add a quick switcher                          sess › 1:win│
-        │○  codex  other-repo (wt)  build                                  sess › 1:win│
+        │●  claude  project  add a quick switcher                                  sess│
+        │○  codex  other-repo (wt)  build                                          sess│
         │                                                                              │
         │                                                                              │
         │                                                                              │
@@ -2263,7 +2246,7 @@ mod tests {
         assert_snapshot!(render_frame(&state, 80, 10), @"
         ┌ switch ──────────────────────────────────────────────────────────────────────┐
         │> swi                                                                         │
-        │●  claude  project  fix the switcher                              sess › 1:win│
+        │●  claude  project  fix the switcher                                      sess│
         │                                                                              │
         │                                                                              │
         │                                                                              │
@@ -2313,7 +2296,7 @@ mod tests {
         assert_snapshot!(render_frame(&state, 60, 6), @"
         ┌ switch ──────────────────────────────────────────────────┐
         │>                                                         │
-        │●  claude  project  and a very long promp…    sess › 1:win│
+        │●  claude  project  and a very long prompt that k…    sess│
         │                                                          │
         │↑↓ select · click/enter jump · esc close                  │
         └──────────────────────────────────────────────────────────┘
@@ -2351,12 +2334,12 @@ mod tests {
     }
 
     #[test]
-    fn location_breadcrumb_recedes_in_the_structural_gray() {
-        // The right-aligned breadcrumb's fg is the sidebar's window-
-        // header gray — a clear step under the content's brightness, so
+    fn location_recedes_in_the_muted_gray() {
+        // The right-aligned session name's fg is the palette's inactive
+        // gray (244) — a clear step under the content's brightness, so
         // the row reads as content with a quiet tail instead of two
-        // competing bright halves. The near-white text_muted (252 vs the
-        // content's 255) left them competing.
+        // competing bright halves. The window-header gray (249) still
+        // read as a competing right edge next to the near-white prompt.
         let state = state(vec![entry("%1")]);
         let theme = ColorTheme::default();
         let icons = StatusIcons::default();
@@ -2365,10 +2348,10 @@ mod tests {
         terminal
             .draw(|f| draw(f, &state, &theme, &icons, 0))
             .unwrap();
-        // Row 2 is the entry's line (border 0, query 1). The breadcrumb
-        // "sess › 1:win" (12 cols) ends at the inner edge (column
-        // 78), so it starts at column 67.
-        assert_eq!(terminal.backend().buffer()[(67, 2)].fg, theme.window_header);
+        // Row 2 is the entry's line (border 0, query 1). The location
+        // "sess" (4 cols) ends at the inner edge (column 78), so it
+        // starts at column 75.
+        assert_eq!(terminal.backend().buffer()[(75, 2)].fg, theme.text_inactive);
     }
 
     #[test]
@@ -2400,8 +2383,8 @@ mod tests {
         assert_snapshot!(render_frame(&state, 80, 10), @"
         ┌ switch ──────────────────────────────────────────────────────────────────────┐
         │>                                                                             │
-        │○  claude  project  wrote the docs                                sess › 1:win│
-        │◐  codex  project  needs input                                    sess › 1:win│
+        │○  claude  project  wrote the docs                                        sess│
+        │◐  codex  project  needs input                                            sess│
         │                                                                              │
         │                                                                              │
         │                                                                              │
@@ -2415,8 +2398,8 @@ mod tests {
 
     #[test]
     fn every_entry_renders_exactly_one_line() {
-        // The uniform one-line shape: content left, breadcrumb right. A
-        // long prompt truncates with an ellipsis against the breadcrumb's
+        // The uniform one-line shape: content left, location right. A
+        // long prompt truncates with an ellipsis against the location's
         // reserved width — no wrapped detail rows pushing the list down.
         let theme = ColorTheme::default();
         let icons = StatusIcons::default();
@@ -2434,7 +2417,7 @@ mod tests {
             ROW_LINES
         );
         // The row carries the truncated prompt (ellipsis cut), not the
-        // title behind it, and the breadcrumb stays right-aligned.
+        // title behind it, and the location stays right-aligned.
         let lines = entry_lines(&agent, 80, &theme, &icons, None, 0);
         let content: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(
@@ -2446,8 +2429,8 @@ mod tests {
             "the cut content must fit the row width"
         );
         assert!(
-            content.ends_with("sess › 1:win"),
-            "the breadcrumb must end the row"
+            content.ends_with("sess"),
+            "the session name must end the row"
         );
     }
 
@@ -2542,7 +2525,7 @@ mod tests {
         assert_snapshot!(render_frame(&state, 40, 8), @"
         ┌ switch ──────────────────────────────┐
         │>                                     │
-        │●  claude  project  a…    sess › 1:win│
+        │●  claude  project  alpha bet…    sess│
         │                                      │
         │                                      │
         │                                      │
@@ -2650,12 +2633,11 @@ mod tests {
             "hook-provided @pane_session_title must outrank polled names"
         );
         // No fallback name: the title is the agent session's name or
-        // empty — the window name lives in the location breadcrumb.
+        // empty — and the window name no longer surfaces anywhere: the
+        // location label dropped the window level, so it is row-invisible
+        // (and unsearchable) like the hidden title.
         assert!(entries[2].title.is_empty());
-        assert!(
-            entries[2].location.contains("fallback-win"),
-            "the window name must surface in the breadcrumb"
-        );
+        assert_eq!(entries[2].location, "sess");
     }
 
     // ─── window rows (show-windows mode) ─────────────────────────────
@@ -2715,12 +2697,13 @@ mod tests {
         // The flat list's repo context; the worktree detail stays out.
         assert_eq!(entry.repo_label, "project");
         // The window row carries no title — the program is the identity —
-        // but the breadcrumb (line 1) spells out where it lives, and the
-        // window name is searchable with it.
+        // and the location is the tmux session name alone: the window
+        // level was dropped, so the window name is row-invisible and
+        // stays unsearchable with it.
         assert!(entry.title.is_empty());
-        assert_eq!(entry.location, "sess › 0:devwin");
+        assert_eq!(entry.location, "sess");
         let haystack: String = entry.haystack.iter().collect();
-        assert_eq!(haystack, "node server.js project sess devwin");
+        assert_eq!(haystack, "node server.js project sess");
     }
 
     #[test]
@@ -2739,11 +2722,12 @@ mod tests {
             );
             assert_eq!(state.selected_pane_id(), Some("%9"));
         }
-        // The breadcrumb's window name is visible on line 1, so it
-        // matches like any other displayed field.
+        // The window name is row-invisible — the location label shows
+        // the session only — so it does not match: nothing on the row
+        // explains a hit.
         state.query.set("devwin");
         state.query_changed();
-        assert_eq!(state.selected_pane_id(), Some("%9"));
+        assert_eq!(state.selected_pane_id(), None);
         // Agent rows stay matchable beside them.
         state.query.set("claude");
         state.query_changed();
@@ -2822,9 +2806,9 @@ mod tests {
         assert_snapshot!(render_frame(&state, 80, 10), @"
         ┌ switch ──────────────────────────────────────────────────────────────────────┐
         │>                                                                             │
-        │●  claude  project  fix the switcher                              sess › 1:win│
-        │△  zsh  project                                                sess › 0:devwin│
-        │▲  node  server.js  project                                    sess › 0:devwin│
+        │●  claude  project  fix the switcher                                      sess│
+        │△  zsh  project                                                           sess│
+        │▲  node  server.js  project                                               sess│
         │                                                                              │
         │                                                                              │
         │                                                                              │
@@ -2844,7 +2828,7 @@ mod tests {
         assert_snapshot!(render_frame(&state, 60, 6), @"
         ┌ switch ──────────────────────────────────────────────────┐
         │>                                                         │
-        │▲  node  a very long argument string t…    sess › 0:devwin│
+        │▲  node  a very long argument string that keeps g…    sess│
         │                                                          │
         │↑↓ select · click/enter jump · esc close                  │
         └──────────────────────────────────────────────────────────┘
