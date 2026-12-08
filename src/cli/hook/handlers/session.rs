@@ -18,15 +18,28 @@ pub(in crate::cli::hook) fn on_session_start(
     source: &str,
 ) -> i32 {
     set_agent_meta(pane, ctx);
+    // A non-empty liveness list marks a subagent context: this
+    // SessionStart fired from a child sharing the parent pane — an
+    // env-scrubbed async subagent host whose route/ancestry resolution
+    // landed here, or an in-process child whose payload carried no
+    // agent_id. The parent's run state belongs to the parent's turn:
+    // a child booting must not idle a deferred pane out from under the
+    // last SubagentStop's drain (which keys its resolution off
+    // `running` + `@pane_stop_pending`), and must not reset the run
+    // clock or the notification run id the deferred completion dedups
+    // against. The identity writes above still apply (they are
+    // guard-gated internally). A pane with leftover state from a
+    // hard-killed run keeps it until the next `UserPromptSubmit`
+    // reclaims it — the same tradeoff the anchor guard makes below.
+    if !pane_writes_allowed(pane) {
+        return 0;
+    }
     // A fresh `startup` launch is authoritative: it re-anchors grouping
     // even if a hard-killed previous agent left a stale anchor behind.
     // Every other source (resume / clear / compact) continues the current
     // run, whose anchor was already seeded by `set_agent_meta` and must
-    // stay put. Guarded like the other parent-owned writes so a subagent's
-    // own SessionStart can't re-anchor the parent pane.
-    if pane_writes_allowed(pane) {
-        sync_launch_anchor(pane, ctx.cwd, ctx.worktree, source == "startup");
-    }
+    // stay put.
+    sync_launch_anchor(pane, ctx.cwd, ctx.worktree, source == "startup");
     set_attention(pane, "clear");
     clear_run_state(pane);
     set_notification_run_id(pane);
@@ -57,7 +70,7 @@ pub(in crate::cli::hook) fn on_session_start(
     // here. A real background command (Hermes' detached dev server) is
     // preserved, and the whole read+clear rides the same per-pane flock
     // the background-spawn writer holds.
-    if source == "startup" && pane_writes_allowed(pane) {
+    if source == "startup" {
         crate::paths::with_pane_lock("bgcmd", pane, || {
             if tmux::get_pane_option_value(pane, tmux::PANE_BG_CMD) == tmux::BG_CMD_PLACEHOLDER {
                 tmux::unset_pane_option(pane, tmux::PANE_BG_CMD);
@@ -334,6 +347,66 @@ mod tests {
 
         assert_eq!(exit, 0);
         assert!(!tmux::test_mock::contains(pane, tmux::PANE_AGENT));
+    }
+
+    #[test]
+    fn on_session_start_keeps_run_state_under_live_subagents() {
+        // A subagent shares the parent's pane, and a child host's own
+        // SessionStart can land on it (env-scrubbed host routed via the
+        // subagent route / ancestry fallback, or an in-process child
+        // whose payload carried no agent_id). The parent's Stop may
+        // have deferred to the still-running children already: the pane
+        // sits `running` with the `@pane_stop_pending` marker. A child
+        // booting must not idle the pane out — the drain keys its
+        // deferred resolution off `running` + the marker, and idling
+        // here strands the pane stateless (no done flag) after the
+        // children finish.
+        let _guard = tmux::test_mock::install();
+        let pane = "%CHILD_START_CLOBBER";
+        tmux::test_mock::set(pane, tmux::PANE_AGENT, "claude");
+        tmux::test_mock::set(pane, tmux::PANE_SESSION_ID, "parent-sess");
+        tmux::test_mock::set(pane, tmux::PANE_STATUS, "running");
+        tmux::test_mock::set(pane, tmux::PANE_STARTED_AT, "1700000000");
+        tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, ",Explore:child-1");
+        tmux::test_mock::set(pane, tmux::PANE_STOP_PENDING, "1");
+        tmux::test_mock::set(pane, tmux::PANE_ATTENTION, "done");
+        tmux::test_mock::set(pane, tmux::PANE_PROMPT, "the turn's prompt");
+
+        let ctx = AgentContext {
+            agent: "claude",
+            cwd: "/repo",
+            permission_mode: "default",
+            worktree: &None,
+            session_id: &Some("child-sess".into()),
+        };
+        let exit = on_session_start(pane, &ctx, "startup");
+
+        assert_eq!(exit, 0);
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("running"),
+            "a child's SessionStart must not idle out a deferred parent pane"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STOP_PENDING).as_deref(),
+            Some("1"),
+            "the deferred-Stop marker must survive a child's SessionStart"
+        );
+        assert!(
+            tmux::test_mock::contains(pane, tmux::PANE_STARTED_AT),
+            "the run clock must survive a child's SessionStart"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_ATTENTION).as_deref(),
+            Some("done"),
+            "the attention flag must survive a child's SessionStart"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_PROMPT).as_deref(),
+            Some("the turn's prompt"),
+            "the prompt preview must survive a child's SessionStart"
+        );
+        fs::remove_file(crate::paths::pane_lock_path("subagent", pane)).ok();
     }
 
     #[test]

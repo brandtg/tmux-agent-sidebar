@@ -190,8 +190,21 @@ fn drain_liveness_entry(
                     .map(String::as_str)
                     .unwrap_or_default()
                     .is_empty();
+                // `stop_pending` is the authority that the drain owns the
+                // resolution: only a Stop that deferred to these children
+                // ever sets it, and only this resolution, a prompt
+                // reclaim, or a teardown clears it. The status value alone
+                // is not authoritative — a writer that slipped past the
+                // pane's guards between the deferral and this drain (a
+                // child's SessionStart idling a deferred pane out, the
+                // empty-state bug) could leave `idle` under a still-pending
+                // marker, and keying on the exact status would silently
+                // strand the pane stateless. `waiting`/`error` stay out: a
+                // live prompt or a failed turn owns the row until the user
+                // acts on it.
                 let resolves_pane = bg_cmd_empty
-                    && (status == "background" || (status == "running" && stop_pending));
+                    && (status == "background"
+                        || (stop_pending && (status == "running" || status == "idle")));
                 if resolves_pane {
                     tmux::unset_pane_option(pane, tmux::PANE_STOP_PENDING);
                     clear_run_state(pane);
@@ -781,6 +794,71 @@ mod tests {
             tmux::test_mock::get(pane, tmux::PANE_ATTENTION).as_deref(),
             Some("done"),
             "the drained completion must flag the finished turn"
+        );
+        fs::remove_file(crate::paths::pane_lock_path("subagent", pane)).ok();
+    }
+
+    #[test]
+    fn on_subagent_stop_resolves_deferred_child_after_status_clobber() {
+        // The deferred-Stop flow with a clobbered status: something that
+        // slipped past the pane's guards idled the deferred pane between
+        // the Stop and the drain (the empty-state bug's mechanism — a
+        // child's SessionStart landing on the parent pane). The
+        // `@pane_stop_pending` marker is the authority that the drain
+        // owns the resolution, so the drain must still resolve the pane
+        // — drop to idle, clear the marker and run clock, re-raise done —
+        // instead of stranding the pane stateless.
+        let _guard = tmux::test_mock::install();
+        let pane = "%SUB_DRAIN_CLOBBERED";
+        tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, ",Explore:sub-1");
+        tmux::test_mock::set(pane, tmux::PANE_STATUS, "idle");
+        tmux::test_mock::set(pane, tmux::PANE_STOP_PENDING, "1");
+
+        on_subagent_stop(pane, Some("sub-1"), None, Some(default_notifications()));
+
+        assert!(!tmux::test_mock::contains(pane, tmux::PANE_SUBAGENTS));
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("idle"),
+            "the clobbered deferred pane must still resolve"
+        );
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_STOP_PENDING),
+            "the marker must clear once the resolution lands"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_ATTENTION).as_deref(),
+            Some("done"),
+            "the drained completion must flag the finished turn"
+        );
+        fs::remove_file(crate::paths::pane_lock_path("subagent", pane)).ok();
+    }
+
+    #[test]
+    fn on_subagent_stop_leaves_waiting_pane_to_its_prompt() {
+        // The clobber-tolerant resolution keys on `stop_pending` but must
+        // not idle out a `waiting` pane: a deferred Stop followed by a
+        // live permission prompt leaves `waiting` + the marker, and the
+        // user has to act on the prompt regardless — the row must stay
+        // visible until the next prompt/activity owns it.
+        let _guard = tmux::test_mock::install();
+        let pane = "%SUB_DRAIN_WAITING";
+        tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, ",Explore:sub-1");
+        tmux::test_mock::set(pane, tmux::PANE_STATUS, "waiting");
+        tmux::test_mock::set(pane, tmux::PANE_STOP_PENDING, "1");
+        tmux::test_mock::set(pane, tmux::PANE_WAIT_REASON, "permission");
+
+        on_subagent_stop(pane, Some("sub-1"), None, Some(default_notifications()));
+
+        assert!(!tmux::test_mock::contains(pane, tmux::PANE_SUBAGENTS));
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("waiting"),
+            "a live prompt outranks the deferred resolution"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_WAIT_REASON).as_deref(),
+            Some("permission")
         );
         fs::remove_file(crate::paths::pane_lock_path("subagent", pane)).ok();
     }
