@@ -477,6 +477,70 @@ fn hook_sh_routes_paneless_subagent_event_without_rebinding() {
 
 #[test]
 #[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
+fn hook_sh_child_session_start_does_not_clobber_deferred_pane() {
+    // The empty-state bug's end-to-end chain: the parent's Stop deferred
+    // to a still-running async subagent (pane `running` + the pending
+    // marker), then the child host's own SessionStart lands on the parent
+    // pane (env-scrubbed, routed via the subagent list). A guessed-route
+    // child lifecycle event must be dropped — the pane keeps its deferred
+    // state — and the child's SubagentStop must still resolve it to
+    // idle + done instead of stranding the row stateless.
+    let server = ScopedServer::spawn();
+    let plugin = stage_plugin_dir();
+    set_pane_option(&server.pane, "@pane_agent", "claude");
+    set_pane_option(&server.pane, "@pane_session_id", "e2e-parent");
+    set_pane_option(&server.pane, "@pane_status", "running");
+    set_pane_option(&server.pane, "@pane_subagents", ",Explore:child-1");
+    set_pane_option(&server.pane, "@pane_stop_pending", "1");
+
+    // The child host boots: its own SessionStart, no agent_id (its own
+    // top-level session), no TMUX_PANE.
+    let (code, out) = run_hook_paneless(
+        plugin.path(),
+        "claude",
+        "session-start",
+        r#"{"session_id":"child-1","source":"startup","cwd":"/tmp"}"#,
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        pane_option(&server.pane, "@pane_status"),
+        "running",
+        "a child's SessionStart must not clobber the deferred pane, got {:?}",
+        pane_option(&server.pane, "@pane_status")
+    );
+    assert_eq!(
+        pane_option(&server.pane, "@pane_stop_pending"),
+        "1",
+        "the deferred-Stop marker must survive the child's SessionStart"
+    );
+
+    // The child finishes: the drain owns the resolution.
+    let (code, out) = run_hook_paneless(
+        plugin.path(),
+        "claude",
+        "subagent-stop",
+        r#"{"session_id":"child-1","agent_type":"Explore","agent_id":"child-1"}"#,
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        pane_option(&server.pane, "@pane_status"),
+        "idle",
+        "the last child's drain must resolve the deferred pane"
+    );
+    assert_eq!(
+        pane_option(&server.pane, "@pane_attention"),
+        "done",
+        "the resolved pane must flag the finished turn"
+    );
+    assert_eq!(
+        pane_option(&server.pane, "@pane_session_id"),
+        "e2e-parent",
+        "a guessed subagent route must never rebind the parent pane"
+    );
+}
+
+#[test]
+#[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
 fn hook_sh_drops_paneless_event_that_matches_no_pane() {
     // Fail-closed: a session id no pane claims (and no subagent entry
     // registers) must not land on an arbitrary pane.

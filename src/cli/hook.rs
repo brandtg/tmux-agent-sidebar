@@ -83,6 +83,29 @@ pub(crate) fn cmd_hook(args: &[String]) -> i32 {
         unsafe {
             std::env::set_var("TMUX_AGENT_SIDEBAR_BIND_SESSION", "0");
         }
+        // A guessed route lands on a pane that registered this session id
+        // in its subagent route list: the event comes from a child host
+        // sharing the parent pane, not the pane's own session. Its
+        // session lifecycle events are not the parent's lifecycle — a
+        // `SessionStart` booting the host would clobber the parent's run
+        // state (idle out a turn the parent's Stop deferred to the
+        // children, reset the run clock, re-stamp the notification run
+        // id), and a `SessionEnd` on host exit would tear down a live
+        // pane once the liveness guard has drained. Drop both; the
+        // child's tool activity (PreToolUse promotion, SubagentStart/Stop
+        // bookkeeping) still routes here. A pane-less event matching the
+        // pane's session binding is a different route (Bound) and keeps
+        // its teardown semantics — the continuation handoff's own
+        // session really did end.
+        if matches!(
+            event,
+            AgentEvent::SessionStart { .. } | AgentEvent::SessionEnd { .. }
+        ) {
+            debug::log(&format!(
+                "hook: {agent_name} {event_name} pane {pane}: guessed subagent route — dropping the child's session lifecycle event; the parent pane's run state is not the child's to reset"
+            ));
+            return 0;
+        }
     }
 
     debug::log(&format!(
