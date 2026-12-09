@@ -1181,15 +1181,17 @@ fn entry_lines(
             ));
             // The content text: the last prompt when one was captured,
             // the session title standing in when none was — one slot,
-            // both muted so the preview recedes behind the agent label
-            // and repo and the list stays quiet to scan.
+            // both in the inactive gray so the preview recedes behind
+            // the agent label and repo. The muted step (252 against
+            // active's 255) is imperceptible on the ramp, so the
+            // recede has to drop to the detail-row gray to read.
             let (text, fg) = (
                 if prompt.is_empty() {
                     entry.title.as_str()
                 } else {
                     prompt.as_str()
                 },
-                theme.text_muted,
+                theme.text_inactive,
             );
             if !text.is_empty() {
                 pieces.push(("  ".to_string(), Style::default()));
