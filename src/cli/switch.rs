@@ -1181,12 +1181,16 @@ fn entry_lines(
             ));
             // The content text: the last prompt when one was captured,
             // the session title standing in when none was — one slot,
-            // prompt muted (long live text), title bright (identity).
-            let (text, fg) = if prompt.is_empty() {
-                (entry.title.as_str(), theme.text_active)
-            } else {
-                (prompt.as_str(), theme.text_muted)
-            };
+            // both muted so the preview recedes behind the agent label
+            // and repo and the list stays quiet to scan.
+            let (text, fg) = (
+                if prompt.is_empty() {
+                    entry.title.as_str()
+                } else {
+                    prompt.as_str()
+                },
+                theme.text_muted,
+            );
             if !text.is_empty() {
                 pieces.push(("  ".to_string(), Style::default()));
                 pieces.push((text.to_string(), Style::default().fg(fg)));
