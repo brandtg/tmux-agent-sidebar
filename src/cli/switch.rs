@@ -37,7 +37,9 @@
 //! session title standing in when no prompt was captured); a window
 //! row's program, args, and repo — and the tmux session name
 //! right-aligned in the muted gray, kept quiet so the left edge leads.
-//! The content truncates with an ellipsis when the row runs out of room. A
+//! The content truncates with an ellipsis when the row runs out of room:
+//! the preview text is the first thing cut, and the location block only
+//! truncates when the popup is too narrow for both. A
 //! left click on a row jumps straight to its pane — the sidebar's
 //! one-click agent-row convention (click = activate; the popup closes
 //! either way) — and the wheel steps the selection like the arrows.
@@ -82,7 +84,7 @@ use ratatui::{
 
 use crate::SPINNER_PULSE;
 use crate::line_edit::LineEdit;
-use crate::session;
+use crate::session::{self, ScannedNames};
 use crate::state::GlobalState;
 use crate::tmux::{self, AgentType, OtherPane, PaneAttention, PaneInfo, PaneStatus, WindowStatus};
 use crate::ui::colors::ColorTheme;
@@ -155,10 +157,12 @@ struct SwitchEntry {
     /// carry the cwd basename only: worktree metadata is agent-parse
     /// territory, and the row needs the context, not the git detail.
     repo_label: String,
-    /// The agent session's title (hook-provided or a polled rename),
-    /// shown on the content line only when no prompt text was captured.
-    /// The old window-name/tmux-session fallbacks are gone: line 1 spells
-    /// both out, so the title never has to stand in for them. Empty for
+    /// The agent session's title, shown on the content line only when
+    /// no prompt text was captured. The chain that picks it (hook-
+    /// provided name → explicit store name → agent-published terminal
+    /// title → derived store name) lives in [`fallback_title`]. The old
+    /// window-name/tmux-session fallbacks are gone: line 1 spells both
+    /// out, so the title never has to stand in for them. Empty for
     /// window rows.
     title: String,
     /// Everything searchable as one char sequence: exactly the rows'
@@ -364,30 +368,88 @@ fn collect_pane_infos() -> Option<(Vec<PaneInfo>, Vec<OtherPane>)> {
     Some((infos, windows))
 }
 
-/// Build [`SwitchEntry`] rows from raw agent panes, overlaying polled session
-/// titles (Claude `/rename`, Hermes, Antigravity, OpenCode DB) onto panes
-/// whose hook-provided `session_name` is empty — matching the sidebar's
-/// `refresh_session_names` precedence.
-fn entries_from_infos(
-    infos: &[PaneInfo],
-    session_names: &HashMap<String, String>,
-) -> Vec<SwitchEntry> {
+/// Build [`SwitchEntry`] rows from raw agent panes, overlaying the
+/// title chain ([`fallback_title`]) onto panes whose hook-provided
+/// `session_name` is empty — matching the sidebar's
+/// `refresh_session_names` precedence, plus the agent-published
+/// terminal title the switcher owns.
+fn entries_from_infos(infos: &[PaneInfo], scanned: &ScannedNames) -> Vec<SwitchEntry> {
     infos
         .iter()
         .map(|info| {
-            if info.session_name.is_empty()
-                && let Some(name) = info
-                    .session_id
-                    .as_deref()
-                    .and_then(|sid| session_names.get(sid))
-            {
+            if info.session_name.is_empty() {
                 let mut enriched = info.clone();
-                enriched.session_name.clone_from(name);
+                enriched.session_name = fallback_title(info, scanned);
                 return entry_from_info(&enriched);
             }
             entry_from_info(info)
         })
         .collect()
+}
+
+/// The title a row shows when the hook provided none. An explicit
+/// (user `/rename`-style) store name wins; then the agent-published
+/// terminal title — Claude Code writes its session summary to
+/// `#{pane_title}` behind a live status glyph, and OpenCode's bridge
+/// publishes its title the same way — because it is on the first frame,
+/// while the store poll lags a thread behind; the store's auto-derived
+/// name comes last, a worktree-shaped label that reads as repo context
+/// and only stands in when nothing better exists.
+fn fallback_title(info: &PaneInfo, scanned: &ScannedNames) -> String {
+    let scanned_name = |sid: &str| scanned.names.get(sid).cloned();
+    let is_derived = |sid: &str| scanned.derived.contains(sid);
+    if let Some(sid) = info.session_id.as_deref() {
+        if !is_derived(sid)
+            && let Some(name) = scanned_name(sid)
+        {
+            return name;
+        }
+        if let Some(title) = pane_title_fallback(&info.pane_title) {
+            return title.to_string();
+        }
+        return scanned_name(sid).unwrap_or_default();
+    }
+    pane_title_fallback(&info.pane_title)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The agent-published terminal title when it is one: a bare shell's
+/// xterm default (`user@host: ~/dir`) is not an agent title and would
+/// render as a fake preview, and a title that is nothing but a glyph
+/// carries no text. `None` when the terminal title is unusable.
+fn pane_title_fallback(pane_title: &str) -> Option<&str> {
+    if pane_title.is_empty() || is_shell_default_title(pane_title) {
+        return None;
+    }
+    let stripped = strip_title_glyph(pane_title);
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped)
+    }
+}
+
+/// The xterm-style title a bare shell publishes (`user@host: ~/dir`):
+/// a `user@host` prefix before the first colon, no whitespace in the
+/// user part. An agent pane whose agent never wrote a title keeps its
+/// shell default, which must not surface as a row preview.
+fn is_shell_default_title(title: &str) -> bool {
+    match (title.find('@'), title.find(':')) {
+        (Some(at), Some(colon)) => {
+            colon > at && !title[..at].is_empty() && !title[..at].contains(' ')
+        }
+        _ => false,
+    }
+}
+
+/// Claude Code prefixes the session summary it publishes to
+/// `#{pane_title}` with a live activity glyph (dingbats range) that
+/// flips with the spinner. The row already leads with its own status
+/// icon, so the glyph is noise — and unstable — and is stripped.
+fn strip_title_glyph(title: &str) -> &str {
+    let after_glyph = title.trim_start_matches(|c: char| matches!(c as u32, 0x2700..=0x27BF));
+    after_glyph.trim_start()
 }
 
 /// The full row list: agent rows first (with the polled session titles
@@ -397,9 +459,9 @@ fn entries_from_infos(
 fn build_entries(
     infos: &[PaneInfo],
     windows: &[OtherPane],
-    session_names: &HashMap<String, String>,
+    scanned: &ScannedNames,
 ) -> Vec<SwitchEntry> {
-    let mut entries = entries_from_infos(infos, session_names);
+    let mut entries = entries_from_infos(infos, scanned);
     entries.extend(windows.iter().map(window_entry_from_pane));
     entries
 }
@@ -1266,16 +1328,16 @@ fn run_tui() -> io::Result<i32> {
         // Scan session stores off the UI thread so popup open stays instant
         // even if a SQLite DB is slow, and titles for Claude/Hermes/
         // Antigravity/OpenCode land as soon as the probe finishes.
-        let (names_tx, names_rx) = mpsc::channel::<HashMap<String, String>>();
+        let (names_tx, names_rx) = mpsc::channel::<ScannedNames>();
         std::thread::spawn(move || {
             loop {
-                if names_tx.send(session::scan_session_names().names).is_err() {
+                if names_tx.send(session::scan_session_names()).is_err() {
                     return;
                 }
                 std::thread::sleep(SESSION_NAMES_REFRESH);
             }
         });
-        let mut session_names: HashMap<String, String> = HashMap::new();
+        let mut session_names: ScannedNames = ScannedNames::default();
         let mut last_infos: Vec<PaneInfo> = Vec::new();
         let mut last_windows: Vec<OtherPane> = Vec::new();
 
@@ -2636,11 +2698,15 @@ mod tests {
         unnamed.session_id = Some("sess-missing".into());
         unnamed.window_name = "fallback-win".into();
 
-        let mut names = HashMap::new();
-        names.insert("conv-agy-1".to_string(), "Audit Antigravity".to_string());
-        names.insert("ses-oc-1".to_string(), "DB Title".to_string());
+        let mut scanned = ScannedNames::default();
+        scanned
+            .names
+            .insert("conv-agy-1".to_string(), "Audit Antigravity".to_string());
+        scanned
+            .names
+            .insert("ses-oc-1".to_string(), "DB Title".to_string());
 
-        let entries = entries_from_infos(&[agy, opencode, unnamed], &names);
+        let entries = entries_from_infos(&[agy, opencode, unnamed], &scanned);
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].title, "Audit Antigravity");
         let query: Vec<char> = "audit".chars().collect();
@@ -2658,6 +2724,105 @@ mod tests {
         // (and unsearchable) like the hidden title.
         assert!(entries[2].title.is_empty());
         assert_eq!(entries[2].location, "sess");
+    }
+
+    // ─── title fallback chain ────────────────────────────────────────
+
+    #[test]
+    fn fallback_title_prefers_published_terminal_title_over_derived_store_name() {
+        // The live Claude shape: the store only carries an auto-derived,
+        // worktree-shaped name while the agent publishes its real
+        // summary to #{pane_title} behind a status glyph — the row must
+        // show the summary, glyph stripped, on the first frame.
+        let mut info = make_info(AgentType::Claude, PaneStatus::Running, "%1");
+        info.session_id = Some("sid".into());
+        info.pane_title = "✳ WE-1838 Jira ticket implementation".into();
+        let mut scanned = ScannedNames::default();
+        scanned.names.insert("sid".into(), "wisy-cloud-31".into());
+        scanned.derived.insert("sid".into());
+
+        let entries = entries_from_infos(&[info], &scanned);
+        assert_eq!(entries[0].title, "WE-1838 Jira ticket implementation");
+        // The displayed title is the searchable vocabulary.
+        let query: Vec<char> = "jira".chars().collect();
+        assert!(
+            fuzzy_score(&query, &entries[0].haystack).is_some(),
+            "the published title must be indexed in haystack for fuzzy search"
+        );
+    }
+
+    #[test]
+    fn fallback_title_prefers_explicit_store_name_over_published_title() {
+        // A user /rename is an explicit label: it outranks whatever
+        // stale summary the agent happens to publish to the title.
+        let mut info = make_info(AgentType::Claude, PaneStatus::Running, "%1");
+        info.session_id = Some("sid".into());
+        info.pane_title = "✳ stale summary".into();
+        let mut scanned = ScannedNames::default();
+        scanned.names.insert("sid".into(), "my rename".into());
+
+        let entries = entries_from_infos(&[info], &scanned);
+        assert_eq!(entries[0].title, "my rename");
+    }
+
+    #[test]
+    fn fallback_title_ignores_shell_default_terminal_titles() {
+        // A shell-published xterm title is not an agent title: the
+        // derived store name (the last resort) must stand in instead.
+        let mut info = make_info(AgentType::Claude, PaneStatus::Running, "%1");
+        info.session_id = Some("sid".into());
+        info.pane_title = "greg-brandt@desktop: ~/wisy-cloud".into();
+        let mut scanned = ScannedNames::default();
+        scanned.names.insert("sid".into(), "wisy-cloud-31".into());
+        scanned.derived.insert("sid".into());
+
+        let entries = entries_from_infos(&[info], &scanned);
+        assert_eq!(entries[0].title, "wisy-cloud-31");
+    }
+
+    #[test]
+    fn fallback_title_empty_chain_is_empty() {
+        let info = make_info(AgentType::Claude, PaneStatus::Running, "%1");
+        let entries = entries_from_infos(&[info], &ScannedNames::default());
+        assert!(entries[0].title.is_empty());
+    }
+
+    #[test]
+    fn snapshot_preview_cuts_first_while_location_stays_a_block() {
+        // The claude row's preview (the published title) must be the
+        // first thing cut when the popup narrows, while the right-
+        // aligned session name keeps its block.
+        let claude_row = |pane_title: &str| {
+            let mut info = make_info(AgentType::Claude, PaneStatus::Running, "%1");
+            info.session_id = Some("sid".into());
+            info.pane_title = pane_title.into();
+            let mut scanned = ScannedNames::default();
+            scanned.names.insert("sid".into(), "wisy-cloud-31".into());
+            scanned.derived.insert("sid".into());
+            entries_from_infos(&[info], &scanned)
+        };
+        let wide = state(claude_row(
+            "✳ a long preview title that keeps going and going",
+        ));
+        let narrow = state(claude_row(
+            "✳ a long preview title that keeps going and going",
+        ));
+        assert_snapshot!(render_frame(&wide, 80, 6), @"
+        ┌ switch ──────────────────────────────────────────────────────────────────────┐
+        │>                                                                             │
+        │●  claude  project  a long preview title that keeps going and going       sess│
+        │                                                                              │
+        │↑↓ select · click/enter jump · esc close                                      │
+        └──────────────────────────────────────────────────────────────────────────────┘
+        ");
+        assert_snapshot!(render_frame(&narrow, 46, 6), @"
+        ┌ switch ────────────────────────────────────┐
+        │>                                           │
+        │●  claude  project  a long preview…    sess │
+        │                                            │
+        │↑↓ select · click/enter jump · esc close    │
+        └────────────────────────────────────────────┘
+        ");
     }
 
     // ─── window rows (show-windows mode) ─────────────────────────────
