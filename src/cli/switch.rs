@@ -35,7 +35,7 @@
 //! scans like a column: the status icon and content on the left — an
 //! agent row's agent label, repo/worktree, and the last prompt (the
 //! session title standing in when no prompt was captured); a window
-//! row's program, args, and repo — and the tmux session name
+//! row's program and args — and the tmux session name
 //! right-aligned in the muted gray, kept quiet so the left edge leads.
 //! The content truncates with an ellipsis when the row runs out of room:
 //! the preview text is the first thing cut, and the location block only
@@ -154,8 +154,8 @@ struct SwitchEntry {
     location: String,
     /// Repo basename, plus the worktree name in parens when the pane has
     /// one — the same identity the sidebar's row leads with. Window rows
-    /// carry the cwd basename only: worktree metadata is agent-parse
-    /// territory, and the row needs the context, not the git detail.
+    /// carry none: they mirror the sidebar's window row, program and
+    /// args only, and the session on the right carries the context.
     repo_label: String,
     /// The agent session's title, shown on the content line only when
     /// no prompt text was captured. The chain that picks it (hook-
@@ -281,17 +281,16 @@ fn entry_from_info(info: &PaneInfo) -> SwitchEntry {
 }
 
 /// One non-agent pane as a window row: the program is the identity (the
-/// sidebar's window row leads with it, two-toned with its arguments), the
-/// repo basename is the flat list's context, and the location label — the
-/// tmux session name — says where the pane lives; the session name it
-/// shows is searchable with it.
+/// sidebar's window row leads with it, two-toned with its arguments) and
+/// nothing else — the location label, the tmux session name, says where
+/// the pane lives, and the session name it shows is searchable with it.
+/// The repo basename stays off the row like the sidebar's, where the
+/// group header owns it; on a flat row it read as a mystery token.
 fn window_entry_from_pane(pane: &OtherPane) -> SwitchEntry {
-    let repo_label = path_basename(&pane.path).to_string();
     let location = pane.session_name.clone();
     let haystack = haystack_for(&[
         &pane.command,
         pane.command_args.as_deref().unwrap_or(""),
-        &repo_label,
         &pane.session_name,
     ]);
     SwitchEntry {
@@ -302,7 +301,7 @@ fn window_entry_from_pane(pane: &OtherPane) -> SwitchEntry {
             args: pane.command_args.clone(),
         },
         location,
-        repo_label,
+        repo_label: String::new(),
         title: String::new(),
         haystack,
     }
@@ -1222,11 +1221,6 @@ fn entry_lines(
                 pieces.push(("  ".to_string(), Style::default()));
                 pieces.push((args.clone(), Style::default().fg(theme.text_muted)));
             }
-            pieces.push(("  ".to_string(), Style::default()));
-            pieces.push((
-                entry.repo_label.clone(),
-                Style::default().fg(theme.text_active),
-            ));
         }
     }
 
@@ -2885,8 +2879,9 @@ mod tests {
         assert_eq!(*status, WindowStatus::Task);
         assert_eq!(command, "node");
         assert_eq!(args.as_deref(), Some("server.js"));
-        // The flat list's repo context; the worktree detail stays out.
-        assert_eq!(entry.repo_label, "project");
+        // The row mirrors the sidebar's window row: program and args
+        // only — the repo basename is gone from it.
+        assert_eq!(entry.repo_label, "");
         // The window row carries no title — the program is the identity —
         // and the location is the tmux session name alone: the window
         // level was dropped, so the window name is row-invisible and
@@ -2894,7 +2889,7 @@ mod tests {
         assert!(entry.title.is_empty());
         assert_eq!(entry.location, "sess");
         let haystack: String = entry.haystack.iter().collect();
-        assert_eq!(haystack, "node server.js project sess");
+        assert_eq!(haystack, "node server.js sess");
     }
 
     #[test]
@@ -2902,8 +2897,10 @@ mod tests {
         let mut pane = make_other_pane("%9", "node", Some("server.js"), WindowStatus::Idle);
         pane.path = "/home/user/webapp".into();
         let mut state = state(vec![entry("%1"), window_entry_from_pane(&pane)]);
-        // The row's vocabulary matches: program, args, repo.
-        for query in ["node", "server.js", "webapp"] {
+        // The row's vocabulary matches: program, args, session. ("sess"
+        // is shared with the agent row's location, so it is not probed
+        // here — both rows legitimately match it.)
+        for query in ["node", "server.js"] {
             state.query.set(query);
             state.query_changed();
             assert_eq!(
@@ -2913,12 +2910,14 @@ mod tests {
             );
             assert_eq!(state.selected_pane_id(), Some("%9"));
         }
-        // The window name is row-invisible — the location label shows
-        // the session only — so it does not match: nothing on the row
-        // explains a hit.
-        state.query.set("devwin");
-        state.query_changed();
-        assert_eq!(state.selected_pane_id(), None);
+        // The cwd basename is off the row now, and the window name was
+        // always row-invisible — the location label shows the session
+        // only — so neither matches: nothing on the row explains a hit.
+        for query in ["webapp", "devwin"] {
+            state.query.set(query);
+            state.query_changed();
+            assert_eq!(state.selected_pane_id(), None);
+        }
         // Agent rows stay matchable beside them.
         state.query.set("claude");
         state.query_changed();
@@ -2998,8 +2997,8 @@ mod tests {
         ┌ switch ──────────────────────────────────────────────────────────────────────┐
         │>                                                                             │
         │●  claude  project  fix the switcher                                      sess│
-        │△  zsh  project                                                           sess│
-        │▲  node  server.js  project                                               sess│
+        │△  zsh                                                                    sess│
+        │▲  node  server.js                                                        sess│
         │                                                                              │
         │                                                                              │
         │                                                                              │
