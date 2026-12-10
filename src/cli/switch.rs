@@ -79,7 +79,7 @@ use ratatui::{
     layout::{Position, Rect},
     style::{Color, Style},
     text::{Line, Span},
-    widgets::{Block, Paragraph},
+    widgets::Paragraph,
 };
 
 use crate::SPINNER_PULSE;
@@ -851,7 +851,7 @@ fn handle_key(state: &mut SwitchState, key: KeyEvent) -> KeyOutcome {
 /// click to activate_selected_pane), not the overview's two-step
 /// select-then-activate: the popup closes on jump either way, so a
 /// stray click costs no more than a stray Enter. Clicks anywhere else
-/// (query line, hints, border) are inert.
+/// (query line, hints) are inert.
 fn handle_click(
     state: &mut SwitchState,
     term_w: u16,
@@ -915,12 +915,16 @@ fn draw(
     if area.width < 8 || area.height < 4 {
         return;
     }
-    let block = Block::bordered()
-        .title(" switch ")
-        .title_style(Style::default().fg(theme.text_muted))
-        .border_style(Style::default().fg(theme.border_inactive));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+    // No inner frame: the tmux popup already draws a border around this
+    // area. Content keeps one blank column on each side but runs flush
+    // to the top and bottom edges — the query line sits directly under
+    // the border, the hints directly above it.
+    let inner = Rect {
+        x: area.x + 1,
+        y: area.y,
+        width: area.width.saturating_sub(2),
+        height: area.height,
+    };
 
     let query_area = Rect {
         x: inner.x,
@@ -959,22 +963,17 @@ fn hints_text(width: usize) -> &'static str {
         .unwrap_or("")
 }
 
-/// The results window inside the popup frame: the bordered block minus
-/// the query line (top) and the hints row (bottom). Shared by the draw
-/// path and the mouse handler so a click maps onto exactly what was
-/// rendered — the same geometry draw's block + hand-split rows produce.
+/// The results window inside the popup: the area inset one column each
+/// side (padding against the tmux popup's own border) minus the query
+/// line (top) and the hints row (bottom). Shared by the draw path and
+/// the mouse handler so a click maps onto exactly what was rendered —
+/// the same geometry draw's frame + hand-split rows produce.
 fn results_area(term: Rect) -> Rect {
-    let inner = Rect {
+    Rect {
         x: term.x + 1,
         y: term.y + 1,
         width: term.width.saturating_sub(2),
         height: term.height.saturating_sub(2),
-    };
-    Rect {
-        x: inner.x,
-        y: inner.y + 1,
-        width: inner.width,
-        height: inner.height.saturating_sub(2),
     }
 }
 
@@ -1645,8 +1644,8 @@ mod tests {
     }
 
     /// The fg of the first results-row cell — the status icon glyph
-    /// leading the row (the block border owns column 0, the query line
-    /// row 1, so the icon cell is (1, 2)).
+    /// leading the row (the one-column padding owns column 0, the query
+    /// line row 0, so the icon cell is (1, 1)).
     fn icon_fg(state: &SwitchState, frame: usize) -> Color {
         let theme = ColorTheme::default();
         let icons = StatusIcons::default();
@@ -1655,7 +1654,7 @@ mod tests {
         terminal
             .draw(|f| draw(f, state, &theme, &icons, frame))
             .unwrap();
-        terminal.backend().buffer()[(1, 2)].fg
+        terminal.backend().buffer()[(1, 1)].fg
     }
 
     fn buffer_to_string(buf: &Buffer) -> String {
@@ -2303,16 +2302,16 @@ mod tests {
         codex.session_name = "build".into();
         let state = state(vec![entry_from_info(&claude), entry_from_info(&codex)]);
         assert_snapshot!(render_frame(&state, 80, 10), @"
-        ┌ switch ──────────────────────────────────────────────────────────────────────┐
-        │>                                                                             │
-        │●  claude  project  add a quick switcher                                  sess│
-        │○  codex  other-repo (wt)  build                                          sess│
-        │                                                                              │
-        │                                                                              │
-        │                                                                              │
-        │                                                                              │
-        │↑↓ select · click/enter jump · esc close                                      │
-        └──────────────────────────────────────────────────────────────────────────────┘
+        >
+        ●  claude  project  add a quick switcher                                  sess
+        ○  codex  other-repo (wt)  build                                          sess
+
+
+
+
+
+
+        ↑↓ select · click/enter jump · esc close
         ");
     }
 
@@ -2326,16 +2325,16 @@ mod tests {
         state.query.set("swi");
         state.query_changed();
         assert_snapshot!(render_frame(&state, 80, 10), @"
-        ┌ switch ──────────────────────────────────────────────────────────────────────┐
-        │> swi                                                                         │
-        │●  claude  project  fix the switcher                                      sess│
-        │                                                                              │
-        │                                                                              │
-        │                                                                              │
-        │                                                                              │
-        │                                                                              │
-        │↑↓ select · click/enter jump · esc close                                      │
-        └──────────────────────────────────────────────────────────────────────────────┘
+        > swi
+        ●  claude  project  fix the switcher                                      sess
+
+
+
+
+
+
+
+        ↑↓ select · click/enter jump · esc close
         ");
     }
 
@@ -2345,12 +2344,12 @@ mod tests {
         state.query.set("zzzz");
         state.query_changed();
         assert_snapshot!(render_frame(&state, 40, 6), @"
-        ┌ switch ──────────────────────────────┐
-        │> zzzz                                │
-        │no match                              │
-        │                                      │
-        │↑↓ select · enter jump · esc close    │
-        └──────────────────────────────────────┘
+        > zzzz
+        no match
+
+
+
+        ↑↓ select · enter jump · esc close
         ");
     }
 
@@ -2358,12 +2357,12 @@ mod tests {
     fn snapshot_empty_state() {
         let state = state(Vec::new());
         assert_snapshot!(render_frame(&state, 40, 6), @"
-        ┌ switch ──────────────────────────────┐
-        │>                                     │
-        │no agent panes                        │
-        │                                      │
-        │↑↓ select · enter jump · esc close    │
-        └──────────────────────────────────────┘
+        >
+        no agent panes
+
+
+
+        ↑↓ select · enter jump · esc close
         ");
     }
 
@@ -2376,12 +2375,12 @@ mod tests {
         claude.prompt = "and a very long prompt that keeps going and going".into();
         let state = state(vec![entry_from_info(&claude)]);
         assert_snapshot!(render_frame(&state, 60, 6), @"
-        ┌ switch ──────────────────────────────────────────────────┐
-        │>                                                         │
-        │●  claude  project  and a very long prompt that k…    sess│
-        │                                                          │
-        │↑↓ select · click/enter jump · esc close                  │
-        └──────────────────────────────────────────────────────────┘
+        >
+        ●  claude  project  and a very long prompt that k…    sess
+
+
+
+        ↑↓ select · click/enter jump · esc close
         ");
     }
 
@@ -2430,10 +2429,10 @@ mod tests {
         terminal
             .draw(|f| draw(f, &state, &theme, &icons, 0))
             .unwrap();
-        // Row 2 is the entry's line (border 0, query 1). The location
-        // "sess" (4 cols) ends at the inner edge (column 78), so it
-        // starts at column 75.
-        assert_eq!(terminal.backend().buffer()[(75, 2)].fg, theme.text_inactive);
+        // Row 1 is the entry's line (query 0). The location "sess"
+        // (4 cols) ends at the inner edge (column 78), so it starts at
+        // column 75.
+        assert_eq!(terminal.backend().buffer()[(75, 1)].fg, theme.text_inactive);
     }
 
     #[test]
@@ -2463,16 +2462,16 @@ mod tests {
         waiting.session_name = "needs input".into();
         let state = state(vec![entry_from_info(&done), entry_from_info(&waiting)]);
         assert_snapshot!(render_frame(&state, 80, 10), @"
-        ┌ switch ──────────────────────────────────────────────────────────────────────┐
-        │>                                                                             │
-        │○  claude  project  wrote the docs                                        sess│
-        │◐  codex  project  needs input                                            sess│
-        │                                                                              │
-        │                                                                              │
-        │                                                                              │
-        │                                                                              │
-        │↑↓ select · click/enter jump · esc close                                      │
-        └──────────────────────────────────────────────────────────────────────────────┘
+        >
+        ○  claude  project  wrote the docs                                        sess
+        ◐  codex  project  needs input                                            sess
+
+
+
+
+
+
+        ↑↓ select · click/enter jump · esc close
         ");
     }
 
@@ -2518,16 +2517,16 @@ mod tests {
 
     #[test]
     fn results_area_matches_the_frame_geometry() {
-        // draw's block + query/hints rows: the results window starts two
-        // rows down and ends two above the bottom — the icon cell the
-        // color helpers read is (1, 2).
+        // draw's frame + query/hints rows: the results window starts one
+        // row down and ends two above the bottom — the icon cell the
+        // color helpers read is (1, 1).
         assert_eq!(
             results_area(Rect::new(0, 0, 80, 10)),
             Rect {
                 x: 1,
-                y: 2,
+                y: 1,
                 width: 78,
-                height: 6
+                height: 8
             }
         );
     }
@@ -2541,21 +2540,21 @@ mod tests {
         let mut b = make_info(AgentType::Codex, PaneStatus::Idle, "%2");
         b.prompt = "second prompt".into();
         let mut s = state(vec![entry_from_info(&a), entry_from_info(&b)]);
-        // At 80x10 the results window is rows 2..8; every entry is one
-        // line, so %1 owns row 2 and %2 row 3.
+        // At 80x10 the results window is rows 1..8; every entry is one
+        // line, so %1 owns row 1 and %2 row 2.
         assert_eq!(
-            handle_click(&mut s, 80, 10, 5, 2),
+            handle_click(&mut s, 80, 10, 5, 1),
             KeyOutcome::Jump("%1".into())
         );
         assert_eq!(
-            handle_click(&mut s, 80, 10, 5, 3),
+            handle_click(&mut s, 80, 10, 5, 2),
             KeyOutcome::Jump("%2".into())
         );
-        // Query line, hints row, an empty results row, and the border
+        // Query line, hints row, an empty results row, and the padding
         // column are inert.
-        assert_eq!(handle_click(&mut s, 80, 10, 5, 1), KeyOutcome::Continue);
+        assert_eq!(handle_click(&mut s, 80, 10, 5, 0), KeyOutcome::Continue);
         assert_eq!(handle_click(&mut s, 80, 10, 5, 6), KeyOutcome::Continue);
-        assert_eq!(handle_click(&mut s, 80, 10, 5, 8), KeyOutcome::Continue);
+        assert_eq!(handle_click(&mut s, 80, 10, 5, 9), KeyOutcome::Continue);
         assert_eq!(handle_click(&mut s, 80, 10, 0, 2), KeyOutcome::Continue);
     }
 
@@ -2605,14 +2604,14 @@ mod tests {
         claude.prompt = "alpha beta gamma delta epsilon zeta eta theta iota kappa".into();
         let state = state(vec![entry_from_info(&claude)]);
         assert_snapshot!(render_frame(&state, 40, 8), @"
-        ┌ switch ──────────────────────────────┐
-        │>                                     │
-        │●  claude  project  alpha bet…    sess│
-        │                                      │
-        │                                      │
-        │                                      │
-        │↑↓ select · enter jump · esc close    │
-        └──────────────────────────────────────┘
+        >
+        ●  claude  project  alpha bet…    sess
+
+
+
+
+
+        ↑↓ select · enter jump · esc close
         ");
     }
 
@@ -2808,20 +2807,20 @@ mod tests {
             "✳ a long preview title that keeps going and going",
         ));
         assert_snapshot!(render_frame(&wide, 80, 6), @"
-        ┌ switch ──────────────────────────────────────────────────────────────────────┐
-        │>                                                                             │
-        │●  claude  project  a long preview title that keeps going and going       sess│
-        │                                                                              │
-        │↑↓ select · click/enter jump · esc close                                      │
-        └──────────────────────────────────────────────────────────────────────────────┘
+        >
+        ●  claude  project  a long preview title that keeps going and going       sess
+
+
+
+        ↑↓ select · click/enter jump · esc close
         ");
         assert_snapshot!(render_frame(&narrow, 46, 6), @"
-        ┌ switch ────────────────────────────────────┐
-        │>                                           │
-        │●  claude  project  a long preview…    sess │
-        │                                            │
-        │↑↓ select · click/enter jump · esc close    │
-        └────────────────────────────────────────────┘
+        >
+        ●  claude  project  a long preview…    sess
+
+
+
+        ↑↓ select · click/enter jump · esc close
         ");
     }
 
@@ -2941,11 +2940,11 @@ mod tests {
             handle_key(&mut state, key(KeyCode::Enter)),
             KeyOutcome::Jump("%9".into())
         );
-        // A click on the row maps to the same pane (results rows 2..8:
-        // every entry is one line — %1 owns row 2, the window row
-        // row 3).
+        // A click on the row maps to the same pane (results rows 1..8:
+        // every entry is one line — %1 owns row 1, the window row
+        // row 2).
         assert_eq!(
-            handle_click(&mut state, 80, 10, 5, 3),
+            handle_click(&mut state, 80, 10, 5, 2),
             KeyOutcome::Jump("%9".into())
         );
     }
@@ -2994,16 +2993,16 @@ mod tests {
             )),
         ]);
         assert_snapshot!(render_frame(&state, 80, 10), @"
-        ┌ switch ──────────────────────────────────────────────────────────────────────┐
-        │>                                                                             │
-        │●  claude  project  fix the switcher                                      sess│
-        │△  zsh                                                                    sess│
-        │▲  node  server.js                                                        sess│
-        │                                                                              │
-        │                                                                              │
-        │                                                                              │
-        │↑↓ select · click/enter jump · esc close                                      │
-        └──────────────────────────────────────────────────────────────────────────────┘
+        >
+        ●  claude  project  fix the switcher                                      sess
+        △  zsh                                                                    sess
+        ▲  node  server.js                                                        sess
+
+
+
+
+
+        ↑↓ select · click/enter jump · esc close
         ");
     }
 
@@ -3016,12 +3015,12 @@ mod tests {
             WindowStatus::Busy,
         ))]);
         assert_snapshot!(render_frame(&state, 60, 6), @"
-        ┌ switch ──────────────────────────────────────────────────┐
-        │>                                                         │
-        │▲  node  a very long argument string that keeps g…    sess│
-        │                                                          │
-        │↑↓ select · click/enter jump · esc close                  │
-        └──────────────────────────────────────────────────────────┘
+        >
+        ▲  node  a very long argument string that keeps g…    sess
+
+
+
+        ↑↓ select · click/enter jump · esc close
         ");
     }
 }
