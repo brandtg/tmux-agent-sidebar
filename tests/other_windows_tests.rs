@@ -344,7 +344,7 @@ fn window_task_finishes_and_flashes_until_focused() {
     state.focus_state.sidebar_focused = false;
     state.focus_state.window_active = true;
     state.focus_state.focused_pane_id = Some("%10".into());
-    state.mark_focused_pane_seen(true);
+    state.mark_focused_pane_seen(true, true);
     tick_window(state, "zsh", "", None);
     assert!(
         state
@@ -455,7 +455,7 @@ fn window_finish_survives_focus_during_min_flash_grace() {
     state.focus_state.sidebar_focused = false;
     state.focus_state.window_active = true;
     state.focus_state.focused_pane_id = Some("%10".into());
-    state.mark_focused_pane_seen(true);
+    state.mark_focused_pane_seen(true, true);
     assert!(
         state
             .pane_state("%10")
@@ -469,7 +469,7 @@ fn window_finish_survives_focus_during_min_flash_grace() {
         exit_code: Some(0),
         finished_at: state.now.saturating_sub(6),
     });
-    state.mark_focused_pane_seen(true);
+    state.mark_focused_pane_seen(true, true);
     assert!(
         state
             .pane_state("%10")
@@ -584,7 +584,7 @@ fn window_task_clears_when_other_window_pane_focused() {
     );
 
     // Still within grace: flag survives even while focused.
-    state.mark_focused_pane_seen(false);
+    state.mark_focused_pane_seen(false, true);
     assert!(
         state
             .pane_state("%10")

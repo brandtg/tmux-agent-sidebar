@@ -553,6 +553,17 @@ impl AppState {
     /// elsewhere, so consuming the flag then would swallow notifications
     /// for a pane the user never looked at.
     ///
+    /// Detachment is the same class of stale marker: `window_active` is
+    /// session-scoped and survives a detached client, so "the sidebar's
+    /// window is the session's current one" is true while no client
+    /// exists at all. The `session_attached` flag closes that hole —
+    /// without it, a finished turn's done flag was consumed by the 5s
+    /// grace while the user was away (reproduced 2026-12-09: hook fires
+    /// with zero clients attached, flag eaten ~6s later), and the user
+    /// came back to a gray idle row instead of the unseen-finish pulse.
+    /// Mirrors the `session_attached` filter
+    /// `mark_active_window_panes_seen` already applies to window panes.
+    ///
     /// `Done` additionally honors [`ATTENTION_MIN_FLASH_SECS`]: a turn
     /// that finishes while its pane holds the (stale-surviving)
     /// `pane_active` marker was previously consumed within one tick and
@@ -561,8 +572,8 @@ impl AppState {
     /// elapsed a focused pane still consumes the flag, and flags observed
     /// before the sidebar started are aged (stamp set on first sight) so
     /// they clear immediately.
-    pub fn mark_focused_pane_seen(&mut self, sidebar_window_active: bool) {
-        if !sidebar_window_active {
+    pub fn mark_focused_pane_seen(&mut self, sidebar_window_active: bool, session_attached: bool) {
+        if !sidebar_window_active || !session_attached {
             return;
         }
         // Popup mode pins `TMUX_PANE` to the window's active pane and
@@ -724,6 +735,7 @@ impl AppState {
             self.focus_state.window_active = snapshot.sidebar_window_active;
         }
         let window_active = self.focus_state.window_active;
+        let session_attached = snapshot.sidebar_session_attached;
         let TmuxSnapshot {
             mut sessions,
             other_panes,
@@ -741,7 +753,7 @@ impl AppState {
         let chyron_old = self.chyron_baseline();
         self.observe_chyron_transitions(&chyron_old, &sessions);
         self.apply_session_snapshot(sessions, other_panes, sidebar_window_panes, fetched_at);
-        self.mark_focused_pane_seen(window_active);
+        self.mark_focused_pane_seen(window_active, session_attached);
         // `apply_session_snapshot` rebuilds `repo_groups` from a fresh tmux
         // query, and every freshly parsed `PaneInfo` carries an empty
         // `session_name`. Guarding the re-application on a change flag
@@ -2850,7 +2862,7 @@ mod tests {
         state.focus_state.sidebar_focused = false;
         state.focus_state.focused_pane_id = Some(pane_id.into());
 
-        state.mark_focused_pane_seen(true);
+        state.mark_focused_pane_seen(true, true);
 
         assert!(
             !tmux::test_mock::contains(pane_id, tmux::PANE_ATTENTION),
@@ -2883,7 +2895,7 @@ mod tests {
         // Simulate the snapshot stamp: the sidebar observed the flag now.
         state.pane_state_mut(pane_id).attention_since = Some(state.now);
 
-        state.mark_focused_pane_seen(true);
+        state.mark_focused_pane_seen(true, true);
 
         assert!(
             tmux::test_mock::contains(pane_id, tmux::PANE_ATTENTION),
@@ -2910,7 +2922,7 @@ mod tests {
         state.pane_state_mut(pane_id).attention_since =
             Some(state.now.saturating_sub(ATTENTION_MIN_FLASH_SECS + 1));
 
-        state.mark_focused_pane_seen(true);
+        state.mark_focused_pane_seen(true, true);
 
         assert!(
             !tmux::test_mock::contains(pane_id, tmux::PANE_ATTENTION),
@@ -2982,7 +2994,7 @@ mod tests {
         );
         state.focus_state.sidebar_focused = false;
         state.focus_state.focused_pane_id = Some(pane_id.into());
-        state.mark_focused_pane_seen(true);
+        state.mark_focused_pane_seen(true, true);
         assert!(
             !tmux::test_mock::contains(pane_id, tmux::PANE_ATTENTION),
             "notification flag clears on focus with no grace"
@@ -3001,7 +3013,7 @@ mod tests {
         state.focus_state.sidebar_focused = false;
         state.focus_state.focused_pane_id = Some(pane_id.into());
 
-        state.mark_focused_pane_seen(true);
+        state.mark_focused_pane_seen(true, true);
 
         assert!(!tmux::test_mock::contains(pane_id, tmux::PANE_ATTENTION));
         assert_eq!(
@@ -3019,7 +3031,7 @@ mod tests {
         state.focus_state.sidebar_focused = true;
         state.focus_state.focused_pane_id = Some(pane_id.into());
 
-        state.mark_focused_pane_seen(true);
+        state.mark_focused_pane_seen(true, true);
 
         assert!(
             tmux::test_mock::contains(pane_id, tmux::PANE_ATTENTION),
@@ -3047,7 +3059,7 @@ mod tests {
         state.focus_state.sidebar_focused = true; // forced by refresh() in popup mode
         state.focus_state.focused_pane_id = None; // pinned pane is excluded from resolution
 
-        state.mark_focused_pane_seen(true);
+        state.mark_focused_pane_seen(true, true);
 
         assert!(
             !tmux::test_mock::contains(pane_id, tmux::PANE_ATTENTION),
@@ -3074,7 +3086,7 @@ mod tests {
         state.focus_state.focused_pane_id = None;
         state.pane_state_mut(pane_id).attention_since = Some(state.now);
 
-        state.mark_focused_pane_seen(true);
+        state.mark_focused_pane_seen(true, true);
 
         assert!(
             tmux::test_mock::contains(pane_id, tmux::PANE_ATTENTION),
@@ -3094,7 +3106,7 @@ mod tests {
         state.focus_state.sidebar_focused = false;
         state.focus_state.focused_pane_id = Some("%OTHER".into());
 
-        state.mark_focused_pane_seen(true);
+        state.mark_focused_pane_seen(true, true);
 
         assert!(
             tmux::test_mock::contains(flagged, tmux::PANE_ATTENTION),
@@ -3113,7 +3125,7 @@ mod tests {
         state.focus_state.sidebar_focused = false;
         state.focus_state.focused_pane_id = Some("%CLEAN".into());
 
-        state.mark_focused_pane_seen(true);
+        state.mark_focused_pane_seen(true, true);
 
         assert!(!tmux::test_mock::contains("%CLEAN", tmux::PANE_ATTENTION));
     }
@@ -3135,7 +3147,7 @@ mod tests {
         state.focus_state.sidebar_focused = false;
         state.focus_state.focused_pane_id = Some(pane_id.into());
 
-        state.mark_focused_pane_seen(false);
+        state.mark_focused_pane_seen(false, true);
 
         assert!(
             tmux::test_mock::contains(pane_id, tmux::PANE_ATTENTION),
@@ -3144,6 +3156,41 @@ mod tests {
         assert_eq!(
             state.repo_groups[0].panes[0].0.attention,
             PaneAttention::Notification
+        );
+    }
+
+    #[test]
+    fn mark_focused_pane_seen_skips_when_session_detached() {
+        // Regression: `window_active` is session-scoped and survives a
+        // detached client, so a session with no attached client still
+        // passed the window-active gate — and the focused pane's flag
+        // was eaten by the 5s grace while nobody could be looking
+        // (reproduced live 2026-12-09: hook Stop fires with zero
+        // clients, @pane_attention=done consumed ~6s later; the user
+        // reattaches to a gray idle row instead of the unseen pulse).
+        // `session_attached` mirrors the filter
+        // `mark_active_window_panes_seen` applies to window panes.
+        let _guard = tmux::test_mock::install();
+        let pane_id = "%DETACHED_DONE";
+        tmux::test_mock::set(pane_id, tmux::PANE_ATTENTION, "done");
+        let mut state = state_with_panes(vec![pane_with_attention(pane_id, PaneAttention::Done)]);
+        // Aged past the grace: only the detached gate may save the flag.
+        state.now = 10_000;
+        state.pane_state_mut(pane_id).attention_since =
+            Some(state.now - crate::state::refresh::ATTENTION_MIN_FLASH_SECS - 1);
+        state.focus_state.sidebar_focused = false;
+        state.focus_state.focused_pane_id = Some(pane_id.into());
+
+        state.mark_focused_pane_seen(true, false);
+
+        assert!(
+            tmux::test_mock::contains(pane_id, tmux::PANE_ATTENTION),
+            "no client is attached — the flag must survive until focus"
+        );
+        assert_eq!(
+            state.repo_groups[0].panes[0].0.attention,
+            PaneAttention::Done,
+            "in-memory flag must keep pulsing while detached"
         );
     }
 
@@ -3342,6 +3389,7 @@ mod tests {
             process_snapshot: None,
             sidebar_pane_active: true,
             sidebar_window_active: true,
+            sidebar_session_attached: true,
             sidebar_window_panes: vec![("%99".into(), true, "/tmp".into())],
             other_panes: Vec::new(),
         };
