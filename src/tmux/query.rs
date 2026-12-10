@@ -150,6 +150,12 @@ pub(crate) struct TmuxSnapshot {
     pub sidebar_pane_active: bool,
     /// `window_active` of the window containing the sidebar pane.
     pub sidebar_window_active: bool,
+    /// `session_attached` of the session containing the sidebar pane.
+    /// A detached session still reports its current window as
+    /// `window_active`, so "the user is looking" needs both flags —
+    /// without the attached check the focused pane's attention flag is
+    /// consumed while no client exists to look at it.
+    pub sidebar_session_attached: bool,
     /// Every pane sharing the sidebar's window, including the sidebar pane
     /// and non-agent panes: `(pane_id, pane_active, pane_current_path)`.
     /// Consumed by the pure [`pick_active_pane`] logic to resolve the
@@ -205,8 +211,12 @@ pub(crate) fn build_session_snapshot_with(
     sidebar_pane: &str,
     process_snapshot: Option<ProcessSnapshot>,
 ) -> TmuxSnapshot {
-    let (sidebar_pane_active, sidebar_window_active, sidebar_window_panes) =
-        extract_sidebar_window_info(all_panes_output, sidebar_pane);
+    let (
+        sidebar_pane_active,
+        sidebar_window_active,
+        sidebar_session_attached,
+        sidebar_window_panes,
+    ) = extract_sidebar_window_info(all_panes_output, sidebar_pane);
     let other_panes = collect_other_panes(all_panes_output, process_snapshot.as_ref());
     let (mut sessions_map, codex_pids) =
         build_session_hierarchy(all_panes_output, process_snapshot.as_ref());
@@ -220,6 +230,7 @@ pub(crate) fn build_session_snapshot_with(
         process_snapshot,
         sidebar_pane_active,
         sidebar_window_active,
+        sidebar_session_attached,
         sidebar_window_panes,
         other_panes,
     }
@@ -337,7 +348,7 @@ type SidebarWindowPane = (String, bool, String);
 fn extract_sidebar_window_info(
     all_panes_output: &str,
     sidebar_pane: &str,
-) -> (bool, bool, Vec<SidebarWindowPane>) {
+) -> (bool, bool, bool, Vec<SidebarWindowPane>) {
     struct RawPane {
         window_id: String,
         pane_id: String,
@@ -347,6 +358,7 @@ fn extract_sidebar_window_info(
 
     let mut sidebar_pane_active = false;
     let mut sidebar_window_active = false;
+    let mut sidebar_session_attached = false;
     let mut sidebar_window_id: Option<String> = None;
     let mut panes: Vec<RawPane> = Vec::new();
 
@@ -374,6 +386,13 @@ fn extract_sidebar_window_info(
             // looking at it.
             sidebar_pane_active = pane_active && parts[session_line_field::WINDOW_ACTIVE] == "1";
             sidebar_window_active = parts[session_line_field::WINDOW_ACTIVE] == "1";
+            // Lenient default (true) matches `collect_other_panes`'s
+            // `session_attached` read: an over-short legacy record must
+            // not read as "detached" and freeze attention consumption.
+            sidebar_session_attached = pane_fields
+                .get(pane_line_field::SESSION_ATTACHED)
+                .map(|s| s.as_str() != "0")
+                .unwrap_or(true);
             sidebar_window_id = Some(window_id.to_string());
         }
         panes.push(RawPane {
@@ -392,7 +411,12 @@ fn extract_sidebar_window_info(
             .collect(),
         None => Vec::new(),
     };
-    (sidebar_pane_active, sidebar_window_active, out)
+    (
+        sidebar_pane_active,
+        sidebar_window_active,
+        sidebar_session_attached,
+        out,
+    )
 }
 
 /// The debug-trace line for a `list-panes` record shorter than the
@@ -2576,6 +2600,37 @@ mod tests {
         assert!(snapshot.sidebar_window_panes.is_empty());
         // Session parsing is unaffected by the sidebar lookup.
         assert_eq!(snapshot.sessions.len(), 1);
+    }
+
+    #[test]
+    fn snapshot_reads_the_sidebar_session_attached_flag() {
+        // The attached flag rides the sidebar pane's own line
+        // (`session_attached`, the field after `@pane_bg_pid`). A
+        // detached session still reports `window_active=1` — the
+        // detached focus hole in `mark_focused_pane_seen` is closed by
+        // reading this flag alongside it. Over-short legacy lines stay
+        // lenient (true): an old format must not read as detached.
+        let line = |attached: &str| {
+            format!(
+                "main|@1|1|win|1|1|1|running||claude|@pane_name|/w|zsh|sidebar|%99|prompt|src|100|wait|11|sub|cwd|default|wt|wtb|sid|0|bg|title|/launch||||{attached}"
+            )
+        };
+
+        let snapshot = build_session_snapshot(&line("1"), "%99");
+        assert!(snapshot.sidebar_session_attached);
+        assert!(snapshot.sidebar_window_active);
+
+        let snapshot = build_session_snapshot(&line("0"), "%99");
+        assert!(!snapshot.sidebar_session_attached);
+        assert!(
+            snapshot.sidebar_window_active,
+            "detachment does not change the session's current window"
+        );
+
+        // Legacy line without the field: lenient default.
+        let legacy = "main|@1|1|win|1|1|1|running||claude|@pane_name|/w|zsh|sidebar|%99|prompt|src|100|wait|11|sub|cwd|default|wt|wtb|sid|0|bg|title|/launch|||";
+        let snapshot = build_session_snapshot(legacy, "%99");
+        assert!(snapshot.sidebar_session_attached);
     }
 
     // ─── collect_other_panes ────────────────────────────────────────
