@@ -21,7 +21,7 @@ use std::time::SystemTime;
 
 use crate::paths;
 
-const FILE_NAME: &str = "todos.txt";
+pub const FILE_NAME: &str = "todos.txt";
 const LOCK_NAME: &str = "todos.lock";
 
 /// The label shown for the implicit list of items that sit before the

@@ -25,15 +25,15 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("a", "Next attention row"),
             ("/", "Search agents"),
             ("[ / ]", "Prev / next group"),
-            ("z", "Collapse / expand group (or click header)"),
-            ("Z", "Collapse / expand all groups"),
+            ("z", "Collapse / expand group"),
+            ("Z", "Collapse / expand all"),
             ("s", "Repo / session grouping"),
             ("Enter / →", "Jump to selected pane"),
-            ("n", "Spawn agent (folder or worktree)"),
+            ("n", "Spawn agent"),
             ("x", "Remove spawn pane"),
             ("f", "Flag / unflag agent"),
             ("r", "Open repo menu"),
-            ("o", "Agent overview grid (popup)"),
+            ("o", "Agent overview grid"),
         ],
     ),
     (
@@ -41,10 +41,10 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("j / k / ↑ / ↓", "Move selection"),
             ("PgUp / PgDn", "Page the list"),
-            ("Space / x / Enter", "Check / uncheck in the file"),
+            ("Space / x / Enter", "Toggle check in file"),
             ("y", "Copy the selected task"),
             ("H", "Show / hide completed"),
-            ("w", "Wrap / truncate task text"),
+            ("w", "Wrap / truncate text"),
             ("t / Esc", "Back to the list"),
         ],
     ),
@@ -53,22 +53,23 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Enter / e / F2", "Edit the selected task"),
             ("Enter (editing)", "Save, then next task"),
-            ("a", "New task (insert mode)"),
-            ("l", "New list (name it, Enter)"),
-            ("R", "Rename the current list"),
+            ("a", "New task"),
+            (
+                "l",
+                "List mode (c create, r rename, m move, d delete, e edit in $EDITOR)",
+            ),
             ("Space", "Complete / uncomplete"),
             ("y", "Copy the selected task"),
             ("r", "Launch resume command"),
-            ("p", "Spawn agent with this task"),
+            ("p", "Spawn agent with task"),
             ("Ctrl-↓ / Ctrl-j", "Move task down"),
             ("Ctrl-↑ / Ctrl-k", "Move task up"),
             ("d / x", "Delete the selected task"),
-            ("m", "Move the task to another list"),
             ("D", "Clear completed"),
             ("u / Ctrl-z", "Undo delete/clear"),
             ("Tab / Shift+Tab", "Next / previous list"),
             ("H", "Show / hide completed"),
-            ("w", "Wrap / truncate task text"),
+            ("w", "Wrap / truncate text"),
             ("Esc", "Save / back to list"),
         ],
     ),
@@ -93,13 +94,29 @@ const MIN_ACTION_WIDTH: usize = 10;
 /// Wrap the whole reference into cacheable lines at this geometry: a
 /// section header, one entry per wrapped description chunk (the
 /// continuation lines carry an all-space prefix that aligns under the
-/// description column), and blank separators between sections. The
-/// theme is applied when the renderer materializes the ratatui lines —
-/// the cache stays style-free (audit 2026-11-25 L-UI-7: the old render
-/// re-wrapped every description every frame the overlay stayed open).
-fn build_help_lines(key_col: usize, action_width: usize) -> Vec<HelpCachedLine> {
+/// description column), and blank separators between sections. Each
+/// section sizes its key column to its own widest key — one global
+/// column reserved 17 rows of dead space for the global section's
+/// one-character keys and pushed every description into a narrow
+/// gutter. The theme is applied when the renderer materializes the
+/// ratatui lines — the cache stays style-free (audit 2026-11-25 L-UI-7:
+/// the old render re-wrapped every description every frame the overlay
+/// stayed open).
+fn build_help_lines(inner_width: usize) -> Vec<HelpCachedLine> {
+    // No section's key column may grow past this: a clamped overlay
+    // always keeps a usable description column, so keys truncate with
+    // an ellipsis before descriptions starve.
+    let key_cap = inner_width.saturating_sub(3 + MIN_ACTION_WIDTH).max(1);
     let mut lines: Vec<HelpCachedLine> = Vec::new();
     for (section, rows) in HELP_SECTIONS {
+        let key_col = rows
+            .iter()
+            .map(|(key, _)| display_width(key))
+            .max()
+            .unwrap_or(1)
+            .min(key_cap);
+        // The row prefix is ` key<pad>  ` = key_col + 3 columns.
+        let action_width = inner_width.saturating_sub(key_col + 3).max(1);
         if !lines.is_empty() {
             lines.push(HelpCachedLine::Blank);
         }
@@ -143,25 +160,14 @@ pub(in crate::ui) fn render_help_popup(frame: &mut Frame, state: &mut AppState, 
 
     let inner_width = area.width.saturating_sub(2) as usize;
 
-    // The key column sizes itself from the widest key, capped so a
-    // clamped overlay always keeps a usable description column.
-    let widest_key = HELP_SECTIONS
-        .iter()
-        .flat_map(|(_, rows)| rows.iter())
-        .map(|(key, _)| display_width(key))
-        .max()
-        .unwrap_or(1);
-    let key_col = widest_key.min(inner_width.saturating_sub(3 + MIN_ACTION_WIDTH).max(1));
-    // The row prefix is ` key<pad>  ` = key_col + 3 columns.
-    let action_width = inner_width.saturating_sub(key_col + 3).max(1);
-
-    // Wrapped content, memoized per geometry: the wrap is pure output of
-    // (key_col, action_width), so a resize is the only invalidation.
-    if !state.help_cache_matches(key_col, action_width) {
-        let lines = build_help_lines(key_col, action_width);
-        state.store_help_cache(key_col, action_width, lines);
+    // Wrapped content, memoized per geometry: the wrap is a pure output
+    // of the inner width (per-section key columns are derived inside),
+    // so a resize is the only invalidation.
+    if !state.help_cache_matches(inner_width) {
+        let lines = build_help_lines(inner_width);
+        state.store_help_cache(inner_width, lines);
     }
-    let content = state.help_cache_len(key_col, action_width);
+    let content = state.help_cache_len(inner_width);
 
     let viewport = area.height.saturating_sub(2);
     // Write the metrics back first: the write-back re-clamps scroll
@@ -192,7 +198,7 @@ pub(in crate::ui) fn render_help_popup(frame: &mut Frame, state: &mut AppState, 
     // Materialize the styled lines from the cache: the strings are only
     // referenced, so nothing is re-wrapped or re-allocated here.
     let lines: Vec<Line<'_>> = state
-        .help_cache(key_col, action_width)
+        .help_cache(inner_width)
         .unwrap_or(&[])
         .iter()
         .map(|line| match line {
@@ -243,77 +249,71 @@ mod tests {
     fn overlay_spans_the_full_sidebar_without_truncation() {
         // At the sidebar's typical width every description renders in
         // full — the old centered box truncated them on the right. The
-        // terminal is tall enough for the whole reference (the overlay
-        // grew past 44 rows once the todos sections listed `p` and `w`),
-        // so the snapshot locks every row; vertical clipping at short
-        // viewports is the scroll test's job below.
+        // terminal is exactly tall enough for the whole reference, so
+        // the snapshot locks every row AND pins the content height: any
+        // row added past 55 flips the title to "j/k scrolls" in the
+        // snapshot. Vertical clipping at short viewports is the scroll
+        // test's job.
         let mut state = AppState::new("%99".into());
         state.toggle_help_popup();
-        let output = render_help_text(&mut state, 44, 64);
+        let output = render_help_text(&mut state, 44, 57);
         insta::assert_snapshot!(output, @"
-        ╭ shortcuts · esc to close · j/k scrolls ──╮
+        ╭ shortcuts · esc to close ────────────────╮
         │ list                                     │
-        │ j / k / ↑ / ↓      Move selection        │
-        │ g / G              Jump to top / bottom  │
-        │ PgUp / PgDn        Page the list         │
-        │ a                  Next attention row    │
-        │ /                  Search agents         │
-        │ [ / ]              Prev / next group     │
-        │ z                  Collapse / expand     │
-        │                    group (or click       │
-        │                    header)               │
-        │ Z                  Collapse / expand all │
-        │                    groups                │
-        │ s                  Repo / session        │
-        │                    grouping              │
-        │ Enter / →          Jump to selected pane │
-        │ n                  Spawn agent (folder   │
-        │                    or worktree)          │
-        │ x                  Remove spawn pane     │
-        │ f                  Flag / unflag agent   │
-        │ r                  Open repo menu        │
-        │ o                  Agent overview grid   │
-        │                    (popup)               │
+        │ j / k / ↑ / ↓  Move selection            │
+        │ g / G          Jump to top / bottom      │
+        │ PgUp / PgDn    Page the list             │
+        │ a              Next attention row        │
+        │ /              Search agents             │
+        │ [ / ]          Prev / next group         │
+        │ z              Collapse / expand group   │
+        │ Z              Collapse / expand all     │
+        │ s              Repo / session grouping   │
+        │ Enter / →      Jump to selected pane     │
+        │ n              Spawn agent               │
+        │ x              Remove spawn pane         │
+        │ f              Flag / unflag agent       │
+        │ r              Open repo menu            │
+        │ o              Agent overview grid       │
         │                                          │
         │ project todos                            │
         │ j / k / ↑ / ↓      Move selection        │
         │ PgUp / PgDn        Page the list         │
-        │ Space / x / Enter  Check / uncheck in    │
-        │                    the file              │
+        │ Space / x / Enter  Toggle check in file  │
         │ y                  Copy the selected task│
         │ H                  Show / hide completed │
-        │ w                  Wrap / truncate task  │
-        │                    text                  │
+        │ w                  Wrap / truncate text  │
         │ t / Esc            Back to the list      │
         │                                          │
         │ todos                                    │
-        │ Enter / e / F2     Edit the selected task│
-        │ Enter (editing)    Save, then next task  │
-        │ a                  New task (insert mode)│
-        │ l                  New list (name it,    │
-        │                    Enter)                │
-        │ R                  Rename the current    │
-        │                    list                  │
-        │ Space              Complete / uncomplete │
-        │ y                  Copy the selected task│
-        │ r                  Launch resume command │
-        │ p                  Spawn agent with this │
-        │                    task                  │
-        │ Ctrl-↓ / Ctrl-j    Move task down        │
-        │ Ctrl-↑ / Ctrl-k    Move task up          │
-        │ d / x              Delete the selected   │
-        │                    task                  │
-        │ m                  Move the task to      │
-        │                    another list          │
-        │ D                  Clear completed       │
-        │ u / Ctrl-z         Undo delete/clear     │
-        │ Tab / Shift+Tab    Next / previous list  │
-        │ H                  Show / hide completed │
-        │ w                  Wrap / truncate task  │
-        │                    text                  │
-        │ Esc                Save / back to list   │
+        │ Enter / e / F2   Edit the selected task  │
+        │ Enter (editing)  Save, then next task    │
+        │ a                New task                │
+        │ l                List mode (c create, r  │
+        │                  rename, m move, d       │
+        │                  delete, e edit in       │
+        │                  $EDITOR)                │
+        │ Space            Complete / uncomplete   │
+        │ y                Copy the selected task  │
+        │ r                Launch resume command   │
+        │ p                Spawn agent with task   │
+        │ Ctrl-↓ / Ctrl-j  Move task down          │
+        │ Ctrl-↑ / Ctrl-k  Move task up            │
+        │ d / x            Delete the selected task│
+        │ D                Clear completed         │
+        │ u / Ctrl-z       Undo delete/clear       │
+        │ Tab / Shift+Tab  Next / previous list    │
+        │ H                Show / hide completed   │
+        │ w                Wrap / truncate text    │
+        │ Esc              Save / back to list     │
         │                                          │
         │ global                                   │
+        │ t  Open / close TODO panel               │
+        │ T  Open / close project TODO section     │
+        │ c  Toggle compact view                   │
+        │ w  List non-agent panes                  │
+        │ ?  Toggle this help                      │
+        │ q  Quit                                  │
         ╰──────────────────────────────────────────╯
         ");
     }
@@ -344,7 +344,7 @@ mod tests {
         │              next group│
         │ z            Collapse  │
         │              / expand  │
-        │              group (or │
+        │              group     │
         ╰────────────────────────╯
         ");
     }
@@ -364,16 +364,16 @@ mod tests {
         let last = render_help_text(&mut state, 44, 12);
         insta::assert_snapshot!(last, @"
         ╭ shortcuts · esc to close · j/k scrolls ──╮
+        │ w                Wrap / truncate text    │
+        │ Esc              Save / back to list     │
         │                                          │
         │ global                                   │
-        │ t                  Open / close TODO     │
-        │                    panel                 │
-        │ T                  Open / close project  │
-        │                    TODO section          │
-        │ c                  Toggle compact view   │
-        │ w                  List non-agent panes  │
-        │ ?                  Toggle this help      │
-        │ q                  Quit                  │
+        │ t  Open / close TODO panel               │
+        │ T  Open / close project TODO section     │
+        │ c  Toggle compact view                   │
+        │ w  List non-agent panes                  │
+        │ ?  Toggle this help                      │
+        │ q  Quit                                  │
         ╰──────────────────────────────────────────╯
         ");
     }

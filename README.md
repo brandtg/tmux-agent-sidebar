@@ -13,7 +13,7 @@
 - Spawn an agent from the sidebar — in the repo folder or a fresh worktree; tear down window, worktree, and branch in one keystroke
 - Plain shell panes are tracked too — long-running commands pulse as tasks, and an optional shell-integration snippet captures real exit codes
 - Desktop notifications when an agent finishes, needs permission, or errors out
-- A manual TODO list (`t`), shared across every open sidebar and saved between restarts — edit in place, `y` yanks an item, `r` relaunches a resume-shaped one in a new window, and `p` kicks it off as a new agent task with the text typed into the agent's input, unsubmitted. The one file holds several named lists (`# Work` headers, Google-Tasks style): `l` names a new one, `R` renames the current one, `m` moves a task to another list, Tab / Shift+Tab cycles them, and items before any header are the implicit `default` list
+- A manual TODO list (`t`), shared across every open sidebar and saved between restarts — edit in place, `y` yanks an item, `r` relaunches a resume-shaped one in a new window, and `p` kicks it off as a new agent task with the text typed into the agent's input, unsubmitted. The one file holds several named lists (`# Work` headers, Google-Tasks style): `l` opens list mode — `c` names a new one, `r` renames the current one, `m` moves a task to another list, `d` deletes one, `e` opens the raw file in `$EDITOR` — and Tab / Shift+Tab cycles them, while items before any header are the implicit `default` list
 - Your project's own checklist stacks right above the manual list (`T`): a `todos.txt` / `TODO.md` at the focused project's root renders as a flat list, and checking an item writes the `[x]` straight back into the file
 
 <p align="center"><img src="website/src/assets/captures/switcher.png" width="720" alt="The quick switcher — alt-tab between agent panes" /></p>
@@ -76,7 +76,7 @@ tmux-agent-sidebar todo list                             # 1. [ ] review the aut
 tmux-agent-sidebar todo done 1
 ```
 
-The file can hold several named lists — a `# Work` header line starts one, and items before any header are the implicit `default` list. In the panel, `l` creates a list (type the name, Enter — it is appended after the file's last and becomes active), and Tab / Shift+Tab cycles them. `todo list` prints the `#` headers between its globally-numbered items, and `todo add` appends to the last list in the file.
+The file can hold several named lists — a `# Work` header line starts one, and items before any header are the implicit `default` list. In the panel, `l` opens list mode: `c` creates a list (type the name, Enter — it is appended after the file's last and becomes active), `r` renames the active one, `m` moves a task to another list, `d` deletes one, `e` opens the file itself in `$EDITOR`, and Tab / Shift+Tab cycles them. `todo list` prints the `#` headers between its globally-numbered items, and `todo add` appends to the last list in the file.
 
 A Claude Code slash command at `~/.claude/commands/todo.md`:
 

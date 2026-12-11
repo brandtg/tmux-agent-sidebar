@@ -62,14 +62,16 @@ pub struct TodoEdit {
     pub original_text: String,
 }
 
-/// The inline list-name line's buffer (`l` create / `R` rename). The
-/// marker rendered for both is `#` — the header the file gains either
-/// way; `rename` selects what Enter commits and prefills the text.
+/// The inline list-name line's buffer (`c` create / `r` rename inside
+/// list mode). The marker rendered for both is `#` — the header the
+/// file gains either way; `rename` selects what Enter commits and
+/// prefills the text.
 #[derive(Debug, Clone)]
 pub struct TodoListInput {
     pub text: String,
-    /// Rename the active list (opened prefilled by `R`) instead of
-    /// creating a new one after the file's last (`l`, empty buffer).
+    /// Rename the active list (opened prefilled by `r` in list mode)
+    /// instead of creating a new one after the file's last (`c`, empty
+    /// buffer).
     pub rename: bool,
 }
 
@@ -103,11 +105,11 @@ pub struct TodoState {
     /// `Some(input)` while the inline add line owns the keyboard.
     pub adding: Option<String>,
     /// `Some(input)` while the inline new-list line owns the keyboard
-    /// (opened with `l` to create, `R` to rename the active list): the
-    /// buffer for a list name. Mutually exclusive with `adding` and
-    /// `editing` — every open closes the others, and Enter commits
-    /// through [`TodoState::create_list`] or [`TodoState::rename_list`]
-    /// depending on [`TodoListInput::rename`].
+    /// (opened with `c` to create, `r` to rename the active list, both
+    /// inside list mode): the buffer for a list name. Mutually exclusive
+    /// with `adding` and `editing` — every open closes the others, and
+    /// Enter commits through [`TodoState::create_list`] or
+    /// [`TodoState::rename_list`] depending on [`TodoListInput::rename`].
     pub adding_list: Option<TodoListInput>,
     /// Cursor into the open inline input (`adding` or `adding_list`)
     /// as a char index (mirrors `TodoEdit::cursor`, covering the char
@@ -116,6 +118,13 @@ pub struct TodoState {
     pub adding_cursor: usize,
     /// `Some(edit)` while the selected item's text is being edited.
     pub editing: Option<TodoEdit>,
+    /// True while the transient list-operations mode owns the keyboard
+    /// (entered with `L` under Todos focus — docs/hotkey-mnemonics.md
+    /// scheme C). Inside it `c` / `r` / `m` / `d` create, rename, move,
+    /// and delete lists, `j` / `k` / Tab cycle, and Esc leaves. Every
+    /// hand-off (the name line, the move picker) clears it, as does any
+    /// click; the mode never outlives the Todos focus.
+    pub list_mode: bool,
     /// Stamp of the file as of the last load, used to detect edits made
     /// by another sidebar instance.
     pub file_stamp: Option<(SystemTime, u64)>,
@@ -139,6 +148,13 @@ pub struct TodoState {
     /// whatever it is. Silent no-op while set, like the spawn/remove
     /// working guards.
     pub resume_in_flight: bool,
+    /// True while the list-mode `e` editor launch runs on the
+    /// popup-op worker: a second press before the result arrives would
+    /// open a second editor window on the same file (same guard shape
+    /// as [`Self::resume_in_flight`]). Cleared in
+    /// `AppState::flash_editor_result`, which receives the result
+    /// whatever it is. Silent no-op while set, like the resume latch.
+    pub editor_in_flight: bool,
     /// Yank feedback: the item last copied with `y` as
     /// (index, text, stamp). The renderer lights the row's text in the
     /// accent while the stamp is inside
@@ -386,6 +402,72 @@ impl TodoState {
                 }
             }
         }
+    }
+
+    /// Delete the active list — its header and every item in it — and
+    /// persist the removal. The section slides out: whatever followed it
+    /// takes its slot, and the active index clamps when the file runs
+    /// out (deleting the last list is allowed; the panel falls back to
+    /// the implicit default). A concurrent edit that moved a different
+    /// list into the active slot (the file no longer holds the old name
+    /// there) refuses and returns `false` — the same guard-as-the-rename
+    /// rule. The undo history is dropped like [`Self::cycle_list`]: its
+    /// stashed items belong to lists that may no longer exist, and a
+    /// restore must never resurrect them into the wrong one.
+    pub fn delete_list(&mut self, hide_completed: bool) -> bool {
+        if self.lists.is_empty() {
+            return false;
+        }
+        if self.active >= self.lists.len() {
+            self.active = 0;
+        }
+        let active = self.active;
+        let old_name = self.lists[active].display_name().to_string();
+        let removed = match self.dir.clone() {
+            None => {
+                self.lists.remove(active);
+                true
+            }
+            Some(dir) => {
+                let mut removed = false;
+                match crate::todo::update_in(&dir, |lists| {
+                    if let Some(list) = lists.get(active)
+                        && list.display_name() == old_name
+                    {
+                        lists.remove(active);
+                        removed = true;
+                    }
+                }) {
+                    Ok(lists) => {
+                        // The fresh file wins wholesale, like the rename
+                        // write: the section count shifted, so an index
+                        // re-anchor would be meaningless anyway.
+                        self.lists = lists;
+                        self.file_stamp = crate::todo::stamp_in(&dir);
+                        self.error = None;
+                        removed
+                    }
+                    Err(err) => {
+                        // Persistence failed: the delete lands in memory
+                        // only, like the item delete's failed write.
+                        if active < self.lists.len() {
+                            self.lists.remove(active);
+                        }
+                        self.error = Some(format!("save failed: {err}"));
+                        true
+                    }
+                }
+            }
+        };
+        if !removed {
+            return false;
+        }
+        // Slide: the list that followed takes the slot; the last list
+        // gone clamps the index onto what remains.
+        self.active = self.active.min(self.lists.len().saturating_sub(1));
+        self.undo_stack.clear();
+        self.clamp_selection(hide_completed);
+        true
     }
 
     /// Make sure a list exists to mutate: a fresh (or wiped) file
@@ -1565,6 +1647,7 @@ impl AppState {
         self.todos.adding = None;
         self.todos.adding_list = None;
         self.todos.editing = None;
+        self.todos.list_mode = false;
         self.scrolls.todos.follow_selection = true;
         self.focus_state.focus = Focus::Todos;
         true
@@ -1749,6 +1832,55 @@ impl AppState {
         }
     }
 
+    /// The editor launch's outcome, same one-sink shape as resume: the
+    /// chyron text on success, the failure message otherwise. Clears
+    /// the in-flight latch whatever the outcome — the launch is over.
+    pub(super) fn flash_editor_result(&mut self, result: Result<String, String>) {
+        self.todos.editor_in_flight = false;
+        match result {
+            Ok(flash) => self.set_chyron_info(flash),
+            Err(err) => self.set_chyron_error(err),
+        }
+    }
+
+    /// `e` inside list mode: open the shared list file in `$EDITOR`.
+    /// The editor takes a new foreground window of the sidebar's own
+    /// tmux session — the resume flow's create-then-type pattern, on
+    /// the worker so the tmux calls never stall the input thread — and
+    /// the refresh tick reloads the file when the editor saves it (the
+    /// external-change reload re-anchors the lists by name). One
+    /// launch at a time: a second press before the result arrives
+    /// would open a second editor on the same file.
+    pub fn open_todo_file_in_editor(&mut self) {
+        if self.todos.editor_in_flight {
+            return;
+        }
+        let Some(dir) = self.todos.dir.clone() else {
+            self.set_chyron_error("todo: no list file to open");
+            return;
+        };
+        let path = dir.join(crate::todo::FILE_NAME);
+        let Some(editor) = std::env::var("EDITOR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        else {
+            self.set_chyron_error("todo: $EDITOR is not set");
+            return;
+        };
+        let Some(session) = crate::tmux::pane_session_name(&self.tmux_pane) else {
+            self.set_chyron_error("could not resolve tmux session");
+            return;
+        };
+        // The latch arms only when the dispatch actually happened (no
+        // channel → no result → nothing to clear it), like the resume
+        // latch.
+        if self.start_background_op(move || {
+            PopupOpResult::EditorOpen(open_editor_window(&session, &path, &editor))
+        }) {
+            self.todos.editor_in_flight = true;
+        }
+    }
+
     /// `p` on the selected item: open the spawn modal (`n`) with the
     /// item's text pre-filled as the task name. Confirming spawns the
     /// agent as usual and — because the modal was seeded — types the
@@ -1917,6 +2049,53 @@ impl AppState {
         self.todos.clamp_selection(self.global.todo_hide_completed);
     }
 
+    /// `L` under Todos focus: enter the transient list-operations mode
+    /// (docs/hotkey-mnemonics.md scheme C). The mode owns the keyboard
+    /// like a popup: inside it `c` / `r` / `m` / `d` create, rename,
+    /// move, and delete lists, `j` / `k` / Tab cycle, and Esc leaves.
+    /// Re-entering while the mode is open is a no-op — like every
+    /// popup opener here, the opener key does not toggle.
+    pub fn enter_todo_list_mode(&mut self) {
+        self.set_todo_visible(true);
+        self.focus_state.focus = Focus::Todos;
+        self.todos.list_mode = true;
+    }
+
+    /// Leave list mode, handing the keyboard back to the panel's normal
+    /// keys. The mode's own actions that open another surface (the name
+    /// line, the move picker) clear it on hand-off; Esc is the explicit
+    /// way out, and any click drops it too.
+    pub fn exit_todo_list_mode(&mut self) {
+        self.todos.list_mode = false;
+    }
+
+    /// `d` inside list mode: delete the active list — header and items
+    /// alike — persisting the removal. The chyron names the list; the
+    /// undo history does not cover list deletion (it is dropped with
+    /// the list), matching the cycle/create policy. A refusal (a
+    /// concurrent edit moved a different list into the slot) surfaces
+    /// the same "changed elsewhere" error the rename commit uses.
+    pub fn delete_todo_list(&mut self) {
+        let Some(name) = self
+            .todos
+            .lists
+            .get(self.todos.active)
+            .map(|list| list.display_name().to_string())
+        else {
+            self.set_chyron_error("todo: no list to delete");
+            return;
+        };
+        if !self.todos.delete_list(self.global.todo_hide_completed) {
+            self.set_chyron_error("todo: list changed elsewhere — delete discarded");
+            return;
+        }
+        // The list's rows are gone: restart the viewport at the top of
+        // whatever list slid into the slot, like a list switch.
+        self.scrolls.todos.offset = 0;
+        self.scrolls.todos.follow_selection = true;
+        self.set_chyron_info(format!("deleted list {name}"));
+    }
+
     /// Open the inline new-list line, focusing the panel first. The
     /// buffer starts empty — the list does not exist yet, so there is
     /// nothing to prefill.
@@ -1932,7 +2111,7 @@ impl AppState {
         });
     }
 
-    /// `R` on the panel: rename the active list inline. The `#` line
+    /// `r` in list mode: rename the active list inline. The `#` line
     /// opens prefilled with the list's current name, cursor at the end;
     /// Enter (or Esc) commits — the same insert-mode rule as the other
     /// lines. Renaming the implicit default group gives it its `#`
@@ -2219,6 +2398,37 @@ impl AppState {
         self.global.toggle_todo_hide_completed();
         self.todos.clamp_selection(self.global.todo_hide_completed);
     }
+}
+
+/// The editor command typed into the new window: `$EDITOR` (trusted —
+/// it comes from the user's own environment, arguments and all)
+/// followed by the path, shell-single-quoted so spaces survive the
+/// pane's shell.
+pub(crate) fn editor_command(path: &std::path::Path, editor: &str) -> String {
+    let quoted = path.display().to_string().replace('\'', "'\\''");
+    format!("{editor} '{quoted}'")
+}
+
+/// The `e` tail for list mode, on the popup-op worker: open a new
+/// foreground tmux window in the list file's directory and type the
+/// editor command into it (literal send-keys, then Enter — the same
+/// two-call pattern the resume launch uses). Returns the chyron text
+/// on success. The sidebar keeps running either way; when the editor
+/// saves, the refresh tick reloads the file.
+pub(crate) fn open_editor_window(
+    session: &str,
+    path: &std::path::Path,
+    editor: &str,
+) -> Result<String, String> {
+    let cwd = path
+        .parent()
+        .ok_or_else(|| "todo: list file has no directory".to_string())?;
+    let (pane_id, _window_id) =
+        crate::tmux::new_window(session, &cwd.display().to_string(), "todos")
+            .map_err(|e| format!("tmux: {e}"))?;
+    crate::tmux::send_command(&pane_id, &editor_command(path, editor))
+        .map_err(|e| format!("tmux: {e}"))?;
+    Ok(format!("editing {} in {editor}", path.display()))
 }
 
 #[cfg(test)]
@@ -3518,6 +3728,125 @@ mod tests {
             state.todos.selected < state.todos.items().len(),
             "the selection stays on a visible item"
         );
+    }
+
+    // ─── delete list (`d` inside list mode) ──────────────────────────
+
+    #[test]
+    fn delete_list_removes_the_section_and_persists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = AppState::new("%99".into());
+        state.todos.attach(Some(tmp.path().to_path_buf()));
+        state.todos.add("a".into());
+        state.begin_todo_add_list();
+        for c in "Work".chars() {
+            state.todo_input_push_char(c);
+        }
+        state.commit_todo_add_list();
+        // active is now Work; give it an item so the test proves the
+        // items go with the section.
+        state.todos.add("w".into());
+
+        assert!(state.todos.delete_list(false));
+
+        assert_eq!(state.todos.active_name(), "default", "the index clamps");
+        assert_eq!(state.todos.items(), vec![item("a", false)]);
+        let lists = crate::todo::load_in(tmp.path()).unwrap();
+        assert_eq!(lists.len(), 1, "the section left the file");
+        assert_eq!(lists[0].items, vec![item("a", false)]);
+    }
+
+    #[test]
+    fn delete_list_refuses_when_the_slot_changed_elsewhere() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("todos.txt"), "# Work\n[ ] w\n").unwrap();
+        let mut state = AppState::new("%99".into());
+        state.todos.attach(Some(tmp.path().to_path_buf()));
+        // Another instance renamed the section out from under us.
+        state.todos.lists[0].name = "Elsewhere".to_string();
+        state.todos.lists[0].named = true;
+
+        assert!(!state.todos.delete_list(false));
+
+        let lists = crate::todo::load_in(tmp.path()).unwrap();
+        assert_eq!(lists.len(), 1);
+        assert_eq!(lists[0].name, "Work", "the file is untouched");
+    }
+
+    #[test]
+    fn delete_list_drops_the_undo_history() {
+        let mut state = state_with(vec![item("a", false)]);
+        state.delete_todo_selected(); // stash one undo entry
+
+        assert!(state.todos.delete_list(false));
+
+        assert!(
+            !state.undo_todo_last(),
+            "the stashed items belonged to the deleted list"
+        );
+    }
+
+    #[test]
+    fn delete_list_of_the_last_list_leaves_an_empty_panel() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("todos.txt"), "# Work\n[ ] w\n").unwrap();
+        let mut state = AppState::new("%99".into());
+        state.todos.attach(Some(tmp.path().to_path_buf()));
+
+        assert!(state.todos.delete_list(false));
+
+        assert!(state.todos.lists.is_empty());
+        let lists = crate::todo::load_in(tmp.path()).unwrap();
+        assert!(lists.is_empty(), "the file emptied too");
+
+        // The next add lands in a fresh implicit default group.
+        state.todos.add("x".into());
+        assert_eq!(state.todos.active_name(), "default");
+        let lists = crate::todo::load_in(tmp.path()).unwrap();
+        assert_eq!(lists.len(), 1);
+        assert_eq!(lists[0].items, vec![item("x", false)]);
+    }
+
+    #[test]
+    fn delete_todo_list_on_an_empty_panel_surfaces_the_refusal() {
+        let mut state = AppState::new("%99".into());
+
+        state.delete_todo_list();
+
+        let message = state.chyron.current.as_ref().expect("the refusal shows");
+        assert_eq!(message.label, "todo: no list to delete");
+    }
+
+    #[test]
+    fn delete_todo_list_announces_the_removed_list() {
+        let mut state = two_list_state();
+
+        state.delete_todo_list();
+
+        assert_eq!(state.todos.lists.len(), 1);
+        let message = state
+            .chyron
+            .current
+            .as_ref()
+            .expect("the deletion is announced");
+        assert_eq!(message.label, "deleted list default");
+        assert!(
+            message.pane_id.is_empty(),
+            "no pane sits behind a todo message"
+        );
+    }
+
+    #[test]
+    fn editor_command_quotes_the_path_for_the_shell() {
+        let cmd = editor_command(
+            std::path::Path::new("/home/greg/My Lists/todos.txt"),
+            "code -w",
+        );
+        assert_eq!(cmd, "code -w '/home/greg/My Lists/todos.txt'");
+
+        // The path's own single quotes close, escape, and reopen.
+        let cmd = editor_command(std::path::Path::new("/tmp/o'brien/todos.txt"), "vim");
+        assert_eq!(cmd, "vim '/tmp/o'\\''brien/todos.txt'");
     }
 
     #[test]

@@ -172,14 +172,20 @@ header line (`# Work`) starts a list, and every item under it belongs to that
 list. Items before the first header form the implicit list, shown as
 `default` — renaming it is putting a header at the top of the file. Tab /
 Shift+Tab cycles through the lists while the panel has focus; the header
-always names the list in view, with its own open/total counts. A new list is
-created in the panel with `l`: type a name, Enter — the list is appended
-after the file's last and becomes active, ready for its first task
-(`todo add` still appends to the last list in the file). `R` renames the
-active list the same way (the implicit `default` group gains its `#` header,
-which also makes it survive emptying). `m` moves the
-selected item to another list via a small picker, landing it at the
-destination's end; `u` reverses the move.
+always names the list in view, with its own open/total counts.
+
+The list operations live behind `l`, which opens a transient list mode (the
+header carries a `#` marker while it is open; `Esc` leaves it). Inside it,
+`c` creates a new list: type a name, Enter — the list is appended after the
+file's last and becomes active, ready for its first task (`todo add` still
+appends to the last list in the file). `r` renames the active list on the
+same `#` line, prefilled (the implicit `default` group gains its `#` header,
+which also makes it survive emptying). `m` moves the selected item to
+another list via a small picker, landing it at the destination's end (`u`
+reverses the move). `d` deletes the active list — header and items alike;
+it is not undoable. `e` opens the file itself in `$EDITOR`, in a new window
+of your tmux session; the sidebar picks the file up when the editor saves
+it. `j` / `k` and Tab / Shift+Tab cycle lists inside the mode too.
 
 Action feedback (moves, clears, refusals) surfaces in the header row as a
 short-lived message — never over the panel's own rows.
@@ -213,28 +219,27 @@ Space completes; Esc backs out without creating anything.
 | `PageUp` / `PageDown` | Page the item list                                      |
 | `Enter` / `e` / `F2` | Edit the selected item's text; with no item selected, start a new one |
 | `Enter` (while editing or adding) | Save and start the next item; on an empty line, finish entry |
-| `l`             | New list: name it on the `#` line, Enter creates it and makes it active |
-| `R`             | Rename the current list on the `#` line (prefilled); Enter commits |
+| `l`             | Open list mode: `c` create, `r` rename, `m` move, `d` delete a list, `e` open the file in `$EDITOR`; `j` / `k` / Tab cycle lists; `Esc` back |
 | `Space`         | Toggle the selected item's checkbox                           |
 | `Tab` / `Shift+Tab` | Cycle to the next / previous list (inert with a single list) |
 | `y`             | Copy the selected item's text to the clipboard                |
 | `r`             | Resume a resume-shaped item (`claude --resume <id>`, `codex resume <id>`, `opencode -s <id>`) in a new window |
 | `x` / `d`       | Delete the selected item                                      |
-| `m`             | Move the item to another list (picker over the file's other lists; `u` reverses the move) |
 | `D`             | Delete all completed items                                    |
-| `u` / `Ctrl-z`  | Undo the last delete / clear-completed (4 s window; works from any focus while no text input or search is open) |
+| `u` / `Ctrl-z`  | Undo the last delete / clear-completed (4 s window; works from any focus while no text input, search, or list mode is open) |
 | `a`             | Add a new item (insert mode); Esc ends entry                  |
 | `H`             | Collapse / expand the completed section (shared across open sidebars) |
 | `w`             | Wrap task text across lines / one-line truncated rows (shared across open sidebars) |
-| `Esc`           | Stop editing without saving, end entry, or return focus to the agent list |
+| `Esc`           | Stop editing without saving, end entry, leave list mode, or return focus to the agent list |
 
 Text entry uses the usual line-editor keys: `Home` / `End` (or `Ctrl-a` /
 `Ctrl-e`) to jump to the start / end of the line, `Ctrl-←` / `Ctrl-→` to move
 by word, `Delete` to drop the character after the cursor, `Ctrl-u` to clear
 the line, and `Ctrl-w` to delete the word before the cursor. While the panel
-has focus, `c` (compact), `?` (help), and `/` (search) stay live, `w`
-toggles task-text wrap (one-line truncated rows when off; the other-windows
-toggle stays on the agent list's `w`), and `q` quits.
+has focus, `c` (compact), `?` (help), and `/` (search) stay live — list mode
+claims them while it is open — `w` toggles task-text wrap (one-line truncated
+rows when off; the other-windows toggle stays on the agent list's `w`), and
+`q` quits.
 
 Clicking an item's checkbox toggles it; clicking its text selects it, and
 clicking the selected item again opens the editor; clicking the open
