@@ -62,6 +62,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl-↓ / Ctrl-j", "Move task down"),
             ("Ctrl-↑ / Ctrl-k", "Move task up"),
             ("d / x", "Delete the selected task"),
+            ("m", "Move the task to another list"),
             ("D", "Clear completed"),
             ("u / Ctrl-z", "Undo delete/clear"),
             ("Tab / Shift+Tab", "Next / previous list"),
@@ -299,6 +300,8 @@ mod tests {
         │ Ctrl-↑ / Ctrl-k    Move task up          │
         │ d / x              Delete the selected   │
         │                    task                  │
+        │ m                  Move the task to      │
+        │                    another list          │
         │ D                  Clear completed       │
         │ u / Ctrl-z         Undo delete/clear     │
         │ Tab / Shift+Tab    Next / previous list  │
@@ -310,8 +313,6 @@ mod tests {
         │ global                                   │
         │ t                  Open / close TODO     │
         │                    panel                 │
-        │ T                  Open / close project  │
-        │                    TODO section          │
         ╰──────────────────────────────────────────╯
         ");
     }

@@ -130,6 +130,19 @@ pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
         }
         return true;
     }
+    if state.is_todo_move_popup_open() {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => state.close_todo_move_popup(),
+            KeyCode::Char('j') | KeyCode::Down => todo_move_popup_nav_down(state),
+            KeyCode::Char('n') if ctrl => todo_move_popup_nav_down(state),
+            KeyCode::Char('k') | KeyCode::Up => todo_move_popup_nav_up(state),
+            KeyCode::Char('p') if ctrl => todo_move_popup_nav_up(state),
+            KeyCode::Enter => state.confirm_todo_move_popup(),
+            _ => return false,
+        }
+        return true;
+    }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
     // Undo: a plain `u` (Google's ⌘Z, terminal-flavored) pops the newest
@@ -515,6 +528,10 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
         // focus, and the two key sets are largely separate), and `#`
         // — the line's marker — is the same header the file gains.
         KeyCode::Char('l') => state.begin_todo_add_list(),
+        // Move the selected task to another list: a picker over the
+        // file's other lists (j/k, Enter confirms, Esc cancels). The
+        // move lands at the destination's end; `u` puts the item back.
+        KeyCode::Char('m') => state.open_todo_move_popup(),
         // Yank: the selected item's text (checkbox stripped) to the
         // clipboard; a sink taking it lights the row's text in the
         // accent for a beat — no banner, which used to cover the
@@ -685,6 +702,21 @@ fn repo_popup_nav_up(state: &mut AppState) {
     let current = state.repo_popup_selected();
     if current > 0 {
         state.set_repo_popup_selected(current - 1);
+    }
+}
+
+fn todo_move_popup_nav_down(state: &mut AppState) {
+    let count = state.todo_move_targets().len();
+    let current = state.todo_move_popup_selected();
+    if current + 1 < count {
+        state.set_todo_move_popup_selected(current + 1);
+    }
+}
+
+fn todo_move_popup_nav_up(state: &mut AppState) {
+    let current = state.todo_move_popup_selected();
+    if current > 0 {
+        state.set_todo_move_popup_selected(current - 1);
     }
 }
 
@@ -1939,6 +1971,50 @@ mod tests {
         handle_key_event(key(KeyCode::Char('l')), &mut state);
         handle_key_event(key(KeyCode::Char('x')), &mut state);
         assert_eq!(state.todos.adding_list.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn m_opens_the_move_picker_and_enter_confirms() {
+        let mut state = todo_fixture();
+        state.todos.lists.push(crate::todo::TodoList {
+            name: "Work".into(),
+            named: true,
+            items: Vec::new(),
+        });
+        handle_key_event(key(KeyCode::Char('t')), &mut state);
+        assert_eq!(state.focus_state.focus, Focus::Todos);
+
+        handle_key_event(key(KeyCode::Char('m')), &mut state);
+        assert!(state.is_todo_move_popup_open());
+
+        // One target: Down is inert, Enter confirms the highlighted row.
+        handle_key_event(key(KeyCode::Down), &mut state);
+        handle_key_event(key(KeyCode::Enter), &mut state);
+
+        assert!(matches!(state.popup, PopupState::None));
+        assert_eq!(state.todos.active_name(), "default", "the view stays put");
+        assert_eq!(
+            state.todos.items().len(),
+            1,
+            "only the selected item moved out"
+        );
+        assert_eq!(state.todos.lists[1].items[0].text, "a");
+    }
+
+    #[test]
+    fn esc_closes_the_move_picker_without_moving() {
+        let mut state = todo_fixture();
+        state.todos.lists.push(crate::todo::TodoList {
+            name: "Work".into(),
+            named: true,
+            items: Vec::new(),
+        });
+        handle_key_event(key(KeyCode::Char('t')), &mut state);
+        handle_key_event(key(KeyCode::Char('m')), &mut state);
+        handle_key_event(key(KeyCode::Esc), &mut state);
+
+        assert!(matches!(state.popup, PopupState::None));
+        assert_eq!(state.todos.items().len(), 2, "nothing moved");
     }
 
     #[test]

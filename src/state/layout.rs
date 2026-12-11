@@ -812,6 +812,39 @@ impl AppState {
             self.close_help_popup();
             return;
         }
+        if self.is_todo_move_popup_open() {
+            if let Some(area) = self.todo_move_popup_area()
+                && point_in_rect(row, col, area)
+            {
+                // Rows below the top border are list rows (scroll +
+                // inner row); when the list overflows the window, the
+                // renderer reserves the last row for the scroll
+                // indicator and that row is not a list row — the same
+                // mapping the repo popup's click handler mirrors. A
+                // click on a list row selects and confirms.
+                if row > area.y {
+                    let names = self.todo_move_targets().len();
+                    let inner_row = (row - area.y - 1) as usize;
+                    let visible_rows = (area.height as usize).saturating_sub(2);
+                    let overflowing = names > visible_rows;
+                    let list_rows = if overflowing && visible_rows > 1 {
+                        visible_rows - 1
+                    } else {
+                        visible_rows
+                    };
+                    if inner_row < list_rows {
+                        let absolute = self.todo_move_popup_scroll() + inner_row;
+                        if absolute < names {
+                            self.set_todo_move_popup_selected(absolute);
+                            self.confirm_todo_move_popup();
+                        }
+                    }
+                }
+                return;
+            }
+            self.close_todo_move_popup();
+            return;
+        }
         if self.is_spawn_input_open() {
             if let Some(area) = self.spawn_input_popup_area()
                 && point_in_rect(row, col, area)

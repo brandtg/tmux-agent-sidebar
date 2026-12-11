@@ -726,6 +726,119 @@ pub(super) fn render_repo_popup(frame: &mut Frame, state: &mut AppState, area: R
     }
 }
 
+/// The "move to list" picker (`m` on a todo item): a centered list of
+/// the file's other lists, one row each. Same scrolling contract as the
+/// repo popup — the renderer owns the scroll clamp and reserves the
+/// last row for the `N more ↓` indicator when the list overflows — but
+/// no notices section, so every inner row above the indicator is a
+/// pickable list.
+pub(super) fn render_todo_move_popup(frame: &mut Frame, state: &mut AppState, area: Rect) {
+    let theme = state.theme.clone();
+    let targets = state.todo_move_targets();
+    let names: Vec<String> = targets
+        .iter()
+        .map(|&index| state.todos.lists[index].display_name().to_string())
+        .collect();
+    if names.is_empty() {
+        state.close_todo_move_popup();
+        return;
+    }
+
+    // Width: padding(1 left + 1 right) + widest name + borders(2),
+    // floored at 12 and clamped to the sidebar (same clamp order as the
+    // repo popup — the `.min(area.width)` must apply last).
+    let max_name_len = names.iter().map(|n| display_width(n)).max().unwrap_or(3);
+    let popup_width = (max_name_len + 4).max(12).min(area.width as usize) as u16;
+    let popup_height = ((names.len() as u16) + 2).max(3).min(area.height);
+    if popup_height < 3 || popup_width < 2 {
+        // A <=3-row sidebar cannot fit the picker: leaving it open but
+        // unrendered would eat every key (audit 2026-11-19 B4's rule).
+        state.close_todo_move_popup();
+        return;
+    }
+    let popup_rect = center_popup(area, popup_width, popup_height);
+    state.popup.set_todo_move_area(Some(popup_rect));
+
+    frame.render_widget(Clear, popup_rect);
+    paint_background(frame, &theme, popup_rect);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.accent));
+    let inner = block.inner(popup_rect);
+    frame.render_widget(block, popup_rect);
+
+    let inner_width = inner.width as usize;
+    let visible_rows = inner.height as usize;
+    let list_rows = if names.len() > visible_rows && visible_rows > 1 {
+        visible_rows - 1
+    } else {
+        visible_rows
+    };
+    // The renderer owns the scroll: clamp to the list and keep the
+    // selection inside the window (the same contract the repo popup's
+    // list lives by; an out-of-range selection must not underflow the
+    // indicator math — audit B-19).
+    let selected = state
+        .todo_move_popup_selected()
+        .min(names.len().saturating_sub(1));
+    state.set_todo_move_popup_selected(selected);
+    let max_scroll = names.len().saturating_sub(list_rows);
+    let mut scroll = state.todo_move_popup_scroll().min(max_scroll);
+    if selected < scroll {
+        scroll = selected;
+    } else if list_rows > 0 && selected >= scroll + list_rows {
+        scroll = selected + 1 - list_rows;
+    }
+    state.set_todo_move_popup_scroll(scroll);
+    for (i, name) in names.iter().enumerate().skip(scroll).take(list_rows) {
+        let is_highlighted = i == selected;
+        let truncated = truncate_to_width(name, inner_width.saturating_sub(1));
+        let text = format!(" {}", truncated);
+        let text_dw = display_width(&text);
+        let padding = " ".repeat(inner_width.saturating_sub(text_dw));
+        let style = if is_highlighted {
+            Style::default()
+                .fg(theme.text_active)
+                .bg(theme.selection_bg)
+        } else {
+            Style::default().fg(theme.text_muted)
+        };
+        let line_rect = Rect::new(inner.x, inner.y + (i - scroll) as u16, inner.width, 1);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!("{}{}", text, padding),
+                style,
+            ))),
+            line_rect,
+        );
+    }
+
+    // The scroll indicator in the row the list gave up (same convention
+    // as the repo popup; stands down on a one-row window — audit B-62).
+    let indicator_row_reserved = list_rows < visible_rows;
+    if list_rows > 0 && names.len() > visible_rows && indicator_row_reserved {
+        let above = scroll;
+        let below = names.len().saturating_sub(scroll + list_rows);
+        let indicator = match (above > 0, below > 0) {
+            (true, true) => format!(" ↑{above} · {below} more ↓"),
+            (true, false) => format!(" ↑{above}"),
+            (false, true) => format!(" {below} more ↓"),
+            (false, false) => String::new(),
+        };
+        let truncated = truncate_to_width(&indicator, inner_width.saturating_sub(1));
+        let line_rect = Rect::new(inner.x, inner.y + list_rows as u16, inner.width, 1);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncated,
+                Style::default().fg(theme.text_muted),
+            ))),
+            line_rect,
+        );
+    }
+}
+
 fn render_header_into(frame: &mut Frame, state: &mut AppState, area: Rect) {
     // The chyron overlays the toolbar while an event is alive; the
     // toolbar owns the row the rest of the time. Either way the row is
@@ -1133,6 +1246,86 @@ mod tests {
         assert_eq!(
             rendered_buttons, 1,
             "exactly one `+` spawn button should render"
+        );
+    }
+
+    #[test]
+    fn move_popup_lists_the_other_lists_centered() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut state = AppState::new("%99".into());
+        state.todos.set_items(vec![crate::todo::TodoItem {
+            text: "a".into(),
+            done: false,
+        }]);
+        state.todos.lists.push(crate::todo::TodoList {
+            name: "Work".into(),
+            named: true,
+            items: Vec::new(),
+        });
+        state.open_todo_move_popup();
+
+        let area = Rect::new(0, 0, 40, 12);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| super::render_todo_move_popup(frame, &mut state, area))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let mut lines = Vec::new();
+        for y in 0..buf.area.height {
+            let mut line = String::new();
+            for x in 0..buf.area.width {
+                line.push_str(buf[(x, y)].symbol());
+            }
+            lines.push(line.trim_end().to_string());
+        }
+        insta::assert_snapshot!(lines.join("\n"), @"
+            
+            
+            
+            
+            ╭──────────╮
+            │ Work     │
+            ╰──────────╯
+            
+            
+            
+            
+            
+        ");
+    }
+
+    #[test]
+    fn move_popup_without_targets_closes_itself() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut state = AppState::new("%99".into());
+        state.todos.set_items(vec![crate::todo::TodoItem {
+            text: "a".into(),
+            done: false,
+        }]);
+        state.todos.lists.push(crate::todo::TodoList {
+            name: "Work".into(),
+            named: true,
+            items: Vec::new(),
+        });
+        state.open_todo_move_popup();
+        assert!(state.is_todo_move_popup_open());
+        // The other list disappears under the open picker (an external
+        // rewrite collapsed the file to one list).
+        state.todos.lists.remove(1);
+
+        let area = Rect::new(0, 0, 40, 12);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| super::render_todo_move_popup(frame, &mut state, area))
+            .unwrap();
+
+        assert!(
+            !state.is_todo_move_popup_open(),
+            "no rows to pick: the popup must not linger open and eat keys"
         );
     }
 }

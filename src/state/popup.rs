@@ -154,6 +154,19 @@ pub enum PopupState {
         /// Style-free strings — the theme is applied at render time.
         cache: Option<HelpLineCache>,
     },
+    /// "Move to list" picker shown when the user presses `m` on a todo
+    /// item. `item_index` / `expected_text` pin the item being moved —
+    /// the confirm refuses when the item no longer holds its text (same
+    /// guard as the edit commit, so a concurrent rewrite never moves
+    /// whatever drifted into the row). `selected` / `scroll` navigate
+    /// the other lists' rows; the renderer writes back `area`.
+    TodoMoveList {
+        item_index: usize,
+        expected_text: String,
+        selected: usize,
+        scroll: usize,
+        area: Option<ratatui::layout::Rect>,
+    },
     /// Confirmation prompt shown when the user presses `x` on a
     /// spawn-created pane. `pane_id` feeds `worktree::remove`; `label`
     /// is shown in the modal title (the worktree directory name for
@@ -241,6 +254,12 @@ impl PopupState {
 
     pub fn set_remove_confirm_area(&mut self, rect: Option<ratatui::layout::Rect>) {
         if let Self::RemoveConfirm { area, .. } = self {
+            *area = rect;
+        }
+    }
+
+    pub fn set_todo_move_area(&mut self, rect: Option<ratatui::layout::Rect>) {
+        if let Self::TodoMoveList { area, .. } = self {
             *area = rect;
         }
     }
@@ -356,6 +375,55 @@ impl AppState {
 
     pub fn close_repo_popup(&mut self) {
         self.popup = PopupState::None;
+    }
+
+    // ─── Todo move popup (m key on a todo item) ──────────────────────────
+
+    pub fn is_todo_move_popup_open(&self) -> bool {
+        matches!(self.popup, PopupState::TodoMoveList { .. })
+    }
+
+    pub fn todo_move_popup_selected(&self) -> usize {
+        match &self.popup {
+            PopupState::TodoMoveList { selected, .. } => *selected,
+            _ => 0,
+        }
+    }
+
+    pub fn set_todo_move_popup_selected(&mut self, n: usize) {
+        if let PopupState::TodoMoveList { selected, .. } = &mut self.popup {
+            *selected = n;
+        }
+    }
+
+    pub fn todo_move_popup_scroll(&self) -> usize {
+        match &self.popup {
+            PopupState::TodoMoveList { scroll, .. } => *scroll,
+            _ => 0,
+        }
+    }
+
+    pub fn set_todo_move_popup_scroll(&mut self, scroll: usize) {
+        if let PopupState::TodoMoveList { scroll: s, .. } = &mut self.popup {
+            *s = scroll;
+        }
+    }
+
+    pub fn todo_move_popup_area(&self) -> Option<ratatui::layout::Rect> {
+        match &self.popup {
+            PopupState::TodoMoveList { area, .. } => *area,
+            _ => None,
+        }
+    }
+
+    /// The file indices of the lists the move popup offers: every list
+    /// except the active one, in file order. Recomputed on demand so a
+    /// concurrent reload that added/removed sections shifts the rows
+    /// with the file (same acceptance as the repo popup's group list).
+    pub fn todo_move_targets(&self) -> Vec<usize> {
+        (0..self.todos.lists.len())
+            .filter(|&index| index != self.todos.active)
+            .collect()
     }
 
     // ─── Help popup (? key) ────────────────────────────────────────────

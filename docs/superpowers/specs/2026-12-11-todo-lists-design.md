@@ -83,6 +83,25 @@ hand-editable plain-text file.
   open" (undo arm, click focus changes) now consults
   `TodoState::input_open()`.
 
+## Cross-list move (`m`, added after list creation)
+
+- `m` on a selected item opens a centered picker over the file's other
+  lists (`PopupState::TodoMoveList`), one row each, repo-popup
+  scrolling/click contract; the active list is excluded. A single list
+  flashes `no other list to move to` instead of opening.
+- Enter moves the item to the end of the picked list through
+  `TodoState::move_item_to_list`: the closure refuses when the item no
+  longer holds the text the picker pinned (`expected_text`, same guard
+  as the edit commit). The view stays on the source list; the
+  destination is flashed.
+- Undo reverses the whole move: `TodoUndo` carries `source` (the
+  source list's display name — the move can empty the implicit
+  default group, which vanishes from the file and shifts indices) and
+  `moved_to` (the target's display name); the restore re-creates the
+  vanished default group at the head when needed, inserts the item at
+  its original index, and takes the appended copy back out of the
+  target (last name/text match).
+
 ## CLI (src/cli/todo.rs)
 
 - `todo add` appends to the last list in the file (end of file — the

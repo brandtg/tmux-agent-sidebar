@@ -13,7 +13,7 @@
 - Spawn an agent from the sidebar — in the repo folder or a fresh worktree; tear down window, worktree, and branch in one keystroke
 - Plain shell panes are tracked too — long-running commands pulse as tasks, and an optional shell-integration snippet captures real exit codes
 - Desktop notifications when an agent finishes, needs permission, or errors out
-- A manual TODO list (`t`), shared across every open sidebar and saved between restarts — edit in place, `y` yanks an item, `r` relaunches a resume-shaped one in a new window, and `p` kicks it off as a new agent task with the text typed into the agent's input, unsubmitted. The one file holds several named lists (`# Work` headers, Google-Tasks style): `l` names a new one, Tab / Shift+Tab cycles them, and items before any header are the implicit `default` list
+- A manual TODO list (`t`), shared across every open sidebar and saved between restarts — edit in place, `y` yanks an item, `r` relaunches a resume-shaped one in a new window, and `p` kicks it off as a new agent task with the text typed into the agent's input, unsubmitted. The one file holds several named lists (`# Work` headers, Google-Tasks style): `l` names a new one, `m` moves a task to another list, Tab / Shift+Tab cycles them, and items before any header are the implicit `default` list
 - Your project's own checklist stacks right above the manual list (`T`): a `todos.txt` / `TODO.md` at the focused project's root renders as a flat list, and checking an item writes the `[x]` straight back into the file
 
 <p align="center"><img src="website/src/assets/captures/switcher.png" width="720" alt="The quick switcher — alt-tab between agent panes" /></p>

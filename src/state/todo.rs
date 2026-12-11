@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
-use super::{AppState, Focus, PopupOpResult, TodoScope};
+use super::{AppState, Focus, PopupOpResult, PopupState, TodoScope};
 use crate::todo::{DEFAULT_LIST_NAME, TodoItem, TodoList};
 
 /// One delete / clear-completed in the undo history. `items` keeps each
@@ -16,6 +16,24 @@ use crate::todo::{DEFAULT_LIST_NAME, TodoItem, TodoList};
 pub struct TodoUndo {
     pub items: Vec<(usize, TodoItem)>,
     pub landed: bool,
+    /// The display name of the list the removal came from, when the
+    /// removal must restore into that specific list. Set only by the
+    /// cross-list move (`m`): the move can empty the source's implicit
+    /// group, which vanishes from the file and makes `adopt` clamp the
+    /// active list elsewhere — restoring into "whatever is active now"
+    /// would land the item in the wrong list. `None` (delete / clear-
+    /// completed) restores into the active list, as before: those
+    /// cannot switch lists without the switch clearing the history.
+    pub source: Option<String>,
+    /// Set when the removal was a cross-list move (`m`): the display
+    /// name of the list the item was appended to. The restore takes the
+    /// appended copy back out of that list (last section with the name;
+    /// last text match within it — the move appended at the end) before
+    /// putting the item back, so `u` reverses the whole move instead of
+    /// duplicating the item into both lists. Name, not index: the move
+    /// may have emptied the source's implicit group, which vanishes
+    /// from the file and shifts every index the restore would use.
+    pub moved_to: Option<String>,
 }
 
 /// Outcome of an undo attempt. Only [`TodosUndo::NoStash`] stays silent
@@ -961,7 +979,12 @@ impl TodoState {
     /// `landed` says whether the removal reached the backing file (see
     /// [`TodoUndo::landed`]).
     fn stash(&mut self, items: Vec<(usize, TodoItem)>, landed: bool) {
-        self.undo_stack.push(TodoUndo { items, landed });
+        self.undo_stack.push(TodoUndo {
+            items,
+            landed,
+            source: None,
+            moved_to: None,
+        });
     }
 
     /// Pop the newest entry from the undo history and restore its items.
@@ -1008,11 +1031,36 @@ impl TodoState {
         let mut entries = undo.items;
         entries.sort_unstable_by_key(|(index, _)| *index);
         let restore = |lists: &mut Vec<TodoList>| {
-            // The unnamed default group vanishes from the file when it
-            // empties out (no header to keep it), so a restore into it
-            // must be able to recreate it — same must-land semantics as
-            // `add`.
-            let Some(list) = Self::file_list(lists, active) else {
+            // Resolve the list the entries restore into: by the stashed
+            // source name when it still exists, else bootstrap the
+            // implicit default group at the head (the unnamed group
+            // vanishes from the file when it empties — no header to
+            // keep it — and a restore must be able to recreate it, same
+            // must-land semantics as `add`). Entries stashed without a
+            // source name restore into the active list, as before.
+            let source = match &undo.source {
+                Some(name) => {
+                    if let Some(position) =
+                        lists.iter().rposition(|list| list.display_name() == name)
+                    {
+                        Some(&mut lists[position])
+                    } else if name.as_str() == DEFAULT_LIST_NAME {
+                        lists.insert(
+                            0,
+                            TodoList {
+                                name: DEFAULT_LIST_NAME.into(),
+                                named: false,
+                                items: Vec::new(),
+                            },
+                        );
+                        Some(&mut lists[0])
+                    } else {
+                        None
+                    }
+                }
+                None => Self::file_list(lists, active),
+            };
+            let Some(list) = source else {
                 return;
             };
             for (rank, (index, item)) in entries.iter().enumerate().rev() {
@@ -1021,6 +1069,22 @@ impl TodoState {
                 // left by one.
                 let position = (index - rank).min(list.items.len());
                 list.items.insert(position, item.clone());
+            }
+            // Reverse the move's other half: take the appended copy back
+            // out of the target list. The move appended at the end, so
+            // the last text match is the copy; one already gone (deleted
+            // from the target by hand) just restores into the source.
+            if let Some(name) = &undo.moved_to
+                && let Some(position) = lists.iter().rposition(|list| list.display_name() == name)
+            {
+                let target_list = &mut lists[position];
+                for (_, item) in &entries {
+                    if let Some(position) =
+                        target_list.items.iter().rposition(|i| i.text == item.text)
+                    {
+                        target_list.items.remove(position);
+                    }
+                }
             }
         };
         match self.dir.clone() {
@@ -1126,6 +1190,108 @@ impl TodoState {
             }
         };
         moved.then_some(partner)
+    }
+
+    /// Move the item at `index` (into the active list) to the end of the
+    /// list at `target`, persisting through `update_in`. `expected_text`
+    /// guards the shared file against a shifted list: when the item at
+    /// `index` no longer holds the text the picker opened with, the move
+    /// is refused and `false` returned — a concurrent rewrite must never
+    /// send the wrong item to another list (same rule as the edit
+    /// commit, audit 2026-11-19 B3). A bad index, a target equal to the
+    /// active list, or a target the file no longer holds also refuse.
+    ///
+    /// The removal is recorded in the undo history (landed), so `u`
+    /// puts the item back into the active list — the move stays on the
+    /// active list, and a list switch drops the history before the
+    /// restore could land anywhere else. The selection clamps to a
+    /// visible item after the removal.
+    pub fn move_item_to_list(
+        &mut self,
+        index: usize,
+        expected_text: &str,
+        target: usize,
+        hide_completed: bool,
+    ) -> bool {
+        if target == self.active || target >= self.lists.len() || index >= self.items().len() {
+            return false;
+        }
+        self.ensure_active_list();
+        let active = self.active;
+        let mut removed = None;
+        match self.dir.clone() {
+            None => {
+                let list = &mut self.lists[active];
+                if list
+                    .items
+                    .get(index)
+                    .is_none_or(|item| item.text != expected_text)
+                {
+                    return false;
+                }
+                removed = Some((index, list.items.remove(index)));
+                self.lists[target]
+                    .items
+                    .push(removed.as_ref().expect("just removed").1.clone());
+            }
+            Some(dir) => match crate::todo::update_in(&dir, |lists| {
+                if target >= lists.len() {
+                    return;
+                }
+                let Some(list) = lists.get_mut(active) else {
+                    return;
+                };
+                if index >= list.items.len() || list.items[index].text != expected_text {
+                    return;
+                }
+                let item = list.items.remove(index);
+                removed = Some((index, item.clone()));
+                lists[target].items.push(item);
+            }) {
+                Ok(lists) => {
+                    self.adopt(lists);
+                    self.file_stamp = crate::todo::stamp_in(&dir);
+                    self.error = None;
+                }
+                Err(err) => {
+                    // Persistence failed: the move lands in memory only
+                    // (same policy as delete) — the file still holds the
+                    // item in the source list, so the undo must restore
+                    // memory-only instead of writing a second copy back.
+                    let list = &mut self.lists[active];
+                    if list
+                        .items
+                        .get(index)
+                        .is_none_or(|item| item.text != expected_text)
+                    {
+                        return false;
+                    }
+                    removed = Some((index, list.items.remove(index)));
+                    self.lists[target]
+                        .items
+                        .push(removed.as_ref().expect("just removed").1.clone());
+                    self.error = Some(format!("save failed: {err}"));
+                }
+            },
+        }
+        match removed {
+            Some((index, item)) => {
+                let source_name = self.lists[active].display_name().to_string();
+                let target_name = self.lists[target].display_name().to_string();
+                self.undo_stack.push(TodoUndo {
+                    items: vec![(index, item)],
+                    landed: true,
+                    source: Some(source_name),
+                    moved_to: Some(target_name),
+                });
+                self.clamp_selection(hide_completed);
+                true
+            }
+            None => {
+                self.clamp_selection(hide_completed);
+                false
+            }
+        }
     }
 }
 
@@ -1531,6 +1697,81 @@ impl AppState {
             return;
         };
         self.open_spawn_input_from_selection_with(text, true);
+    }
+
+    /// `m` on the selected item: open the "move to list" picker over
+    /// the file's other lists. Silent no-op gates, matching the other
+    /// selected-item mutations: no visible selection, nothing to move.
+    /// With a single list there is nothing to pick — the flash says so
+    /// instead of eating the key. The picker claims the keyboard, so a
+    /// live `/` input line closes first (the query stays applied; same
+    /// rule as every popup opener).
+    pub fn open_todo_move_popup(&mut self) {
+        let Some(index) = self
+            .todos
+            .selected_visible_index(self.global.todo_hide_completed)
+        else {
+            return;
+        };
+        let Some(item) = self.todos.items().get(index).map(|item| item.text.clone()) else {
+            return;
+        };
+        if self.todo_move_targets().is_empty() {
+            self.set_flash_error("no other list to move to");
+            return;
+        }
+        self.finish_search();
+        self.popup = PopupState::TodoMoveList {
+            item_index: index,
+            expected_text: item,
+            selected: 0,
+            scroll: 0,
+            area: None,
+        };
+    }
+
+    /// Enter in the move picker: send the pinned item to the end of the
+    /// highlighted list and flash the destination (with the undo hint —
+    /// the move is a removal from this list, and `u` reverses it). A
+    /// refusal (concurrent edit moved or rewrote the item) flashes the
+    /// same "changed elsewhere" error the edit commit uses.
+    pub fn confirm_todo_move_popup(&mut self) {
+        let (item_index, expected_text, selected) = match &self.popup {
+            PopupState::TodoMoveList {
+                item_index,
+                expected_text,
+                selected,
+                ..
+            } => (*item_index, expected_text.clone(), *selected),
+            _ => return,
+        };
+        let Some(&target) = self.todo_move_targets().get(selected) else {
+            self.popup = PopupState::None;
+            return;
+        };
+        let target_name = self
+            .todos
+            .lists
+            .get(target)
+            .map(|list| list.display_name().to_string())
+            .unwrap_or_default();
+        self.popup = PopupState::None;
+        if self.todos.move_item_to_list(
+            item_index,
+            &expected_text,
+            target,
+            self.global.todo_hide_completed,
+        ) {
+            self.set_flash(format!("moved to {target_name} · u to undo"));
+        } else {
+            self.set_flash_error("todo: item changed elsewhere — move discarded");
+        }
+    }
+
+    pub fn close_todo_move_popup(&mut self) {
+        if matches!(self.popup, PopupState::TodoMoveList { .. }) {
+            self.popup = PopupState::None;
+        }
     }
 
     /// Clear the completed section, keeping every removed item undoable
@@ -2975,6 +3216,172 @@ mod tests {
             file_items(tmp.path()),
             state.todos.items(),
             "the on-disk file agrees with memory"
+        );
+    }
+
+    // ─── cross-list move (`m`) ───────────────────────────────────────
+
+    fn two_list_state() -> AppState {
+        let mut state = state_with(vec![item("a", false), item("b", false)]);
+        state.todos.lists.push(TodoList {
+            name: "Work".into(),
+            named: true,
+            items: Vec::new(),
+        });
+        state
+    }
+
+    #[test]
+    fn move_to_list_appends_to_the_target_and_persists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = AppState::new("%99".into());
+        state.todos.attach(Some(tmp.path().to_path_buf()));
+        state.todos.add("a".into());
+        state.begin_todo_add_list();
+        for c in "Work".chars() {
+            state.todo_input_push_char(c);
+        }
+        state.commit_todo_add_list();
+        // active is now Work; Tab back to default to move out of it.
+        assert!(state.cycle_todo_list(1));
+        assert_eq!(state.todos.active_name(), "default");
+        state.todos.selected = 0;
+
+        assert!(state.todos.move_item_to_list(0, "a", 1, false));
+
+        assert_eq!(
+            state.todos.items().len(),
+            0,
+            "the source list gave up its item"
+        );
+        let lists = crate::todo::load_in(tmp.path()).unwrap();
+        assert_eq!(
+            lists.len(),
+            1,
+            "the emptied implicit default group vanishes (no header to keep it)"
+        );
+        assert_eq!(lists[0].name, "Work");
+        assert_eq!(lists[0].items[0].text, "a", "appended at the target's end");
+    }
+
+    #[test]
+    fn move_to_list_refuses_when_the_item_changed_under_the_picker() {
+        let mut state = two_list_state();
+        state.open_todo_move_popup();
+        // Another instance rewrote the item while the picker was open.
+        state.todos.lists[0].items[0].text = "rewritten".to_string();
+
+        state.confirm_todo_move_popup();
+
+        assert!(matches!(state.popup, PopupState::None));
+        assert!(
+            state.todos.lists[1].items.is_empty(),
+            "nothing moved to the target"
+        );
+        assert!(
+            state.todos.items()[0].text == "rewritten",
+            "nothing removed"
+        );
+        assert!(state.flash.is_some(), "the refusal is surfaced");
+    }
+
+    #[test]
+    fn undo_after_a_move_restores_the_item_into_the_source_list() {
+        let mut state = two_list_state();
+        state.todos.selected = 0;
+
+        assert!(state.todos.move_item_to_list(0, "a", 1, false));
+        assert_eq!(state.todos.items(), vec![item("b", false)]);
+
+        assert!(state.undo_todo_last());
+        assert_eq!(
+            state.todos.items()[0].text,
+            "a",
+            "restored at its original index"
+        );
+        assert_eq!(
+            state.todos.lists[1].items.len(),
+            0,
+            "the copy came back out of the target"
+        );
+    }
+
+    #[test]
+    fn undo_reverses_a_move_that_emptied_the_default_list() {
+        // Moving the default list's last item erases its implicit group
+        // from the file, which clamps the active list onto the target —
+        // the undo must still put the item back into the default group
+        // (recreated) and take the copy out of the target, not land it
+        // in whichever list happens to be active.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = AppState::new("%99".into());
+        state.todos.attach(Some(tmp.path().to_path_buf()));
+        state.todos.add("a".into());
+        state.begin_todo_add_list();
+        for c in "Work".chars() {
+            state.todo_input_push_char(c);
+        }
+        state.commit_todo_add_list();
+        assert!(state.cycle_todo_list(1));
+        assert_eq!(state.todos.active_name(), "default");
+        state.todos.selected = 0;
+
+        assert!(state.todos.move_item_to_list(0, "a", 1, false));
+        // The file drops the emptied implicit group (no header keeps
+        // it); memory keeps the empty group until the next load.
+
+        assert!(state.undo_todo_last());
+
+        let lists = crate::todo::load_in(tmp.path()).unwrap();
+        assert_eq!(lists.len(), 2, "the default group came back");
+        assert_eq!(lists[0].display_name(), "default");
+        assert_eq!(lists[0].items, vec![item("a", false)]);
+        assert_eq!(lists[1].items.len(), 0, "the copy came back out of Work");
+    }
+
+    #[test]
+    fn m_opens_the_move_picker_and_enter_moves_the_item() {
+        let mut state = two_list_state();
+        state.todos.selected = 0;
+
+        state.open_todo_move_popup();
+        assert!(state.is_todo_move_popup_open());
+        assert_eq!(
+            state.todo_move_targets(),
+            vec![1],
+            "the active list is excluded"
+        );
+
+        state.confirm_todo_move_popup();
+
+        assert!(matches!(state.popup, PopupState::None));
+        assert_eq!(state.todos.active_name(), "default", "the view stays put");
+        assert_eq!(state.todos.items(), vec![item("b", false)]);
+        assert_eq!(state.todos.lists[1].items[0].text, "a");
+        assert!(state.flash.is_some(), "the destination is flashed");
+    }
+
+    #[test]
+    fn m_with_a_single_list_flashes_instead_of_opening() {
+        let mut state = state_with(vec![item("a", false)]);
+
+        state.open_todo_move_popup();
+
+        assert!(matches!(state.popup, PopupState::None));
+        assert!(state.flash.is_some());
+    }
+
+    #[test]
+    fn move_selection_clamps_after_the_item_leaves() {
+        let mut state = two_list_state();
+        state.todos.selected = 1; // b
+        state.global.todo_hide_completed = false;
+
+        assert!(state.todos.move_item_to_list(1, "b", 1, false));
+
+        assert!(
+            state.todos.selected < state.todos.items().len(),
+            "the selection stays on a visible item"
         );
     }
 

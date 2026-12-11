@@ -175,7 +175,9 @@ Shift+Tab cycles through the lists while the panel has focus; the header
 always names the list in view, with its own open/total counts. A new list is
 created in the panel with `l`: type a name, Enter — the list is appended
 after the file's last and becomes active, ready for its first task
-(`todo add` still appends to the last list in the file).
+(`todo add` still appends to the last list in the file). `m` moves the
+selected item to another list via a small picker, landing it at the
+destination's end; `u` reverses the move.
 
 The panel's open/closed state is shared across every sidebar by default: open
 it in one tmux session and it opens in the others, so the same list stays in
@@ -212,6 +214,7 @@ Space completes; Esc backs out without creating anything.
 | `y`             | Copy the selected item's text to the clipboard                |
 | `r`             | Resume a resume-shaped item (`claude --resume <id>`, `codex resume <id>`, `opencode -s <id>`) in a new window |
 | `x` / `d`       | Delete the selected item                                      |
+| `m`             | Move the item to another list (picker over the file's other lists; `u` reverses the move) |
 | `D`             | Delete all completed items                                    |
 | `u` / `Ctrl-z`  | Undo the last delete / clear-completed (4 s window; works from any focus while no text input or search is open) |
 | `a`             | Add a new item (insert mode); Esc ends entry                  |
