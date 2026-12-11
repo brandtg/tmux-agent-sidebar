@@ -29,8 +29,9 @@ hand-editable plain-text file.
   `default` (`DEFAULT_LIST_NAME`) for the implicit unnamed group.
 - `parse(contents) -> Vec<TodoList>`; the unnamed group appears only
   when it has items. `serialize(&[TodoList])` emits `# name` before
-  each named group (empty named lists survive — that is how a new list
-  is created: hand-write `# Groceries` into the file), bare items for
+  each named group (empty named lists survive — `l` creates a list as
+  an empty named section, so it stays cycleable before its first item
+  lands), bare items for
   the unnamed group, canonical `[ ]` / `[✓]` markers otherwise.
   Parse→serialize round-trips headers.
 - `load_in` / `update_in` now traffic in `Vec<TodoList>`; flock + atomic
@@ -65,6 +66,23 @@ hand-editable plain-text file.
 - Help popup: `Tab / Shift+Tab — Next / previous list` in the todos
   section.
 
+## List creation (added after the first cut)
+
+- `l` under Todos focus opens an inline name line rendered with a `#`
+  marker (the same header the file gains). Enter commits:
+  `TodoState::create_list` appends a named empty section after the
+  file's last list, makes it active, resets the selection, and drops
+  the undo history (same rule as a list switch). Enter then opens a
+  fresh add line — a new list is made to fill it. Esc commits the
+  name without opening the add line; an empty name just closes the
+  line.
+- The line shares the add line's editing vocabulary (arrows, Home/End,
+  Ctrl-a/e, word walks, Ctrl-u/Ctrl-w) and its chrome (wash, block
+  cursor, tail-window overflow). `adding_list` is mutually exclusive
+  with `adding` and `editing`; every site that gated on "an input is
+  open" (undo arm, click focus changes) now consults
+  `TodoState::input_open()`.
+
 ## CLI (src/cli/todo.rs)
 
 - `todo add` appends to the last list in the file (end of file — the
@@ -82,8 +100,8 @@ docs/state-management.md gain the lists/Tab coverage.
 
 ## Out of scope (first cut)
 
-- Keys to create/rename/delete lists (hand-edit the file; cycling
-  reveals new headers).
+- Rename and delete keys for lists (create lives on `l`; rename stays
+  "put a header at the top of the file").
 - Per-list remembered selection or scroll position.
 - Sharing the active list across sidebar instances (per-instance, like
   `selected` today).

@@ -54,6 +54,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("Enter / e / F2", "Edit the selected task"),
             ("Enter (editing)", "Save, then next task"),
             ("a", "New task (insert mode)"),
+            ("l", "New list (name it, Enter)"),
             ("Space", "Complete / uncomplete"),
             ("y", "Copy the selected task"),
             ("r", "Launch resume command"),
@@ -287,6 +288,8 @@ mod tests {
         │ Enter / e / F2     Edit the selected task│
         │ Enter (editing)    Save, then next task  │
         │ a                  New task (insert mode)│
+        │ l                  New list (name it,    │
+        │                    Enter)                │
         │ Space              Complete / uncomplete │
         │ y                  Copy the selected task│
         │ r                  Launch resume command │
@@ -309,8 +312,6 @@ mod tests {
         │                    panel                 │
         │ T                  Open / close project  │
         │                    TODO section          │
-        │ c                  Toggle compact view   │
-        │ w                  List non-agent panes  │
         ╰──────────────────────────────────────────╯
         ");
     }

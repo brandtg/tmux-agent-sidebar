@@ -720,6 +720,7 @@ impl AppState {
             // Ctrl-z while its keys went elsewhere (audit B-38).
             self.todos.editing = None;
             self.todos.adding = None;
+            self.todos.adding_list = None;
             self.global.selected_pane_row = row_index;
             self.selection_moved_by_user();
             self.focus_state.focus = Focus::Panes;
@@ -976,16 +977,16 @@ impl AppState {
             {
                 // Insert mode already owns the line: a click inside it
                 // must not reset the buffer.
-                if self.todos.editing.is_none() && self.todos.adding.is_none() {
+                if !self.todos.input_open() {
                     self.begin_todo_add();
                 }
                 return;
             }
             // An edit owns the keyboard; clicks elsewhere in the panel
             // must not toggle a different item underneath it. The add
-            // draft is the same: `begin_todo_edit` would silently
-            // discard it (audit B-38).
-            if self.todos.editing.is_some() || self.todos.adding.is_some() {
+            // draft and the new-list name line are the same: a click
+            // would silently discard them (audit B-38).
+            if self.todos.input_open() {
                 return;
             }
             if let Some(target) = self
@@ -1026,7 +1027,7 @@ impl AppState {
             // An open add draft or edit in the manual panel owns the
             // keyboard: a click must not silently discard it (audit
             // B-38, same rule as clicks inside the manual panel).
-            if self.todos.editing.is_some() || self.todos.adding.is_some() {
+            if self.todos.input_open() {
                 return;
             }
             if let Some(target) = self
@@ -1063,7 +1064,7 @@ impl AppState {
             // focus like the header paths do — unless the TODO edit /
             // add line owns the keyboard, which a click must not
             // silently abandon (same guard as the group-header path).
-            if self.todos.editing.is_none() && self.todos.adding.is_none() {
+            if !self.todos.input_open() {
                 self.focus_state.focus = Focus::Panes;
             }
             // A click is a selection move: the render's auto-scroll

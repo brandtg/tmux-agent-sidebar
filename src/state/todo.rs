@@ -73,9 +73,16 @@ pub struct TodoState {
     pub visible: bool,
     /// `Some(input)` while the inline add line owns the keyboard.
     pub adding: Option<String>,
-    /// Cursor into `adding` as a char index (mirrors `TodoEdit::cursor`,
-    /// covering the char it sits on when rendering). Only meaningful
-    /// while `adding` is `Some`; every open resets it to 0.
+    /// `Some(name)` while the inline new-list line owns the keyboard
+    /// (opened with `n`): the buffer for the name of a list that does
+    /// not exist yet. Mutually exclusive with `adding` and `editing` —
+    /// every open closes the others, and Enter commits through
+    /// [`TodoState::create_list`].
+    pub adding_list: Option<String>,
+    /// Cursor into the open inline input (`adding` or `adding_list`)
+    /// as a char index (mirrors `TodoEdit::cursor`, covering the char
+    /// it sits on when rendering). Only meaningful while either buffer
+    /// is `Some`; every open resets it to 0.
     pub adding_cursor: usize,
     /// `Some(edit)` while the selected item's text is being edited.
     pub editing: Option<TodoEdit>,
@@ -208,6 +215,89 @@ impl TodoState {
     /// Whether the panel has more than one list to cycle through.
     pub fn multiple_lists(&self) -> bool {
         self.lists.len() > 1
+    }
+
+    /// Whether any inline text input — an open edit, the add line, or
+    /// the new-list name line — owns the keyboard. Every site that
+    /// must not stomp on a live buffer (click focus changes, the `u`
+    /// undo arm, group-header focus moves) gates on this instead of
+    /// re-listing the buffers.
+    pub fn input_open(&self) -> bool {
+        self.editing.is_some() || self.adding.is_some() || self.adding_list.is_some()
+    }
+
+    /// The open inline input as (`marker`, `buffer`): the item add line
+    /// (`+`) or the new-list name line (`#` — the same marker the file
+    /// gains). At most one is open; the render draws whichever this
+    /// returns with the marker as its prefix.
+    pub(crate) fn open_inline_input(&self) -> Option<(char, &str)> {
+        if let Some(input) = &self.adding {
+            Some(('+', input))
+        } else if let Some(input) = &self.adding_list {
+            Some(('#', input))
+        } else {
+            None
+        }
+    }
+
+    /// Create a new named list appended after the file's last list and
+    /// make it the active one. Whitespace-only names create nothing and
+    /// return `false` (the caller closes the input line either way —
+    /// an empty name reads as "never mind", like the add line's empty
+    /// Enter). Names are free-form: the same name may exist twice (the
+    /// file format keeps same-named sections distinct), a name cannot
+    /// contain a newline (the input line cannot receive one), and the
+    /// empty named section survives rewrites, so the list stays
+    /// cycleable before its first item lands.
+    ///
+    /// The undo history is dropped like [`Self::cycle_list`]: its
+    /// stashed indices are relative to the previously active list's
+    /// items, and a restore after the switch would resurrect them into
+    /// the wrong list. The selection resets to 0 (the new list is
+    /// empty).
+    pub fn create_list(&mut self, name: String) -> bool {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return false;
+        }
+        let new_list = TodoList {
+            name: name.clone(),
+            named: true,
+            items: Vec::new(),
+        };
+        match self.dir.clone() {
+            None => {
+                self.lists.push(new_list);
+                self.active = self.lists.len() - 1;
+            }
+            Some(dir) => {
+                match crate::todo::update_in(&dir, |lists| {
+                    lists.push(TodoList {
+                        name: name.clone(),
+                        named: true,
+                        items: Vec::new(),
+                    });
+                }) {
+                    Ok(lists) => {
+                        self.adopt(lists);
+                        // `adopt` re-anchors by name, which with a
+                        // duplicate name lands on the first section;
+                        // the created one is the file's last.
+                        self.active = self.lists.len().saturating_sub(1);
+                        self.file_stamp = crate::todo::stamp_in(&dir);
+                        self.error = None;
+                    }
+                    Err(err) => {
+                        self.lists.push(new_list);
+                        self.active = self.lists.len() - 1;
+                        self.error = Some(format!("save failed: {err}"));
+                    }
+                }
+            }
+        }
+        self.undo_stack.clear();
+        self.selected = 0;
+        true
     }
 
     /// Make sure a list exists to mutate: a fresh (or wiped) file
@@ -1110,12 +1200,14 @@ impl AppState {
         if !self.todos.visible {
             self.set_todo_visible(true);
             self.todos.adding = None;
+            self.todos.adding_list = None;
             self.todos.editing = None;
             self.focus_state.focus = Focus::Todos;
             self.todos.clamp_selection(self.global.todo_hide_completed);
         } else if self.focus_state.focus == Focus::Todos {
             self.set_todo_visible(false);
             self.todos.adding = None;
+            self.todos.adding_list = None;
             self.todos.editing = None;
             self.focus_state.focus = Focus::Panes;
         } else {
@@ -1146,6 +1238,7 @@ impl AppState {
         self.todos.visible = self.global.todo_visible;
         if !self.todos.visible {
             self.todos.adding = None;
+            self.todos.adding_list = None;
             self.todos.editing = None;
             if self.focus_state.focus == Focus::Todos {
                 self.focus_state.focus = Focus::Panes;
@@ -1163,6 +1256,8 @@ impl AppState {
             self.commit_todo_edit();
         } else if self.todos.adding.is_some() {
             self.commit_todo_add_and_close();
+        } else if self.todos.adding_list.is_some() {
+            self.commit_todo_add_list_and_close();
         } else {
             self.focus_state.focus = Focus::Panes;
         }
@@ -1232,6 +1327,7 @@ impl AppState {
         };
         self.todos.selected = first;
         self.todos.adding = None;
+        self.todos.adding_list = None;
         self.todos.editing = None;
         self.scrolls.todos.follow_selection = true;
         self.focus_state.focus = Focus::Todos;
@@ -1471,6 +1567,7 @@ impl AppState {
         self.set_todo_visible(true);
         self.focus_state.focus = Focus::Todos;
         self.todos.editing = None;
+        self.todos.adding_list = None;
         self.todos.adding = Some(String::new());
         self.todos.adding_cursor = 0;
     }
@@ -1507,6 +1604,52 @@ impl AppState {
         self.todos.clamp_selection(self.global.todo_hide_completed);
     }
 
+    /// Open the inline new-list line, focusing the panel first. The
+    /// buffer starts empty — the list does not exist yet, so there is
+    /// nothing to prefill.
+    pub fn begin_todo_add_list(&mut self) {
+        self.set_todo_visible(true);
+        self.focus_state.focus = Focus::Todos;
+        self.todos.editing = None;
+        self.todos.adding = None;
+        self.todos.adding_list = Some(String::new());
+        self.todos.adding_cursor = 0;
+    }
+
+    /// Enter on the new-list line: create the list (appended after the
+    /// file's last), make it active, and open a fresh add line — a new
+    /// list is made to fill it, Google Tasks style. An empty name has
+    /// nothing to create and just closes the line. The viewport resets
+    /// like a list switch (`cycle_todo_list`): a stale offset into the
+    /// old list's rows would show a misplaced window for a frame.
+    pub fn commit_todo_add_list(&mut self) {
+        let Some(input) = self.todos.adding_list.take() else {
+            return;
+        };
+        if !self.todos.create_list(input) {
+            return;
+        }
+        self.scrolls.todos.offset = 0;
+        self.scrolls.todos.follow_selection = true;
+        self.todos.adding = Some(String::new());
+        self.todos.adding_cursor = 0;
+    }
+
+    /// Esc on the new-list line: vim's insert-mode exit — a typed name
+    /// still creates the list (and stays active); an empty line just
+    /// closes. Unlike [`Self::commit_todo_add_list`] it does not open
+    /// the add line: Esc reads as "done".
+    pub fn commit_todo_add_list_and_close(&mut self) {
+        let Some(input) = self.todos.adding_list.take() else {
+            return;
+        };
+        if !self.todos.create_list(input) {
+            return;
+        }
+        self.scrolls.todos.offset = 0;
+        self.scrolls.todos.follow_selection = true;
+    }
+
     /// Enter in the panel — Google's Return: the selected task opens for
     /// editing; with nothing under the selection (empty list, a stale
     /// index after an external edit, or a completed item the collapsed
@@ -1541,6 +1684,7 @@ impl AppState {
         let original_text = input.clone();
         let cursor = input.chars().count();
         self.todos.adding = None;
+        self.todos.adding_list = None;
         self.todos.editing = Some(TodoEdit {
             index,
             input,
@@ -1587,6 +1731,8 @@ impl AppState {
         if let Some(edit) = self.todos.editing.as_mut() {
             Some((&mut edit.input, &mut edit.cursor))
         } else if let Some(input) = self.todos.adding.as_mut() {
+            Some((input, &mut self.todos.adding_cursor))
+        } else if let Some(input) = self.todos.adding_list.as_mut() {
             Some((input, &mut self.todos.adding_cursor))
         } else {
             None
@@ -2566,6 +2712,158 @@ mod tests {
 
         assert!(state.todos.adding.is_none());
         assert_eq!(state.todos.items().len(), 1, "nothing was created");
+    }
+
+    // ─── new-list line (`l`) ─────────────────────────────────────────
+
+    #[test]
+    fn l_opens_the_new_list_line_closing_the_other_inputs() {
+        let mut state = state_with(vec![item("a", false)]);
+        state.begin_todo_add();
+        state.todo_input_push_char('d');
+
+        state.begin_todo_add_list();
+
+        assert!(state.todos.adding.is_none(), "the add draft closes");
+        assert!(state.todos.editing.is_none());
+        assert_eq!(state.todos.adding_list.as_deref(), Some(""));
+
+        for c in "Work".chars() {
+            state.todo_input_push_char(c);
+        }
+        assert_eq!(state.todos.adding_list.as_deref(), Some("Work"));
+    }
+
+    #[test]
+    fn begin_todo_edit_closes_the_new_list_line() {
+        let mut state = state_with(vec![item("a", false)]);
+        state.begin_todo_add_list();
+
+        state.begin_todo_edit();
+
+        assert!(state.todos.adding_list.is_none());
+        assert!(state.todos.editing.is_some());
+    }
+
+    #[test]
+    fn enter_on_the_new_list_line_creates_the_list_and_opens_the_add_line() {
+        let mut state = state_with(vec![item("a", false)]);
+        state.begin_todo_add_list();
+        for c in "Work".chars() {
+            state.todo_input_push_char(c);
+        }
+
+        state.commit_todo_add_list();
+
+        assert!(state.todos.adding_list.is_none());
+        assert_eq!(state.todos.active_name(), "Work");
+        assert_eq!(state.todos.items().len(), 0, "the new list starts empty");
+        assert_eq!(state.todos.selected, 0);
+        assert_eq!(
+            state.todos.adding.as_deref(),
+            Some(""),
+            "a fresh add line waits for the new list's first task"
+        );
+
+        // The previous list kept its item and Tab cycles back onto it.
+        assert!(state.cycle_todo_list(1));
+        assert_eq!(state.todos.active_name(), "default");
+        assert_eq!(state.todos.items()[0].text, "a");
+    }
+
+    #[test]
+    fn escape_on_the_new_list_line_commits_the_name_without_the_add_line() {
+        let mut state = state_with(vec![item("a", false)]);
+        state.begin_todo_add_list();
+        state.todo_input_push_char('W');
+
+        state.todo_escape();
+
+        assert!(state.todos.adding_list.is_none());
+        assert!(
+            state.todos.adding.is_none(),
+            "Esc does not open the add line"
+        );
+        assert_eq!(state.todos.active_name(), "W");
+    }
+
+    #[test]
+    fn empty_new_list_name_just_closes_the_line() {
+        let mut state = state_with(vec![item("a", false)]);
+        let before = state.todos.active_name().to_string();
+
+        state.begin_todo_add_list();
+        state.todo_input_push_char(' ');
+        state.commit_todo_add_list();
+
+        assert!(state.todos.adding_list.is_none());
+        assert!(state.todos.adding.is_none());
+        assert_eq!(state.todos.active_name(), before, "nothing was created");
+        assert!(!state.todos.multiple_lists());
+    }
+
+    #[test]
+    fn creating_a_list_persists_and_survives_a_rewrite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = AppState::new("%99".into());
+        state.todos.attach(Some(tmp.path().to_path_buf()));
+
+        state.begin_todo_add_list();
+        for c in "Work".chars() {
+            state.todo_input_push_char(c);
+        }
+        state.commit_todo_add_list();
+
+        let lists = crate::todo::load_in(tmp.path()).unwrap();
+        assert_eq!(lists.len(), 1);
+        assert_eq!(lists[0].name, "Work");
+        assert!(lists[0].named);
+        assert!(lists[0].items.is_empty(), "the section is empty");
+
+        // The empty named section survives the next rewrite.
+        state.todos.add("first task".into());
+        let lists = crate::todo::load_in(tmp.path()).unwrap();
+        assert_eq!(lists.len(), 1);
+        assert_eq!(lists[0].name, "Work");
+        assert_eq!(lists[0].items.len(), 1);
+    }
+
+    #[test]
+    fn a_duplicate_name_lands_on_the_created_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("todos.txt"), "# Work\n[ ] w\n").unwrap();
+        let mut state = AppState::new("%99".into());
+        state.todos.attach(Some(tmp.path().to_path_buf()));
+
+        state.begin_todo_add_list();
+        for c in "Work".chars() {
+            state.todo_input_push_char(c);
+        }
+        state.commit_todo_add_list();
+
+        assert_eq!(state.todos.active, 1, "the created section is the last");
+        state.todos.add("new one".into());
+        let lists = crate::todo::load_in(tmp.path()).unwrap();
+        assert_eq!(lists.len(), 2);
+        assert!(
+            lists[1].items.iter().any(|i| i.text == "new one"),
+            "the add landed in the created section"
+        );
+    }
+
+    #[test]
+    fn creating_a_list_drops_the_undo_history() {
+        let mut state = state_with(vec![item("a", false)]);
+        state.delete_todo_selected(); // stash one undo entry
+
+        state.begin_todo_add_list();
+        state.todo_input_push_char('W');
+        state.commit_todo_add_list();
+
+        assert!(
+            !state.undo_todo_last(),
+            "the stashed index belonged to the previous list"
+        );
     }
 
     #[test]

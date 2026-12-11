@@ -219,7 +219,7 @@ pub(super) fn panel_height(state: &AppState, area: Rect, agent_rows: usize) -> u
         };
         rows += text_rows.max(1);
     }
-    if state.todos.adding.is_some() {
+    if state.todos.open_inline_input().is_some() {
         rows += 1;
     }
 
@@ -502,20 +502,22 @@ pub(super) fn render_todo_panel(frame: &mut Frame, state: &mut AppState, area: R
         state.todos.fill_wrap_cache(text_width, &visible);
     }
 
-    // Inline add line. New items are appended here; edits happen in
-    // place on the item's own rows. The row carries the wash across its
-    // full width; no key hints — `?` documents the flow. The cursor
-    // moves with the arrow keys like the editor's: past the end of the
+    // Inline input line. New items are appended on the `+` line; the
+    // new-list name is typed on the `#` line (`l`) — the same marker
+    // the file gains for the list's header. Edits happen in place on
+    // the item's own rows. The row carries the wash across its full
+    // width; no key hints — `?` documents the flow. The cursor moves
+    // with the arrow keys like the editor's: past the end of the
     // buffer it is the accent block glyph after the text, over a char
     // it covers that char in place, so nothing shifts as it moves.
     let mut input_line: Option<usize> = None;
-    if let Some(input) = &state.todos.adding {
+    if let Some((marker, input)) = state.todos.open_inline_input() {
         input_line = Some(lines.len());
         let bg = row_bg;
-        // "+ " prefix plus one column for the end-of-buffer glyph.
+        // "<marker> " prefix plus one column for the end-of-buffer glyph.
         let (visible, cursor) =
             fit_input_window(input, state.todos.adding_cursor, width.saturating_sub(3));
-        let mut spans = vec![Span::styled("+ ", accent.bg(bg))];
+        let mut spans = vec![Span::styled(format!("{marker} "), accent.bg(bg))];
         let mut used = 2usize;
         if cursor >= visible.chars().count() {
             used += display_width(&visible) + 1;
@@ -879,6 +881,27 @@ mod tests {
             new paste behaviour
         [✓] Send the invoice
         + new task█
+        ");
+    }
+
+    #[test]
+    fn new_list_line_renders_with_a_hash_marker() {
+        // `l` opens the new-list name line: same inline-input chrome as
+        // the add line, `#` marker — the same header the file gains on
+        // commit.
+        let mut state = todo_state();
+        state.begin_todo_add_list();
+        for c in "Work".chars() {
+            state.todo_input_push_char(c);
+        }
+        let output = render_panel(&mut state, 40, 10);
+        insta::assert_snapshot!(output, @"
+        ─ □ todos · default · 2/3───────────────
+        [ ] Buy milk
+        [ ] Read the tmux changelog and try the
+            new paste behaviour
+        [✓] Send the invoice
+        # Work█
         ");
     }
 

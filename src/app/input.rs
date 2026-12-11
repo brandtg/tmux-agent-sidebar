@@ -134,17 +134,15 @@ pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
 
     // Undo: a plain `u` (Google's ⌘Z, terminal-flavored) pops the newest
     // delete / clear-completed from the TODO undo history, from any focus
-    // that is not a text input. The TODO add/edit line and the search
-    // line type `u` / `z` into their buffers instead (they own the
-    // keyboard while open), and the popups above own theirs. With an
-    // empty history the arm is inert — `u` is not bound anywhere else,
-    // so this is a transient claim, not a global rebinding.
+    // that is not a text input. The TODO add line, the new-list name
+    // line, and the search line type `u` / `z` into their buffers instead
+    // (they own the keyboard while open), and the popups above own
+    // theirs. With an empty history the arm is inert — `u` is not bound
+    // anywhere else, so this is a transient claim, not a global rebinding.
     let undo_key = (key.code == KeyCode::Char('u') && key.modifiers == KeyModifiers::NONE)
         || (key.code == KeyCode::Char('z') && ctrl);
     if undo_key {
-        let input_open = state.todos.adding.is_some()
-            || state.todos.editing.is_some()
-            || state.search.is_active();
+        let input_open = state.todos.input_open() || state.search.is_active();
         if !input_open && state.undo_todo_last() {
             return true;
         }
@@ -153,10 +151,11 @@ pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
     // The TODO panel owns its keys while it has focus: j/k navigate items,
     // Ctrl-↑/↓ (and Ctrl-j/Ctrl-k) reorder the selected item within the
     // open block, Enter edits the selected task, Space toggles its
-    // checkbox, a adds, x/d delete, D clears completed, H flips
-    // hide-completed, and w flips text wrap. Global keys it does not
-    // claim (q, c, ?, /) still work. The add line, when open, owns
-    // printable keys; an open edit owns them on the item's own rows.
+    // checkbox, a adds, l names a new list, x/d delete, D clears
+    // completed, H flips hide-completed, and w flips text wrap. Global
+    // keys it does not claim (q, c, ?, /) still work. The add line, when
+    // open, owns printable keys; an open edit owns them on the item's own
+    // rows.
     if state.focus_state.focus == Focus::Todos {
         return handle_todo_key(key, state);
     }
@@ -435,6 +434,35 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
         return true;
     }
 
+    if state.todos.adding_list.is_some() {
+        match key.code {
+            KeyCode::Esc => state.todo_escape(),
+            // Commits the list and opens a fresh add line — a new list
+            // is made to fill it. An empty name just closes the line
+            // (see `commit_todo_add_list`).
+            KeyCode::Enter => state.commit_todo_add_list(),
+            // A plain pop: there is no previous task to fall back onto
+            // the way the add line's Backspace does — the list does not
+            // exist yet.
+            KeyCode::Backspace => state.todo_input_pop_char(),
+            // Same editing vocabulary as the add line above.
+            KeyCode::Home => state.todo_input_cursor_home(),
+            KeyCode::Char('a') if ctrl => state.todo_input_cursor_home(),
+            KeyCode::End => state.todo_input_cursor_end(),
+            KeyCode::Char('e') if ctrl => state.todo_input_cursor_end(),
+            KeyCode::Left if ctrl => state.todo_input_cursor_word_left(),
+            KeyCode::Right if ctrl => state.todo_input_cursor_word_right(),
+            KeyCode::Left => state.todo_input_cursor_move(-1),
+            KeyCode::Right => state.todo_input_cursor_move(1),
+            KeyCode::Delete => state.todo_input_delete_char(),
+            KeyCode::Char('u') if ctrl => state.todo_input_clear(),
+            KeyCode::Char('w') if ctrl => state.todo_input_pop_word(),
+            KeyCode::Char(c) if !ctrl => state.todo_input_push_char(c),
+            _ => return false,
+        }
+        return true;
+    }
+
     match key.code {
         KeyCode::Esc => state.todo_escape(),
         KeyCode::Char('t') => state.toggle_todo_panel(),
@@ -482,6 +510,11 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
         // stays inert, and the editor opens with the cursor at the end.
         KeyCode::F(2) => state.begin_todo_edit(),
         KeyCode::Char('a') => state.begin_todo_add(),
+        // New list: name it inline, Enter commits. `l` is free under
+        // Todos focus (the agent list's vim-right lives under Panes
+        // focus, and the two key sets are largely separate), and `#`
+        // — the line's marker — is the same header the file gains.
+        KeyCode::Char('l') => state.begin_todo_add_list(),
         // Yank: the selected item's text (checkbox stripped) to the
         // clipboard; a sink taking it lights the row's text in the
         // accent for a beat — no banner, which used to cover the
@@ -1875,6 +1908,37 @@ mod tests {
         // BackTab from the first list wraps to the last.
         handle_key_event(key(KeyCode::BackTab), &mut state);
         assert_eq!(state.todos.active, 1);
+    }
+
+    #[test]
+    fn l_opens_the_new_list_line_and_enter_creates_it() {
+        let mut state = todo_fixture();
+        handle_key_event(key(KeyCode::Char('t')), &mut state);
+        assert_eq!(state.focus_state.focus, Focus::Todos);
+
+        handle_key_event(key(KeyCode::Char('l')), &mut state);
+        assert!(state.todos.adding_list.is_some());
+        assert!(state.todos.adding.is_none());
+
+        for c in "Work".chars() {
+            handle_key_event(key(KeyCode::Char(c)), &mut state);
+        }
+        handle_key_event(key(KeyCode::Enter), &mut state);
+
+        assert!(state.todos.adding_list.is_none(), "the name line closed");
+        assert_eq!(state.todos.active_name(), "Work");
+        assert_eq!(
+            state.todos.adding.as_deref(),
+            Some(""),
+            "a fresh add line waits for the new list's first task"
+        );
+
+        // `l` again while the name line is open types into the buffer
+        // instead of restarting it.
+        handle_key_event(key(KeyCode::Esc), &mut state);
+        handle_key_event(key(KeyCode::Char('l')), &mut state);
+        handle_key_event(key(KeyCode::Char('x')), &mut state);
+        assert_eq!(state.todos.adding_list.as_deref(), Some("x"));
     }
 
     #[test]
