@@ -503,13 +503,14 @@ pub(super) fn render_todo_panel(frame: &mut Frame, state: &mut AppState, area: R
     }
 
     // Inline input line. New items are appended on the `+` line; the
-    // new-list name is typed on the `#` line (`l`) — the same marker
-    // the file gains for the list's header. Edits happen in place on
-    // the item's own rows. The row carries the wash across its full
-    // width; no key hints — `?` documents the flow. The cursor moves
-    // with the arrow keys like the editor's: past the end of the
-    // buffer it is the accent block glyph after the text, over a char
-    // it covers that char in place, so nothing shifts as it moves.
+    // new-list name is typed on the `#` line (`c` / `r` inside list
+    // mode) — the same marker the file gains for the list's header.
+    // Edits happen in place on the item's own rows. The row carries the
+    // wash across its full width; no key hints — `?` documents the
+    // flow. The cursor moves with the arrow keys like the editor's:
+    // past the end of the buffer it is the accent block glyph after the
+    // text, over a char it covers that char in place, so nothing shifts
+    // as it moves.
     let mut input_line: Option<usize> = None;
     if let Some((marker, input)) = state.todos.open_inline_input() {
         input_line = Some(lines.len());
@@ -606,8 +607,14 @@ pub(super) fn render_todo_panel(frame: &mut Frame, state: &mut AppState, area: R
     } else {
         chrome
     };
+    // List mode swaps the panel icon for the `#` list marker — the same
+    // glyph the name line and the file's headers carry (docs/
+    // hotkey-mnemonics.md scheme C: the header carries the mode the way
+    // the add line's `#` marker does). Zero width cost, so the counts
+    // never truncate differently between the two states.
+    let icon = if state.todos.list_mode { '#' } else { '□' };
     let header = format!(
-        "─ □ todos · {} · {}/{}",
+        "─ {icon} todos · {} · {}/{}",
         state.todos.active_name(),
         state.todos.open_count(),
         state.todos.total_count()

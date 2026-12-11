@@ -1335,6 +1335,38 @@ mod tests {
     }
 
     #[test]
+    fn list_mode_swaps_the_todos_header_icon() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut state = AppState::new("%99".into());
+        state.todos.set_items(vec![crate::todo::TodoItem {
+            text: "a".into(),
+            done: false,
+        }]);
+        state.todos.list_mode = true;
+
+        let area = Rect::new(0, 0, 40, 3);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| super::todo::render_todo_panel(frame, &mut state, area))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let mut lines = Vec::new();
+        for y in 0..buf.area.height {
+            let mut line = String::new();
+            for x in 0..buf.area.width {
+                line.push_str(buf[(x, y)].symbol());
+            }
+            lines.push(line.trim_end().to_string());
+        }
+        insta::assert_snapshot!(lines.join("\n"), @"
+        ─ # todos · default · 1/1───────────────
+        [ ] a
+        ");
+    }
+
+    #[test]
     fn move_popup_without_targets_closes_itself() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;

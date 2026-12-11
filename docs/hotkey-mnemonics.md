@@ -8,7 +8,11 @@ names the conventions that already work, walks through the todo-lists keys
 as a case study in how a key set degrades, and lays out candidate schemes
 for a cleanup pass.
 
-Nothing here changes a binding. It is the input for a follow-up decision.
+Nothing in the catalog itself changes a binding — it was the input for a
+follow-up decision. That decision landed: **scheme C shipped on branch
+`hotkey-mnemonics` (2026-12-11); see the Resolution section below.** The
+tables above the appendix catalog the pre-cleanup state; the appendix is the
+shipped set.
 
 ## Conventions already in force
 
@@ -210,11 +214,48 @@ nothing else is decided.
 Whichever lands, two constants should survive: convention 2 (parallel
 semantics across panels) and the vim/readline vocabularies (convention 4).
 
+## Resolution — scheme C landed
+
+The cleanup shipped on branch `hotkey-mnemonics` (2026-12-11): scheme C, one
+leader into list mode, with the leader on capital `L` — free under every
+focus (the agent list's vim vocabulary stops at `g`/`G` and `z`/`Z`).
+
+What shipped:
+
+- `L` under Todos focus enters a transient list mode. The panel header
+  carries it as the `#` list marker — the add line's marker, promoted to the
+  header: zero width cost, and `#` is already this app's list glyph (the
+  file's section headers, the name line).
+- Inside the mode everything is lowercase and honest: `c` create list (the
+  old `l`), `r` rename (the old `R`), `m` move item (the letter survives —
+  inside the mode there is no second "move" to confuse it with), `d` delete
+  list (new — the first in-app list removal; it drops the undo history like
+  a list switch and is not undoable), `j`/`k`/arrows and `Tab`/`Shift+Tab`
+  cycle, `Esc` leaves. Unbound keys are swallowed — the mode owns the
+  keyboard like a popup, and `u` stays inert under it.
+- The direct `l`, `R`, and `m` bindings are retired. `c` and `r` hand off to
+  the `#` name line (mode ends); `m` hands off to the picker only when it
+  opens (a single-list refusal leaves the mode open); `d` deletes and stays;
+  any click drops the mode.
+- `Tab` / `Shift+Tab` cycling stays a direct binding as well as working
+  inside the mode: the case study's verdict on it was "clean", and it is the
+  most-used list operation.
+- The two constants survive: convention 2 (parallel semantics across panels)
+  and convention 4 (the vim/readline vocabularies). `D` and `H` keep their
+  intra-list capitals — the mode never needed to evict them.
+- The help overlay gained one row (`L` — List mode · c create · r rename · m
+  move · d delete); README, the website keybindings reference, and
+  docs/state-management.md follow.
+
+The collision inventory and convention tables above catalog the pre-cleanup
+state; the appendix below is the shipped set.
+
 ## Appendix: full current catalog
 
-Bindings as shipped on this branch. Text-input states (add line, editor,
-list-name line, search, spawn NAME field) share the readline vocabulary
-noted above and are not repeated per row.
+Bindings as shipped on this branch after the scheme-C cleanup (see the
+Resolution). Text-input states (add line, editor, list-name line, search,
+spawn NAME field) share the readline vocabulary noted above and are not
+repeated per row.
 
 ### Global (any focus, unless a panel or popup claims the key)
 
@@ -227,7 +268,7 @@ noted above and are not repeated per row.
 | `T` | Project todo section: open / close |
 | `c` | Compact view toggle |
 | `o` | Agent overview grid popup (detached) |
-| `u` / `Ctrl-z` | Undo last todo delete / clear (inert while an input or search is open) |
+| `u` / `Ctrl-z` | Undo last todo delete / clear (inert while an input, search, or list mode is open) |
 | `Esc` | Dismiss popup / cancel search |
 
 ### Agents list (Panes focus)
@@ -266,17 +307,31 @@ noted above and are not repeated per row.
 | `Ctrl-↑` / `Ctrl-k` | Reorder the item up |
 | `x` / `d` | Delete the selected item |
 | `D` | Clear completed |
-| `m` | Move the item to another list (picker) |
 | `y` | Copy the item's text |
 | `r` | Launch a resume-shaped item in a new window |
 | `p` | Spawn an agent seeded with the item's text |
-| `l` | New list (name line, `#` marker) |
-| `R` | Rename the current list (same line, prefilled) |
+| `L` | Enter list mode (below) |
 | `Tab` / `Shift+Tab` | Cycle to the next / previous list |
 | `H` | Show / hide completed (shared) |
 | `w` | Wrap / truncate item text (shared) |
 | `u` / `Ctrl-z` | Undo delete / clear (global arm) |
 | `Esc` | Save / commit, or hand focus back to the agent list |
+
+### List mode (entered with `L` under Todos focus)
+
+A transient mode that owns the keyboard like a popup; the panel header
+carries a `#` marker while it is open. Unbound keys are swallowed, any
+click drops the mode, and `u` stays inert under it.
+
+| Key | Action |
+| --- | --- |
+| `c` | New list (name line, `#` marker) — hands off; the mode ends |
+| `r` | Rename the current list (same line, prefilled) — hands off; the mode ends |
+| `m` | Move the item to another list (picker) — hands off when the picker opens; a single-list refusal leaves the mode |
+| `d` | Delete the active list — header and items; not undoable; the mode stays |
+| `j` / `↓` / `Tab` | Next list |
+| `k` / `↑` / `Shift+Tab` | Previous list |
+| `Esc` | Leave the mode |
 
 ### Project todos (ProjectTodos focus)
 

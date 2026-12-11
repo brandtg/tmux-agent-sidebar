@@ -154,12 +154,12 @@ pub enum PopupState {
         /// Style-free strings — the theme is applied at render time.
         cache: Option<HelpLineCache>,
     },
-    /// "Move to list" picker shown when the user presses `m` on a todo
-    /// item. `item_index` / `expected_text` pin the item being moved —
-    /// the confirm refuses when the item no longer holds its text (same
-    /// guard as the edit commit, so a concurrent rewrite never moves
-    /// whatever drifted into the row). `selected` / `scroll` navigate
-    /// the other lists' rows; the renderer writes back `area`.
+    /// "Move to list" picker shown when the user presses `m` inside
+    /// list mode. `item_index` / `expected_text` pin the item being
+    /// moved — the confirm refuses when the item no longer holds its
+    /// text (same guard as the edit commit, so a concurrent rewrite
+    /// never moves whatever drifted into the row). `selected` / `scroll`
+    /// navigate the other lists' rows; the renderer writes back `area`.
     TodoMoveList {
         item_index: usize,
         expected_text: String,

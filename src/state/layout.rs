@@ -758,6 +758,12 @@ impl AppState {
     /// the event's pane, otherwise it routes toolbar clicks (the merged
     /// menu button). Rows below map into the scrollable list.
     pub fn handle_mouse_click(&mut self, row: u16, col: u16) {
+        // Any click hands the keyboard back: list mode (docs/
+        // hotkey-mnemonics.md scheme C) is a keyboard-only layer — the
+        // click drops it and acts normally.
+        if self.todos.list_mode {
+            self.todos.list_mode = false;
+        }
         if self.is_repo_popup_open() {
             if let Some(area) = self.repo_popup_area()
                 && point_in_rect(row, col, area)
@@ -1196,6 +1202,19 @@ mod tests {
         state.flash = None;
         state.handle_mouse_click(2, 7);
         assert!(state.is_group_collapsed("backend"));
+    }
+
+    #[test]
+    fn a_click_drops_list_mode() {
+        // List mode (docs/hotkey-mnemonics.md scheme C) is a
+        // keyboard-only layer: any click hands the keyboard back and
+        // acts normally.
+        let mut state = two_group_state();
+        state.todos.list_mode = true;
+
+        state.handle_mouse_click(2, 7);
+
+        assert!(!state.todos.list_mode);
     }
 
     #[test]
