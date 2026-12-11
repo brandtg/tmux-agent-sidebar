@@ -85,9 +85,12 @@ hand-editable plain-text file.
 
 ## Cross-list move (`m`, added after list creation)
 
-- `m` on a selected item opens a centered picker over the file's other
-  lists (`PopupState::TodoMoveList`), one row each, repo-popup
-  scrolling/click contract; the active list is excluded. A single list
+- `m` on a selected item opens a picker anchored just above the item
+  (`PopupState::TodoMoveList`, one row per other list; repo-popup
+  scrolling/click contract; the active list is excluded — the popup's
+  bottom edge sits directly above the item's row, read from the live
+  row targets so scroll shifts keep it attached, falling back to the
+  panel's top edge when the row is not rendered). A single list
   flashes `no other list to move to` instead of opening.
 - Enter moves the item to the end of the picked list through
   `TodoState::move_item_to_list`: the closure refuses when the item no
