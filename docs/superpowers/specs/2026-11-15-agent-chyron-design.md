@@ -52,6 +52,18 @@
 > flash background), so a click there opens the menu — dismissing the
 > event — instead of selecting the pane.
 >
+> **Update (2026-12-11, differences from implementation):** two body
+> staleness notes against the shipped code. (1) The rest state and the
+> `last` field never shipped with the overlay design: there is no dim
+> rest text — the banner overlays the toolbar for the display window
+> and then the toolbar returns, and `ChyronState` carries only
+> `current` (the body's "Rest state" bullet and the
+> `ChyronState { current, last }` listing are stale). (2) The event
+> model gained a fourth kind beyond Done/Waiting/Failed: `Info`
+> (CHYRON_INFO ramp) carries the free-text action feedback the todo
+> panel surfaces (move/clear hints, refusals) — `set_chyron_info`
+> writes it, and clicking it is inert (no pane to select).
+>
 > Replaces the status filter bar in the agents panel's top row with a
 > one-line event channel: a transient, self-fading banner that names the
 > agent an event just happened to. The filter bar is deleted in the same

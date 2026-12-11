@@ -490,3 +490,28 @@ user-facing core, 4 is the durable system, 5 is the most novel.
   target; permission-waiting panes are not offered.
 - `S` spawns a worktree agent whose launch line embeds the quoted
   todo prompt; agy spawns without one and says so.
+
+## Differences from implementation
+
+Features 1–3 shipped as designed (with one feedback change), features 4
+and 5 were never built:
+
+- Feature 1 (yank): `y` copies as designed, but the `copied` flash was
+  superseded — feedback is a 1 s accent highlight of the yanked row
+  (`todos.yank_flash`), no banner.
+- Feature 2 (todo CLI) and feature 3 (resume recognizer / `r` / `↻`) ship
+  as designed, including the `@ path` cwd hint and the
+  hint → parked records → agent store resolution order.
+- Feature 4 (parked sessions): **not implemented.** Only the
+  `parked.json` read path exists (src/park.rs) to resolve resume cwds.
+  No `p` park key, no Parked sub-view, no `@sidebar_auto_park` options,
+  no entry cap.
+- Feature 5 (dispatch / spawn-with-prompt): **not implemented as
+  designed.** There is no send-to-pane picker and `m` was later
+  repurposed for move-to-list inside the todo list mode
+  (docs/hotkey-mnemonics.md, scheme C). Spawn-with-prompt shipped
+  through the todo-to-prompt plan instead: `p` on a todo item spawns an
+  agent whose prompt is delivered via bracketed paste after a readiness
+  poll (src/worktree/env.rs `send_prompt`), not embedded in the launch
+  command line; no `shell_single_quote` helper exists (quoting is inline
+  in `editor_command`).

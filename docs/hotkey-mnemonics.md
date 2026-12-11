@@ -6,7 +6,10 @@ which of two kinds of "move" it performs, and the letter budget under one
 focus is nearly spent. This doc catalogs every binding in force today,
 names the conventions that already work, walks through the todo-lists keys
 as a case study in how a key set degrades, and lays out candidate schemes
-for a cleanup pass.
+for a cleanup pass. Out of scope: the standalone overview-grid and
+quick-switcher popups (`src/cli/overview.rs`, `src/cli/switch.rs`) — they
+run in their own processes with their own key handling; see
+docs/state-management.md, which declares them explicitly.
 
 Nothing in the catalog itself changes a binding — it was the input for a
 follow-up decision. That decision landed: **scheme C shipped on branch
@@ -65,12 +68,15 @@ nothing. See the case study.
 
 ### 4. Vim homonyms and readline vocabulary
 
-The agent list speaks vim (`j`/`k`/`h`/`l`, `g`/`G`), and every text input
-speaks readline: `Home`/`End` or `Ctrl-a`/`Ctrl-e`, `Ctrl-←`/`Ctrl-→`
+The agent list speaks vim (`j`/`k`/`l`, `g`/`G` — no `h`; leftward motion is
+the arrow only), and the todo text inputs (add line, editor, list-name line)
+speak readline: `Home`/`End` or `Ctrl-a`/`Ctrl-e`, `Ctrl-←`/`Ctrl-→`
 word walks, `Ctrl-u` clear, `Ctrl-w` delete word, `Backspace`/`Delete`,
 with crossterm's raw-mode `Ctrl-j` = `Ctrl-j`-not-Enter subtlety documented
-at the reorder binding. These two vocabularies are consistent and should
-survive any reshuffle.
+at the reorder binding. The search line and the spawn NAME field carry
+reduced vocabularies (search: arrows, `Ctrl-u`, `Ctrl-w`; NAME: `←`/`→`
+cycle values, `Backspace` edits). The full readline set is consistent where
+it exists and should survive any reshuffle.
 
 ## Case study: the todo-lists keys
 
@@ -150,7 +156,7 @@ misfire:
 | `H` | — | hide completed | hide completed | — |
 | `Tab` | — | cycle lists | — | spawn modal: next field |
 | `u` | undo (any focus, no input open) | same | same | inputs type `u` |
-| `o` | overview grid popup (global) | same | same | — |
+| `o` | overview grid popup | — | — | — |
 
 ## Candidate schemes
 
@@ -225,9 +231,9 @@ means jump-into-pane there and list-mode-leader here without collision.
 What shipped:
 
 - `l` under Todos focus enters a transient list mode. The panel header
-  carries it as the `#` list marker — the add line's marker, promoted to the
-  header: zero width cost, and `#` is already this app's list glyph (the
-  file's section headers, the name line).
+  carries it as the `#` list marker — the list-name line's marker, promoted
+  to the header: zero width cost, and `#` is already this app's list glyph
+  (the file's section headers, the name line).
 - Inside the mode everything is lowercase and honest: `c` create list (the
   old direct binding), `r` rename (the old `R`), `m` move item (the letter
   survives — inside the mode there is no second "move" to confuse it with),
@@ -259,9 +265,10 @@ state; the appendix below is the shipped set.
 ## Appendix: full current catalog
 
 Bindings as shipped on this branch after the scheme-C cleanup (see the
-Resolution). Text-input states (add line, editor, list-name line, search,
-spawn NAME field) share the readline vocabulary noted above and are not
-repeated per row.
+Resolution). The todo text inputs (add line, editor, list-name line) share
+the readline vocabulary noted above and are not repeated per row; the
+search line and the spawn NAME field use the reduced vocabularies noted
+there and are listed where they differ.
 
 ### Global (any focus, unless a panel or popup claims the key)
 
@@ -273,7 +280,6 @@ repeated per row.
 | `t` | Manual todo panel: open / focus / close (three-state) |
 | `T` | Project todo section: open / close |
 | `c` | Compact view toggle |
-| `o` | Agent overview grid popup (detached) |
 | `u` / `Ctrl-z` | Undo last todo delete / clear (inert while an input, search, or list mode is open) |
 | `Esc` | Dismiss popup / cancel search |
 
@@ -296,6 +302,7 @@ repeated per row.
 | `f` | Flag / unflag agent |
 | `r` | Repo menu popup (filter + notices) |
 | `w` | Show / hide non-agent windows |
+| `o` | Agent overview grid popup (detached) |
 
 ### Manual todos (Todos focus)
 
@@ -358,9 +365,9 @@ click drops the mode, and `u` stays inert under it.
 | --- | --- |
 | Repo menu | `j`/`k`/arrows or `Ctrl-n`/`Ctrl-p` navigate; `Enter` confirm; `Esc` close |
 | Move-to-list picker | Same navigation; `Enter` moves; `Esc` cancels |
-| Spawn modal | Tab / Shift+Tab cycle fields; ←/→ cycle values; typing edits NAME; `Enter` confirm; `Esc` dismiss |
+| Spawn modal | Tab / Shift+Tab or ↑/↓ cycle fields; ←/→ cycle values; typing edits NAME; `Enter` confirm; `Esc` dismiss |
 | Remove confirm | `Enter`/`y` window + worktree; `c` window only; `n`/`Esc` cancel |
-| Help overlay | `j`/`k`, `PageUp`/`PageDown` scroll; `Esc` close |
+| Help overlay | `j`/`k`, `PageUp`/`PageDown` scroll; `?` / `Esc` close |
 | Search line | Printable keys edit; ↑/↓ navigate results; `Enter` close (query stays); `Esc` clear + close; `Ctrl-u` clear in place; `Ctrl-w` delete word |
 
 ### Mouse
@@ -368,5 +375,10 @@ click drops the mode, and `u` stays inert under it.
 Row clicks select and activate; todo checkbox clicks toggle, text clicks
 select, a second click on the selection opens the editor; popup rows click
 to confirm; the chyron row selects the event's pane; the toolbar's menu
-button opens the repo popup; the wheel scrolls (or moves the selection)
-per panel. No drag interactions.
+button opens the repo popup; the overview-grid button in the header opens
+the grid; a repo group's `+` opens the spawn modal; the `×` marker opens
+the remove confirm; group-header clicks fold / unfold; a window-header
+click jumps to that pane (persisting nothing); clicks on the flash banner
+are inert. The wheel scrolls offsets only — it never moves the selection
+(a deliberate B-17 fix: wheel = look around, selection stays put). No drag
+interactions.

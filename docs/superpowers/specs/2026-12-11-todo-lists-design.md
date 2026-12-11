@@ -159,3 +159,25 @@ docs/state-management.md gain the lists/Tab coverage.
 - Sharing the active list across sidebar instances (per-instance, like
   `selected` today).
 - A CLI flag to target a specific list.
+
+## Differences from implementation
+
+The file format, state shape (`TodoState`), chyron feedback, title
+rendering, and CLI behavior all shipped as designed. The key-binding
+surface changed during the build (2026-12-11, scheme C from
+docs/hotkey-mnemonics.md) and the "out of scope" items partly shipped:
+
+- `l` under Todos focus no longer opens the inline `#` name line
+  directly — it enters a transient **list mode** that owns the keyboard
+  like a popup. The name line opens with `c` inside the mode.
+- Direct `R` (rename) and panel-level `m` (move) were retired; rename is
+  `r` and move is `m` inside list mode. `TodoListInput { text, rename }`
+  exists as designed.
+- The out-of-scope list partly landed anyway: in-mode `r` rename, `d`
+  delete (not undoable), and an `e` escape hatch that opens the file
+  itself in `$EDITOR` (new tmux window; the refresh tick reloads on
+  save) all shipped. Still out of scope: per-list remembered
+  selection/scroll, sharing the active list across instances, and a
+  CLI list-targeting flag.
+- The mode also cycles lists with `j`/`k`/arrows/`Tab`/`Shift+Tab` and
+  swallows unbound keys; any click drops it.

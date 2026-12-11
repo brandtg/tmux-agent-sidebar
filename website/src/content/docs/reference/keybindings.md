@@ -28,6 +28,8 @@ description: Every shortcut in the sidebar, the worktree spawn modal, and the cl
 | `t`            | Open the TODO panel; focus it when open, close it when focused |
 | `T`            | Open / close the project TODO section (focused project's checklist file); when the focused project has no checklist file it explains instead of opening |
 | `f`            | Flag / unflag the selected agent (orange inbox-pin marker)    |
+| `n`            | Open the spawn modal for a new agent in this repo / worktree  |
+| `x`            | Remove the selected spawn-created pane (confirm dialog; tears down window, worktree, branch) |
 | `?`            | Show keyboard reference popup                                 |
 | `Esc`          | Return focus or close the popup                               |
 | `q`            | Quit the sidebar                                              |
@@ -90,13 +92,12 @@ bindable by hand too:
 `tmux-agent-sidebar switch` full-screen from a shell. Each entry renders as
 exactly one line: the status icon and content on the left — an agent row's
 agent, repo/worktree, and last prompt (with the session title standing in
-when no prompt was captured); a window row's program, args, and repo — and
-the location breadcrumb, the pane's place in tmux's hierarchy, `session ›
-window`, right-aligned in the structural gray the sidebar's window headers
-wear. The pane level is deliberately absent: once the jump lands you see
-the agent in place, and a pane index is a tmux-internal position, not an
-identity. The content truncates with an ellipsis when the row runs out of
-room. Status icons flash the same done/waiting attention colors as the
+when no prompt was captured); a window row's program and args — and
+the tmux session name right-aligned in the structural gray the sidebar's
+window headers wear. The window level is deliberately absent: once the jump
+lands you see the agent in place, and a window index is a tmux-internal
+position, not an identity. The content truncates with an ellipsis when the
+row runs out of room. Status icons flash the same done/waiting attention colors as the
 sidebar rows — the frame redraws every 200ms so a finished turn reads as
 flashing, not static. The pane list itself still refreshes once a second
 while open. Typing narrows the list: every whitespace-separated word you
@@ -121,7 +122,7 @@ The popup size is configurable with `@sidebar_switch_width` /
 | Key                 | Action                                             |
 | ------------------- | -------------------------------------------------- |
 | type                | Filter the list (case-insensitive substring over agent, repo/worktree, tmux session/window, and the displayed prompt or title) |
-| `↑` / `↓` / `Ctrl-n` / `Ctrl-p` / `Ctrl-j` / `Ctrl-k` | Move the selection |
+| `↑` / `↓` / `Tab` / `Shift+Tab` / `Ctrl-n` / `Ctrl-p` / `Ctrl-j` / `Ctrl-k` | Move the selection |
 | `←` / `→` / `Home` / `End` | Move the cursor within the query           |
 | `Enter`             | Close the popup and jump to the selected pane      |
 | `Ctrl-u` / `Ctrl-w` | Clear the query / delete the word before cursor    |
