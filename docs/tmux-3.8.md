@@ -23,7 +23,7 @@ No work needed — recorded so nobody re-investigates:
 - `show -g` decoding covers 3.8's single-quoted values, `\$`, backtick, `\t`,
   doubled backslashes, with verbatim fixtures (src/tmux/options.rs:369-439).
 - Version gating exists twice over: the conf gates 3.2-only hooks with an
-  `if-shell 'tmux -V | awk …'` probe on every load (agent-sidebar.conf:399-400),
+  `if-shell 'tmux -V | awk …'` probe on every load (agent-sidebar.conf:412-413),
   and Rust has a probe-once-remember pattern in clipboard.rs
   (`static W_SUPPORTED: OnceLock<bool>`, src/clipboard.rs:39-63, remembering
   `set-buffer -w` capability for the process lifetime). New 3.8-gated features
@@ -131,7 +131,7 @@ rough on light terminals.
 ## Batch T5 — Smaller items (opportunistic)
 
 - [ ] `capture-pane -I` includes the time each line entered history. The
-      approval-prompt worker (src/app/workers.rs:327-343) re-captures the last
+      approval-prompt worker (src/app/workers.rs:384-396) re-captures the last
       15 lines and re-matches them every tick; with timestamps it could skip
       lines it has already judged instead of re-pattern-matching.
 - [ ] `set-hook -B` monitors (format checked every second, hook fires on
@@ -144,7 +144,7 @@ rough on light terminals.
 ## Constraints
 
 - Every feature gated on tmux >= 3.8 must leave the < 3.8 behavior intact and
-  tested; the conf gate pattern (agent-sidebar.conf:399-400) is the template.
+  tested; the conf gate pattern (agent-sidebar.conf:412-413) is the template.
 - Live tmux server safety: all probes in scoped servers only (`tmux -L` or
   private-dir socket), per the HARD RULE in AGENTS.md.
 - Update this doc's progress log as batches land; move per-item findings from

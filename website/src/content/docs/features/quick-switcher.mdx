@@ -17,9 +17,17 @@ Set `@sidebar_switch_key` in `tmux.conf` (before loading the plugin) — it's op
 
 ## Reading the list
 
-Each entry renders like a sidebar row: a status icon (running entries ride the spinner pulse; a finished or waiting agent flashes the sidebar's attention colors), the agent, repo/worktree and session title, right-aligned elapsed time, and the last prompt word-wrapped underneath (capped at two detail lines). The pane list refreshes once a second while open, so an agent that starts or dies mid-query still lands in — or leaves — the list, and the selection stays pinned to its pane across refreshes.
+Each entry is exactly one line: the status icon and content on the left —
+an agent row's agent, repo/worktree, and last prompt (the session title
+standing in when no prompt was captured); a window row's program and args —
+and the tmux session name right-aligned in the muted gray. The content
+truncates with an ellipsis when the row runs out of room. Status icons flash
+the same done/waiting attention colors as the sidebar rows (running entries
+ride the spinner pulse). The pane list refreshes once a second while open,
+so an agent that starts or dies mid-query still lands in — or leaves — the
+list, and the selection stays pinned to its pane across refreshes.
 
-While the sidebar's show-windows mode is on (`w` — the live `@sidebar_show_windows`, or its landing default when unset), the sidebar's process windows join the list too: the same panes it renders as △/▲ rows appear with the same triangle vocabulary — hollow for an idle shell, solid magenta for a busy program, pulsing magenta for a task — the program name bright and its arguments muted, plus the repo context. They filter, select, and jump exactly like agent rows. The finished-task exit flash stays sidebar-only: that tracking lives in the sidebar process, where the popup child cannot see it.
+While the sidebar's show-windows mode is on (`w` — the live `@sidebar_show_windows`, or its landing default when unset), the sidebar's process windows join the list too: the same panes it renders as △/▲ rows appear with the same triangle vocabulary — hollow for an idle shell, solid magenta for a busy program, pulsing magenta for a task — the program name bright and its arguments muted. They filter, select, and jump exactly like agent rows. The finished-task exit flash stays sidebar-only: that tracking lives in the sidebar process, where the popup child cannot see it.
 
 ## Jump history
 

@@ -119,7 +119,7 @@ pub struct TodoState {
     /// `Some(edit)` while the selected item's text is being edited.
     pub editing: Option<TodoEdit>,
     /// True while the transient list-operations mode owns the keyboard
-    /// (entered with `L` under Todos focus — docs/hotkey-mnemonics.md
+    /// (entered with `l` under Todos focus — docs/hotkey-mnemonics.md
     /// scheme C). Inside it `c` / `r` / `m` / `d` create, rename, move,
     /// and delete lists, `j` / `k` / Tab cycle, and Esc leaves. Every
     /// hand-off (the name line, the move picker) clears it, as does any
