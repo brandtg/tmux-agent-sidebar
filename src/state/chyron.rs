@@ -68,17 +68,24 @@ pub enum ChyronKind {
     Waiting,
     /// The pane transitioned to `PaneStatus::Error`.
     Failed,
+    /// Sidebar-action feedback (todo mutations): a free-text message
+    /// with no pane behind it. Never consumed by pane state — it runs
+    /// out its display window, and any pane event displaces it (see
+    /// `observe_chyron_transitions`).
+    Info,
 }
 
 impl ChyronKind {
     /// One-word banner verb. Fixed strings on purpose: hook-provided
     /// `wait_reason` text is arbitrary and can be long; the list row
-    /// remains the place for detail.
+    /// remains the place for detail. Free-text messages never render
+    /// the verb (their banner is the text alone).
     pub fn verb(self) -> &'static str {
         match self {
             Self::Done => "done",
             Self::Waiting => "waiting",
             Self::Failed => "failed",
+            Self::Info => "info",
         }
     }
 
@@ -87,7 +94,7 @@ impl ChyronKind {
         match self {
             Self::Failed => 2,
             Self::Waiting => 1,
-            Self::Done => 0,
+            Self::Done | Self::Info => 0,
         }
     }
 }
@@ -228,13 +235,21 @@ impl ChyronState {
     /// error, or the pane disappeared entirely. A consumed event
     /// renders as rest (not blank) so the "last event" line stays
     /// stable; it is replaced on the next transition.
+    ///
+    /// Free-text action messages (empty `pane_id`) have no pane state
+    /// to consume them: they run out their display window and rest.
     pub fn is_consumed(&self, state: &AppState, event: &ChyronEvent) -> bool {
+        if event.pane_id.is_empty() {
+            return false;
+        }
         let Some(pane) = state.pane_by_id(&event.pane_id) else {
             return true;
         };
         match event.kind {
             ChyronKind::Done | ChyronKind::Waiting => pane.attention == PaneAttention::None,
             ChyronKind::Failed => pane.status != PaneStatus::Error,
+            // Unreachable: a message returns before the pane lookup.
+            ChyronKind::Info => false,
         }
     }
 
@@ -296,10 +311,16 @@ impl ChyronState {
         if state.search.is_active() || state.is_repo_popup_open() {
             return None;
         }
+        // Free-text action messages are the banner: no pane glyph, no
+        // verb — the message stands alone.
+        if event.pane_id.is_empty() {
+            return Some((event.label.clone(), event.kind));
+        }
         let glyph = match event.kind {
             ChyronKind::Done => state.icons.done_icon(),
             ChyronKind::Waiting => state.icons.status_icon(&PaneStatus::Waiting),
             ChyronKind::Failed => state.icons.status_icon(&PaneStatus::Error),
+            ChyronKind::Info => state.icons.done_icon(),
         };
         let label = self.label(state, event);
         Some((
@@ -389,10 +410,13 @@ impl AppState {
             } else {
                 fresh_name.to_string()
             };
-            if candidate
-                .as_ref()
-                .is_some_and(|current: &ChyronEvent| current.kind.severity() >= kind.severity())
-            {
+            // A free-text action message never blocks a pane event: the
+            // chyron's primary purpose is naming agent transitions, and
+            // a todo feedback message is 4 seconds of trivia. Among pane
+            // events the severity rule holds.
+            if candidate.as_ref().is_some_and(|current: &ChyronEvent| {
+                !current.pane_id.is_empty() && current.kind.severity() >= kind.severity()
+            }) {
                 continue;
             }
             candidate = Some(ChyronEvent {
@@ -423,6 +447,36 @@ impl AppState {
                 )
             })
             .collect()
+    }
+
+    /// Sidebar-action feedback in the chyron: the header row is chrome
+    /// (toolbar / event channel), so a message there never covers list
+    /// rows — the bottom flash banner paints over the last rendered
+    /// row, which under TODO focus is the panel's own data (the move
+    /// feedback used to hide the row the user was just working on).
+    /// Info for neutral/positive outcomes, the failed hue for errors.
+    /// A message runs out its display window like any event; any pane
+    /// event displaces it, and a later message replaces it.
+    pub fn set_chyron_info(&mut self, msg: impl Into<String>) {
+        self.set_chyron_message(ChyronKind::Info, msg);
+    }
+
+    /// The error-flavored [`Self::set_chyron_info`]: the failed hue,
+    /// same never-consumed lifetime.
+    pub fn set_chyron_error(&mut self, msg: impl Into<String>) {
+        self.set_chyron_message(ChyronKind::Failed, msg);
+    }
+
+    fn set_chyron_message(&mut self, kind: ChyronKind, msg: impl Into<String>) {
+        self.chyron.current = Some(ChyronEvent {
+            // Empty pane id marks the free-text message: `is_consumed`
+            // never consumes it, `banner` renders the label alone, and
+            // the chyron-row click finds no pane to select.
+            pane_id: String::new(),
+            kind,
+            label: msg.into(),
+            shown_at: Instant::now(),
+        });
     }
 }
 
@@ -672,6 +726,50 @@ mod tests {
                 "frame {frame}: window and phase machine disagree"
             );
         }
+    }
+
+    // ─── free-text action messages ───────────────────────────────────
+
+    #[test]
+    fn a_message_shows_its_text_and_is_never_consumed() {
+        let mut state = state_with(vec![]);
+        state.set_chyron_info("moved to Work · u to undo");
+
+        let (text, kind) = state.chyron.banner(&state).expect("the message shows");
+        assert_eq!(text, "moved to Work · u to undo", "the text stands alone");
+        assert_eq!(kind, ChyronKind::Info);
+
+        // No pane sits behind it: nothing consumes it early.
+        let event = state.chyron.current.as_ref().unwrap();
+        assert!(!state.chyron.is_consumed(&state, event));
+    }
+
+    #[test]
+    fn a_pane_event_displaces_a_message() {
+        let mut state = state_with(vec![pane("%1", PaneStatus::Idle, PaneAttention::None)]);
+        state.set_chyron_info("moved to Work · u to undo");
+
+        let old = state.chyron_baseline();
+        state.observe_chyron_transitions(
+            &old,
+            &session(vec![pane("%1", PaneStatus::Idle, PaneAttention::Done)]),
+        );
+
+        let event = state.chyron.current.as_ref().expect("the event fired");
+        assert_eq!(
+            event.pane_id, "%1",
+            "the agent transition wins over the message"
+        );
+    }
+
+    #[test]
+    fn clicking_a_message_selects_nothing() {
+        let mut state = state_with(vec![]);
+        state.set_chyron_error("no other list to move to");
+
+        // The chyron-row click resolves the event's pane; a message has
+        // none, so the click is inert rather than panicking.
+        state.handle_chyron_click();
     }
 
     // ─── transition diffing ──────────────────────────────────────────

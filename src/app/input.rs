@@ -528,6 +528,9 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
         // focus, and the two key sets are largely separate), and `#`
         // — the line's marker — is the same header the file gains.
         KeyCode::Char('l') => state.begin_todo_add_list(),
+        // Rename the active list: the same `#` line, opened prefilled
+        // with the current name; Enter commits the header text.
+        KeyCode::Char('R') => state.begin_todo_rename(),
         // Move the selected task to another list: a picker over the
         // file's other lists (j/k, Enter confirms, Esc cancels). The
         // move lands at the destination's end; `u` puts the item back.
@@ -1970,7 +1973,87 @@ mod tests {
         handle_key_event(key(KeyCode::Esc), &mut state);
         handle_key_event(key(KeyCode::Char('l')), &mut state);
         handle_key_event(key(KeyCode::Char('x')), &mut state);
-        assert_eq!(state.todos.adding_list.as_deref(), Some("x"));
+        assert_eq!(
+            state.todos.adding_list.as_ref().map(|i| i.text.as_str()),
+            Some("x")
+        );
+    }
+
+    #[test]
+    fn r_opens_the_rename_line_prefilled_and_enter_commits() {
+        let mut state = todo_fixture();
+        state.todos.lists.push(crate::todo::TodoList {
+            name: "Work".into(),
+            named: true,
+            items: Vec::new(),
+        });
+        handle_key_event(key(KeyCode::Char('t')), &mut state);
+        handle_key_event(key(KeyCode::Tab), &mut state);
+        assert_eq!(state.todos.active_name(), "Work");
+
+        handle_key_event(key(KeyCode::Char('R')), &mut state);
+        let input = state.todos.adding_list.as_ref().expect("the line opened");
+        assert!(input.rename, "R opens the rename flavor");
+        assert_eq!(input.text, "Work", "prefilled with the current name");
+        assert_eq!(state.todos.adding_cursor, 4, "the cursor sits at the end");
+
+        // Erase and type the new name.
+        for _ in 0..4 {
+            handle_key_event(key(KeyCode::Backspace), &mut state);
+        }
+        for c in "Life".chars() {
+            handle_key_event(key(KeyCode::Char(c)), &mut state);
+        }
+        handle_key_event(key(KeyCode::Enter), &mut state);
+
+        assert!(state.todos.adding_list.is_none());
+        assert_eq!(state.todos.active_name(), "Life");
+        assert!(state.todos.adding.is_none(), "a rename opens no add line");
+        assert_eq!(
+            state.todos.lists[0].items.len(),
+            2,
+            "the default list's items are untouched"
+        );
+    }
+
+    #[test]
+    fn rename_persists_and_the_default_group_gains_its_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = AppState::new("%99".into());
+        state.todos.attach(Some(tmp.path().to_path_buf()));
+        state.todos.add("a".into());
+
+        state.begin_todo_rename();
+        for _ in 0..7 {
+            state.todo_input_pop_char();
+        }
+        for c in "Life".chars() {
+            state.todo_input_push_char(c);
+        }
+        state.commit_todo_add_list();
+
+        let file = std::fs::read_to_string(tmp.path().join("todos.txt")).unwrap();
+        assert_eq!(file, "# Life\n[ ] a\n");
+        assert_eq!(state.todos.active_name(), "Life", "the view follows");
+        assert_eq!(state.todos.active, 0, "the section kept its position");
+    }
+
+    #[test]
+    fn rename_to_the_same_name_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("todos.txt"), "# Work\n[ ] w\n").unwrap();
+        let mut state = AppState::new("%99".into());
+        state.todos.attach(Some(tmp.path().to_path_buf()));
+        let stamp_before = state.todos.file_stamp;
+
+        state.begin_todo_rename();
+        state.commit_todo_add_list();
+
+        assert_eq!(state.todos.active_name(), "Work");
+        assert_eq!(
+            state.todos.file_stamp, stamp_before,
+            "a no-op rename does not touch the file"
+        );
     }
 
     #[test]
@@ -2174,10 +2257,8 @@ mod tests {
 
         handle_key_event(key(KeyCode::Char('r')), &mut state);
 
-        assert_eq!(
-            state.take_flash().map(|(_, text)| text).as_deref(),
-            Some("not a resume command")
-        );
+        let message = state.chyron.current.as_ref().expect("the refusal shows");
+        assert_eq!(message.label, "not a resume command");
         assert!(state.todos.editing.is_none(), "r must not open the editor");
     }
 
@@ -2662,8 +2743,8 @@ mod tests {
             "the delete stashes the item"
         );
         assert!(
-            state.flash.is_none(),
-            "no banner — the list is the feedback"
+            state.chyron.current.is_none(),
+            "no message — the list is the feedback"
         );
 
         handle_key_event(key(KeyCode::Char('u')), &mut state);

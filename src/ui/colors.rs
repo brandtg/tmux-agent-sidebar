@@ -249,6 +249,7 @@ impl ColorTheme {
             crate::state::ChyronKind::Done => crate::CHYRON_DONE,
             crate::state::ChyronKind::Waiting => crate::CHYRON_WAITING,
             crate::state::ChyronKind::Failed => crate::CHYRON_FAILED,
+            crate::state::ChyronKind::Info => crate::CHYRON_INFO,
         }
     }
 
@@ -446,6 +447,7 @@ mod tests {
             (crate::state::ChyronKind::Done, crate::CHYRON_DONE),
             (crate::state::ChyronKind::Waiting, crate::CHYRON_WAITING),
             (crate::state::ChyronKind::Failed, crate::CHYRON_FAILED),
+            (crate::state::ChyronKind::Info, crate::CHYRON_INFO),
         ];
         for (kind, ramp) in cases {
             // Flash and linger: ramp steps 0 and 1, never the fade.

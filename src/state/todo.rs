@@ -39,7 +39,7 @@ pub struct TodoUndo {
 /// Outcome of an undo attempt. Only [`TodosUndo::NoStash`] stays silent
 /// (`u` with an empty history is not an error); a stale-history refuse
 /// is surfaced so the key does not appear dead while the "u to undo"
-/// banner may still be on screen (audit 2026-11-25 L-inp-1).
+/// message may still be on screen (audit 2026-11-25 L-inp-1).
 pub(crate) enum TodosUndo {
     Restored,
     NoStash,
@@ -60,6 +60,17 @@ pub struct TodoEdit {
     pub input: String,
     pub cursor: usize,
     pub original_text: String,
+}
+
+/// The inline list-name line's buffer (`l` create / `R` rename). The
+/// marker rendered for both is `#` — the header the file gains either
+/// way; `rename` selects what Enter commits and prefills the text.
+#[derive(Debug, Clone)]
+pub struct TodoListInput {
+    pub text: String,
+    /// Rename the active list (opened prefilled by `R`) instead of
+    /// creating a new one after the file's last (`l`, empty buffer).
+    pub rename: bool,
 }
 
 /// Manual TODO lists state for one sidebar instance.
@@ -91,12 +102,13 @@ pub struct TodoState {
     pub visible: bool,
     /// `Some(input)` while the inline add line owns the keyboard.
     pub adding: Option<String>,
-    /// `Some(name)` while the inline new-list line owns the keyboard
-    /// (opened with `n`): the buffer for the name of a list that does
-    /// not exist yet. Mutually exclusive with `adding` and `editing` —
-    /// every open closes the others, and Enter commits through
-    /// [`TodoState::create_list`].
-    pub adding_list: Option<String>,
+    /// `Some(input)` while the inline new-list line owns the keyboard
+    /// (opened with `l` to create, `R` to rename the active list): the
+    /// buffer for a list name. Mutually exclusive with `adding` and
+    /// `editing` — every open closes the others, and Enter commits
+    /// through [`TodoState::create_list`] or [`TodoState::rename_list`]
+    /// depending on [`TodoListInput::rename`].
+    pub adding_list: Option<TodoListInput>,
     /// Cursor into the open inline input (`adding` or `adding_list`)
     /// as a char index (mirrors `TodoEdit::cursor`, covering the char
     /// it sits on when rendering). Only meaningful while either buffer
@@ -245,14 +257,15 @@ impl TodoState {
     }
 
     /// The open inline input as (`marker`, `buffer`): the item add line
-    /// (`+`) or the new-list name line (`#` — the same marker the file
-    /// gains). At most one is open; the render draws whichever this
-    /// returns with the marker as its prefix.
+    /// (`+`) or the list-name line (`#` — the same marker the file
+    /// gains, for create and rename alike). At most one is open; the
+    /// render draws whichever this returns with the marker as its
+    /// prefix.
     pub(crate) fn open_inline_input(&self) -> Option<(char, &str)> {
         if let Some(input) = &self.adding {
             Some(('+', input))
         } else if let Some(input) = &self.adding_list {
-            Some(('#', input))
+            Some(('#', &input.text))
         } else {
             None
         }
@@ -316,6 +329,63 @@ impl TodoState {
         self.undo_stack.clear();
         self.selected = 0;
         true
+    }
+
+    /// Rename the active list in place: the section keeps its position,
+    /// items, and count — only the header text changes (and an implicit
+    /// default group gains its `#` header, which also makes it survive
+    /// emptying). Renaming to the current name is a no-op. The section
+    /// count and order are untouched, so the active index stays valid —
+    /// `adopt` would re-anchor by the old name and clamp, so the write
+    /// replaces `lists` directly. A concurrent edit that moved a
+    /// different list into the active slot (the file no longer holds
+    /// the old name there) refuses and returns `false` — the same
+    /// guard-as-the-edit-commit rule.
+    pub fn rename_list(&mut self, name: String) -> bool {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return false;
+        }
+        self.ensure_active_list();
+        let active = self.active;
+        let old_name = self.lists[active].display_name().to_string();
+        if old_name == name {
+            return true;
+        }
+        match self.dir.clone() {
+            None => {
+                let list = &mut self.lists[active];
+                list.name = name;
+                list.named = true;
+                true
+            }
+            Some(dir) => {
+                let mut wrote = false;
+                match crate::todo::update_in(&dir, |lists| {
+                    if let Some(list) = lists.get_mut(active)
+                        && list.display_name() == old_name
+                    {
+                        list.name = name.clone();
+                        list.named = true;
+                        wrote = true;
+                    }
+                }) {
+                    Ok(lists) => {
+                        self.lists = lists;
+                        self.file_stamp = crate::todo::stamp_in(&dir);
+                        self.error = None;
+                        wrote
+                    }
+                    Err(err) => {
+                        let list = &mut self.lists[active];
+                        list.name = name;
+                        list.named = true;
+                        self.error = Some(format!("save failed: {err}"));
+                        true
+                    }
+                }
+            }
+        }
     }
 
     /// Make sure a list exists to mutate: a fresh (or wiped) file
@@ -1611,11 +1681,11 @@ impl AppState {
         };
         let text = item.text.clone();
         let Some(reference) = crate::park::recognize_resume(&text) else {
-            self.set_flash_error("not a resume command");
+            self.set_chyron_error("not a resume command");
             return;
         };
         let Some(session) = crate::tmux::pane_session_name(&self.tmux_pane) else {
-            self.set_flash_error("could not resolve tmux session");
+            self.set_chyron_error("could not resolve tmux session");
             return;
         };
         let agent = reference.agent.clone();
@@ -1665,16 +1735,17 @@ impl AppState {
         }
     }
 
-    /// Both resume outcomes are banner text — `resumed <agent> <id8>`
-    /// on success, the failure message otherwise — so one sink takes
-    /// them both. Used by the inline (hint) launch and by the worker
-    /// result's apply step. Also clears the in-flight latch: whatever
-    /// the outcome, the launch is over (audit 2026-11-25 M-state-2).
+    /// Both resume outcomes are chyron messages — `resumed <agent>
+    /// <id8>` on success, the failure message otherwise — so one sink
+    /// takes them both. Used by the inline (hint) launch and by the
+    /// worker result's apply step. Also clears the in-flight latch:
+    /// whatever the outcome, the launch is over (audit 2026-11-25
+    /// M-state-2).
     pub(super) fn flash_resume_result(&mut self, result: Result<String, String>) {
         self.todos.resume_in_flight = false;
         match result {
-            Ok(flash) => self.set_flash(flash),
-            Err(err) => self.set_flash_error(err),
+            Ok(flash) => self.set_chyron_info(flash),
+            Err(err) => self.set_chyron_error(err),
         }
     }
 
@@ -1702,8 +1773,8 @@ impl AppState {
     /// `m` on the selected item: open the "move to list" picker over
     /// the file's other lists. Silent no-op gates, matching the other
     /// selected-item mutations: no visible selection, nothing to move.
-    /// With a single list there is nothing to pick — the flash says so
-    /// instead of eating the key. The picker claims the keyboard, so a
+    /// With a single list there is nothing to pick — a chyron error
+    /// says so instead of eating the key. The picker claims the keyboard, so a
     /// live `/` input line closes first (the query stays applied; same
     /// rule as every popup opener).
     pub fn open_todo_move_popup(&mut self) {
@@ -1717,7 +1788,7 @@ impl AppState {
             return;
         };
         if self.todo_move_targets().is_empty() {
-            self.set_flash_error("no other list to move to");
+            self.set_chyron_error("no other list to move to");
             return;
         }
         self.finish_search();
@@ -1731,10 +1802,11 @@ impl AppState {
     }
 
     /// Enter in the move picker: send the pinned item to the end of the
-    /// highlighted list and flash the destination (with the undo hint —
-    /// the move is a removal from this list, and `u` reverses it). A
-    /// refusal (concurrent edit moved or rewrote the item) flashes the
-    /// same "changed elsewhere" error the edit commit uses.
+    /// highlighted list and announce the destination in the chyron
+    /// (with the undo hint — the move is a removal from this list, and
+    /// `u` reverses it). A refusal (concurrent edit moved or rewrote
+    /// the item) surfaces the same "changed elsewhere" error the edit
+    /// commit uses.
     pub fn confirm_todo_move_popup(&mut self) {
         let (item_index, expected_text, selected) = match &self.popup {
             PopupState::TodoMoveList {
@@ -1762,9 +1834,9 @@ impl AppState {
             target,
             self.global.todo_hide_completed,
         ) {
-            self.set_flash(format!("moved to {target_name} · u to undo"));
+            self.set_chyron_info(format!("moved to {target_name} · u to undo"));
         } else {
-            self.set_flash_error("todo: item changed elsewhere — move discarded");
+            self.set_chyron_error("todo: item changed elsewhere — move discarded");
         }
     }
 
@@ -1781,23 +1853,23 @@ impl AppState {
         if removed.is_empty() {
             return;
         }
-        self.set_flash(format!("cleared {} completed · u to undo", removed.len()));
+        self.set_chyron_info(format!("cleared {} completed · u to undo", removed.len()));
     }
 
     /// Pop the newest delete / clear-completed from the undo history and
     /// restore it. A silent no-op when the history is empty; a
-    /// changed-elsewhere refuse flashes instead of silently eating the
-    /// key while the "u to undo" banner may still be on screen (audit
-    /// 2026-11-25 L-inp-1).
+    /// changed-elsewhere refuse surfaces a chyron error instead of
+    /// silently eating the key while the "u to undo" message may still
+    /// be on screen (audit 2026-11-25 L-inp-1).
     pub fn undo_todo_last(&mut self) -> bool {
         match self.todos.undo(self.global.todo_hide_completed) {
             TodosUndo::Restored => true,
             TodosUndo::NoStash => false,
             TodosUndo::Stale => {
-                self.set_flash_error("undo cleared — the list changed elsewhere");
-                // The flash must render now: returning false deferred
-                // the redraw to the next tick, leaving the dead key
-                // looking live for up to 200ms (audit B-58).
+                self.set_chyron_error("undo cleared — the list changed elsewhere");
+                // The message must render now: returning false
+                // deferred the redraw to the next tick, leaving the
+                // dead key looking live for up to 200ms (audit B-58).
                 true
             }
         }
@@ -1853,21 +1925,53 @@ impl AppState {
         self.focus_state.focus = Focus::Todos;
         self.todos.editing = None;
         self.todos.adding = None;
-        self.todos.adding_list = Some(String::new());
         self.todos.adding_cursor = 0;
+        self.todos.adding_list = Some(TodoListInput {
+            text: String::new(),
+            rename: false,
+        });
     }
 
-    /// Enter on the new-list line: create the list (appended after the
-    /// file's last), make it active, and open a fresh add line — a new
-    /// list is made to fill it, Google Tasks style. An empty name has
-    /// nothing to create and just closes the line. The viewport resets
-    /// like a list switch (`cycle_todo_list`): a stale offset into the
-    /// old list's rows would show a misplaced window for a frame.
+    /// `R` on the panel: rename the active list inline. The `#` line
+    /// opens prefilled with the list's current name, cursor at the end;
+    /// Enter (or Esc) commits — the same insert-mode rule as the other
+    /// lines. Renaming the implicit default group gives it its `#`
+    /// header (which also makes it survive emptying).
+    pub fn begin_todo_rename(&mut self) {
+        self.set_todo_visible(true);
+        self.focus_state.focus = Focus::Todos;
+        self.todos.editing = None;
+        self.todos.adding = None;
+        let text = self.todos.active_name().to_string();
+        self.todos.adding_cursor = text.chars().count();
+        self.todos.adding_list = Some(TodoListInput { text, rename: true });
+    }
+
+    /// Enter on the list-name line: create commits the new list
+    /// (appended after the file's last, made active) and opens a fresh
+    /// add line — a new list is made to fill it, Google Tasks style.
+    /// Rename commits the new header text; it opens nothing (a rename
+    /// is a single action, not a streak). An empty name has nothing to
+    /// commit and just closes the line. Either way the viewport resets
+    /// like a list switch when the list actually changed: a stale
+    /// offset into the old rows would show a misplaced window for a
+    /// frame.
     pub fn commit_todo_add_list(&mut self) {
         let Some(input) = self.todos.adding_list.take() else {
             return;
         };
-        if !self.todos.create_list(input) {
+        if input.rename {
+            let empty = input.text.trim().is_empty();
+            let changed = !empty && self.todos.rename_list(input.text);
+            if changed {
+                self.scrolls.todos.offset = 0;
+                self.scrolls.todos.follow_selection = true;
+            } else if !empty {
+                self.set_chyron_error("todo: list changed elsewhere — rename discarded");
+            }
+            return;
+        }
+        if !self.todos.create_list(input.text) {
             return;
         }
         self.scrolls.todos.offset = 0;
@@ -1876,15 +1980,26 @@ impl AppState {
         self.todos.adding_cursor = 0;
     }
 
-    /// Esc on the new-list line: vim's insert-mode exit — a typed name
-    /// still creates the list (and stays active); an empty line just
-    /// closes. Unlike [`Self::commit_todo_add_list`] it does not open
+    /// Esc on the list-name line: vim's insert-mode exit — what was
+    /// typed commits (a new list is created and stays active; a rename
+    /// lands). Unlike [`Self::commit_todo_add_list`] it does not open
     /// the add line: Esc reads as "done".
     pub fn commit_todo_add_list_and_close(&mut self) {
         let Some(input) = self.todos.adding_list.take() else {
             return;
         };
-        if !self.todos.create_list(input) {
+        if input.rename {
+            let empty = input.text.trim().is_empty();
+            let changed = !empty && self.todos.rename_list(input.text);
+            if changed {
+                self.scrolls.todos.offset = 0;
+                self.scrolls.todos.follow_selection = true;
+            } else if !empty {
+                self.set_chyron_error("todo: list changed elsewhere — rename discarded");
+            }
+            return;
+        }
+        if !self.todos.create_list(input.text) {
             return;
         }
         self.scrolls.todos.offset = 0;
@@ -1950,7 +2065,7 @@ impl AppState {
             .todos
             .set_text(edit.index, edit.input, &edit.original_text)
         {
-            self.set_flash_error("todo: item changed elsewhere — edit discarded");
+            self.set_chyron_error("todo: item changed elsewhere — edit discarded");
         }
         self.todos.clamp_selection(self.global.todo_hide_completed);
     }
@@ -1974,7 +2089,7 @@ impl AppState {
         } else if let Some(input) = self.todos.adding.as_mut() {
             Some((input, &mut self.todos.adding_cursor))
         } else if let Some(input) = self.todos.adding_list.as_mut() {
-            Some((input, &mut self.todos.adding_cursor))
+            Some((&mut input.text, &mut self.todos.adding_cursor))
         } else {
             None
         }
@@ -2110,6 +2225,7 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::state::PopupState;
+    use crate::state::chyron::ChyronKind;
 
     fn item(text: &str, done: bool) -> TodoItem {
         TodoItem {
@@ -2364,7 +2480,7 @@ mod tests {
 
         assert_eq!(state.todos.items()[1].text, "three");
         assert!(state.todos.editing.is_none());
-        assert!(state.flash.is_some(), "the refusal is surfaced");
+        assert!(state.chyron.current.is_some(), "the refusal is surfaced");
     }
 
     #[test]
@@ -2380,7 +2496,7 @@ mod tests {
         state.commit_todo_edit();
 
         assert_eq!(state.todos.items()[1].text, "two rewritten");
-        assert!(state.flash.is_none());
+        assert!(state.chyron.current.is_none());
     }
 
     #[test]
@@ -2967,12 +3083,19 @@ mod tests {
 
         assert!(state.todos.adding.is_none(), "the add draft closes");
         assert!(state.todos.editing.is_none());
-        assert_eq!(state.todos.adding_list.as_deref(), Some(""));
+        assert_eq!(
+            state.todos.adding_list.as_ref().map(|i| i.text.as_str()),
+            Some("")
+        );
+        assert!(!state.todos.adding_list.as_ref().unwrap().rename);
 
         for c in "Work".chars() {
             state.todo_input_push_char(c);
         }
-        assert_eq!(state.todos.adding_list.as_deref(), Some("Work"));
+        assert_eq!(
+            state.todos.adding_list.as_ref().map(|i| i.text.as_str()),
+            Some("Work")
+        );
     }
 
     #[test]
@@ -3282,7 +3405,7 @@ mod tests {
             state.todos.items()[0].text == "rewritten",
             "nothing removed"
         );
-        assert!(state.flash.is_some(), "the refusal is surfaced");
+        assert!(state.chyron.current.is_some(), "the refusal is surfaced");
     }
 
     #[test]
@@ -3358,7 +3481,17 @@ mod tests {
         assert_eq!(state.todos.active_name(), "default", "the view stays put");
         assert_eq!(state.todos.items(), vec![item("b", false)]);
         assert_eq!(state.todos.lists[1].items[0].text, "a");
-        assert!(state.flash.is_some(), "the destination is flashed");
+        let message = state
+            .chyron
+            .current
+            .as_ref()
+            .expect("the move is announced");
+        assert_eq!(message.label, "moved to Work · u to undo");
+        assert_eq!(message.kind, ChyronKind::Info);
+        assert!(
+            message.pane_id.is_empty(),
+            "no pane sits behind a todo message"
+        );
     }
 
     #[test]
@@ -3368,7 +3501,9 @@ mod tests {
         state.open_todo_move_popup();
 
         assert!(matches!(state.popup, PopupState::None));
-        assert!(state.flash.is_some());
+        let message = state.chyron.current.as_ref().expect("the refusal shows");
+        assert_eq!(message.label, "no other list to move to");
+        assert_eq!(message.kind, ChyronKind::Failed);
     }
 
     #[test]
@@ -3522,8 +3657,9 @@ mod tests {
                 .map(|(i, t, _)| (*i, t.as_str())),
             Some((2, "resume claude"))
         );
-        // The row highlight replaced the banner: the yank sets no flash.
-        assert!(state.flash.is_none());
+        // The row highlight replaced the banner: the yank sets no chyron
+        // message either.
+        assert!(state.chyron.current.is_none());
     }
 
     #[test]
@@ -3567,7 +3703,7 @@ mod tests {
     fn resume_on_an_empty_list_is_a_no_op() {
         let mut state = state_with(vec![]);
         state.resume_todo_selected();
-        assert!(state.flash.is_none(), "no selection, no feedback");
+        assert!(state.chyron.current.is_none(), "no selection, no feedback");
     }
 
     #[test]
@@ -3575,10 +3711,9 @@ mod tests {
         let mut state = state_with(vec![item("Buy milk", false), item("claude --plan", false)]);
         state.todos.selected = 0;
         state.resume_todo_selected();
-        assert_eq!(
-            state.take_flash().map(|(_, text)| text).as_deref(),
-            Some("not a resume command")
-        );
+        let message = state.chyron.current.as_ref().expect("the refusal shows");
+        assert_eq!(message.label, "not a resume command");
+        state.chyron.current = None;
         assert_eq!(
             state.todos.items()[0].text,
             "Buy milk",
@@ -3588,10 +3723,8 @@ mod tests {
         // A wrong id is a non-recognition too — no half-matches.
         state.todos.selected = 1;
         state.resume_todo_selected();
-        assert_eq!(
-            state.take_flash().map(|(_, text)| text).as_deref(),
-            Some("not a resume command")
-        );
+        let message = state.chyron.current.as_ref().expect("the refusal shows");
+        assert_eq!(message.label, "not a resume command");
     }
 
     #[test]
@@ -3604,7 +3737,7 @@ mod tests {
             false,
         )]);
         state.resume_todo_selected();
-        assert!(state.flash.is_some());
+        assert!(state.chyron.current.is_some());
         assert_eq!(
             state.todos.items()[0].text,
             "claude --resume f4ac0121-58e7-4d9c-a5c6-e0db65c6c49e"
@@ -3613,20 +3746,20 @@ mod tests {
     }
 
     #[test]
-    fn a_resume_result_lands_in_the_flash_banner() {
+    fn a_resume_result_lands_in_the_chyron() {
         let mut state = state_with(vec![item("x", false)]);
         state.apply_popup_op_result(super::PopupOpResult::Resume(Ok(
             "resumed claude f4ac0121".into()
         )));
-        assert_eq!(
-            state.take_flash().map(|(_, text)| text).as_deref(),
-            Some("resumed claude f4ac0121")
-        );
+        let message = state.chyron.current.as_ref().expect("the result shows");
+        assert_eq!(message.label, "resumed claude f4ac0121");
 
         state.apply_popup_op_result(super::PopupOpResult::Resume(Err(
             "no cwd for f4ac0121 — append \"@ /path\" or park the pane".into(),
         )));
-        assert!(state.take_flash().unwrap().1.contains("no cwd"));
+        let message = state.chyron.current.as_ref().expect("the failure shows");
+        assert!(message.label.contains("no cwd"));
+        assert_eq!(message.kind, ChyronKind::Failed);
     }
 
     #[test]
@@ -3651,10 +3784,8 @@ mod tests {
             "resumed claude f4ac0121".into(),
         )));
         assert!(state.is_spawn_input_open());
-        assert_eq!(
-            state.flash.as_ref().unwrap().text,
-            "resumed claude f4ac0121"
-        );
+        let message = state.chyron.current.as_ref().expect("the result shows");
+        assert_eq!(message.label, "resumed claude f4ac0121");
     }
 
     #[test]
@@ -3678,7 +3809,7 @@ mod tests {
             state.todos.resume_in_flight,
             "the guard must not clear the latch early"
         );
-        assert!(state.flash.is_none(), "the press stays silent");
+        assert!(state.chyron.current.is_none(), "the press stays silent");
         assert!(
             _rx.try_recv().is_err(),
             "no second operation may be dispatched"
@@ -3694,18 +3825,18 @@ mod tests {
             "resumed claude f4ac0121".into()
         )));
         assert!(!state.todos.resume_in_flight, "success releases the latch");
-        let (kind, text) = state.take_flash().expect("success is announced");
-        assert_eq!(kind, crate::state::FlashKind::Info);
-        assert_eq!(text, "resumed claude f4ac0121");
+        let message = state.chyron.current.as_ref().expect("success is announced");
+        assert_eq!(message.kind, ChyronKind::Info);
+        assert_eq!(message.label, "resumed claude f4ac0121");
 
         state.todos.resume_in_flight = true;
         state.apply_popup_op_result(super::PopupOpResult::Resume(Err(
             "no cwd for f4ac0121".into()
         )));
         assert!(!state.todos.resume_in_flight, "failure releases the latch");
-        let (kind, text) = state.take_flash().expect("failure is announced");
-        assert_eq!(kind, crate::state::FlashKind::Error);
-        assert_eq!(text, "no cwd for f4ac0121");
+        let message = state.chyron.current.as_ref().expect("failure is announced");
+        assert_eq!(message.kind, ChyronKind::Failed);
+        assert_eq!(message.label, "no cwd for f4ac0121");
     }
 
     #[test]
@@ -3722,7 +3853,7 @@ mod tests {
         state.resume_todo_selected();
         assert!(!state.todos.resume_in_flight);
         assert!(
-            state.flash.is_some(),
+            state.chyron.current.is_some(),
             "the failure that blocked the launch is announced"
         );
     }
@@ -3788,7 +3919,7 @@ mod tests {
         let mut state = state_with(vec![]);
         state.spawn_todo_selected();
         assert!(matches!(state.popup, PopupState::None));
-        assert!(state.flash.is_none(), "no selection, no feedback");
+        assert!(state.chyron.current.is_none(), "no selection, no feedback");
     }
 
     #[test]
@@ -3958,7 +4089,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_sets_no_flash_banner() {
+    fn delete_sets_no_feedback_message() {
         let mut state = state_with(vec![item("old", false), item("keep", false)]);
         state.todos.selected = 0;
 
@@ -3966,8 +4097,8 @@ mod tests {
 
         assert_eq!(state.todos.items().len(), 1);
         assert!(
-            state.flash.is_none(),
-            "the list changing is the feedback; no banner"
+            state.chyron.current.is_none(),
+            "the list changing is the feedback; no message"
         );
         assert!(
             !state.todos.undo_stack.is_empty(),
@@ -3975,28 +4106,33 @@ mod tests {
         );
     }
     #[test]
-    fn clear_completed_flashes_the_undo_banner() {
+    fn clear_completed_announces_the_undo_hint_in_the_chyron() {
         let mut state = state_with(vec![item("a", true), item("b", true), item("c", false)]);
 
         state.clear_completed_todos();
 
-        assert_eq!(
-            state.flash.as_ref().map(|f| f.text.as_str()),
-            Some("cleared 2 completed · u to undo")
-        );
+        let message = state.chyron.current.as_ref().expect("the hint shows");
+        assert_eq!(message.label, "cleared 2 completed · u to undo");
+        assert_eq!(message.kind, ChyronKind::Info);
     }
 
     #[test]
-    fn a_changeless_delete_or_clear_stashes_and_flashes_nothing() {
+    fn a_changeless_delete_or_clear_stashes_and_announces_nothing() {
         let mut state = state_with(Vec::new());
         state.delete_todo_selected();
         assert!(state.todos.undo_stack.is_empty());
-        assert!(state.flash.is_none(), "an empty-list delete is a no-op");
+        assert!(
+            state.chyron.current.is_none(),
+            "an empty-list delete is a no-op"
+        );
 
         state.todos.set_items(vec![item("open", false)]);
         state.clear_completed_todos();
         assert!(state.todos.undo_stack.is_empty());
-        assert!(state.flash.is_none(), "a no-completed clear is a no-op");
+        assert!(
+            state.chyron.current.is_none(),
+            "a no-completed clear is a no-op"
+        );
     }
 
     #[test]

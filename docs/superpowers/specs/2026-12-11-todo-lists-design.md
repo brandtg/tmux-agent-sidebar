@@ -83,6 +83,37 @@ hand-editable plain-text file.
   open" (undo arm, click focus changes) now consults
   `TodoState::input_open()`.
 
+## List rename (`R`, added after the move picker)
+
+- `R` opens the same `#` line prefilled with the active list's name,
+  cursor at the end; Enter (or Esc) commits through
+  `TodoState::rename_list`. A rename keeps the section's position,
+  items, and count — the write replaces `lists` directly (`adopt`
+  would re-anchor by the old name and clamp). The buffer is
+  `TodoListInput { text, rename }`; `rename` selects what Enter
+  commits.
+- Renaming the implicit default group gives it its `#` header, which
+  also makes it survive emptying. Renaming to the current name is a
+  no-op write. A concurrent edit that moved a different list into the
+  active slot (the old name no longer there) refuses with a chyron
+  error, like the edit commit.
+
+## Feedback channel (todo actions use the chyron)
+
+- Todo-scoped feedback (move confirm/refusal, clear-completed hint,
+  undo-stale, edit refusal, resume results) surfaces as free-text
+  chyron messages in the header row — `ChyronKind::Info` (accent
+  ramp) or the failed hue for errors. The bottom flash banner paints
+  the sidebar's last row, which under TODO focus is the panel's own
+  data; the chyron's row is chrome.
+- `ChyronEvent` with an empty `pane_id` is the message marker:
+  `is_consumed` never consumes it (no pane state behind it),
+  `banner` renders the label alone (no glyph, no verb), and the
+  chyron-row click finds no pane. `observe_chyron_transitions` always
+  lets a pane event displace a message — agent transitions stay the
+  chyron's primary purpose. The bottom banner remains for
+  spawn/remove feedback, which fires from the agents-panel context.
+
 ## Cross-list move (`m`, added after list creation)
 
 - `m` on a selected item opens a picker anchored just above the item

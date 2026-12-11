@@ -55,6 +55,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("Enter (editing)", "Save, then next task"),
             ("a", "New task (insert mode)"),
             ("l", "New list (name it, Enter)"),
+            ("R", "Rename the current list"),
             ("Space", "Complete / uncomplete"),
             ("y", "Copy the selected task"),
             ("r", "Launch resume command"),
@@ -291,6 +292,8 @@ mod tests {
         │ a                  New task (insert mode)│
         │ l                  New list (name it,    │
         │                    Enter)                │
+        │ R                  Rename the current    │
+        │                    list                  │
         │ Space              Complete / uncomplete │
         │ y                  Copy the selected task│
         │ r                  Launch resume command │
@@ -311,8 +314,6 @@ mod tests {
         │ Esc                Save / back to list   │
         │                                          │
         │ global                                   │
-        │ t                  Open / close TODO     │
-        │                    panel                 │
         ╰──────────────────────────────────────────╯
         ");
     }

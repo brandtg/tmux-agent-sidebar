@@ -67,4 +67,7 @@ pub const SPINNER_FRAME_PERIOD: usize = lcm(
 pub const CHYRON_DONE: &[u8] = &[157, 114, 78, 71, 65, 59];
 pub const CHYRON_WAITING: &[u8] = &[215, 179, 143, 137, 130, 124];
 pub const CHYRON_FAILED: &[u8] = &[210, 167, 131, 95, 88, 80];
+/// Free-text action messages: the sidebar's accent hue (153), walking
+/// the same six-step shape the event ramps use.
+pub const CHYRON_INFO: &[u8] = &[153, 117, 81, 74, 67, 60];
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
