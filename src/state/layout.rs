@@ -720,6 +720,7 @@ impl AppState {
             // Ctrl-z while its keys went elsewhere (audit B-38).
             self.todos.editing = None;
             self.todos.adding = None;
+            self.todos.adding_list = None;
             self.global.selected_pane_row = row_index;
             self.selection_moved_by_user();
             self.focus_state.focus = Focus::Panes;
@@ -809,6 +810,39 @@ impl AppState {
                 return;
             }
             self.close_help_popup();
+            return;
+        }
+        if self.is_todo_move_popup_open() {
+            if let Some(area) = self.todo_move_popup_area()
+                && point_in_rect(row, col, area)
+            {
+                // Rows below the top border are list rows (scroll +
+                // inner row); when the list overflows the window, the
+                // renderer reserves the last row for the scroll
+                // indicator and that row is not a list row — the same
+                // mapping the repo popup's click handler mirrors. A
+                // click on a list row selects and confirms.
+                if row > area.y {
+                    let names = self.todo_move_targets().len();
+                    let inner_row = (row - area.y - 1) as usize;
+                    let visible_rows = (area.height as usize).saturating_sub(2);
+                    let overflowing = names > visible_rows;
+                    let list_rows = if overflowing && visible_rows > 1 {
+                        visible_rows - 1
+                    } else {
+                        visible_rows
+                    };
+                    if inner_row < list_rows {
+                        let absolute = self.todo_move_popup_scroll() + inner_row;
+                        if absolute < names {
+                            self.set_todo_move_popup_selected(absolute);
+                            self.confirm_todo_move_popup();
+                        }
+                    }
+                }
+                return;
+            }
+            self.close_todo_move_popup();
             return;
         }
         if self.is_spawn_input_open() {
@@ -976,16 +1010,16 @@ impl AppState {
             {
                 // Insert mode already owns the line: a click inside it
                 // must not reset the buffer.
-                if self.todos.editing.is_none() && self.todos.adding.is_none() {
+                if !self.todos.input_open() {
                     self.begin_todo_add();
                 }
                 return;
             }
             // An edit owns the keyboard; clicks elsewhere in the panel
             // must not toggle a different item underneath it. The add
-            // draft is the same: `begin_todo_edit` would silently
-            // discard it (audit B-38).
-            if self.todos.editing.is_some() || self.todos.adding.is_some() {
+            // draft and the new-list name line are the same: a click
+            // would silently discard them (audit B-38).
+            if self.todos.input_open() {
                 return;
             }
             if let Some(target) = self
@@ -1026,7 +1060,7 @@ impl AppState {
             // An open add draft or edit in the manual panel owns the
             // keyboard: a click must not silently discard it (audit
             // B-38, same rule as clicks inside the manual panel).
-            if self.todos.editing.is_some() || self.todos.adding.is_some() {
+            if self.todos.input_open() {
                 return;
             }
             if let Some(target) = self
@@ -1063,7 +1097,7 @@ impl AppState {
             // focus like the header paths do — unless the TODO edit /
             // add line owns the keyboard, which a click must not
             // silently abandon (same guard as the group-header path).
-            if self.todos.editing.is_none() && self.todos.adding.is_none() {
+            if !self.todos.input_open() {
                 self.focus_state.focus = Focus::Panes;
             }
             // A click is a selection move: the render's auto-scroll
@@ -1372,10 +1406,10 @@ mod tests {
         let mut state = two_group_state();
         state.layout.toolbar_row = 0;
         state.layout.line_to_row = vec![Some(0), Some(1)];
-        state.todos.items = vec![TodoItem {
+        state.todos.set_items(vec![TodoItem {
             text: "task".into(),
             done: false,
-        }];
+        }]);
         state.todos.selected = 0;
         state.begin_todo_edit();
         state.focus_state.focus = Focus::Todos;
@@ -1397,10 +1431,10 @@ mod tests {
             label: "backend".into(),
             shown_at: std::time::Instant::now(),
         });
-        state.todos.items = vec![TodoItem {
+        state.todos.set_items(vec![TodoItem {
             text: "task".into(),
             done: false,
-        }];
+        }]);
         state.todos.selected = 0;
         state.begin_todo_edit();
 
@@ -1422,10 +1456,10 @@ mod tests {
         // Audit B-38: clicking a selected TODO while an add draft was
         // open ran begin_todo_edit, silently discarding the draft.
         let mut state = two_group_state();
-        state.todos.items = vec![TodoItem {
+        state.todos.set_items(vec![TodoItem {
             text: "task".into(),
             done: false,
-        }];
+        }]);
         state.todos.visible = true;
         state.layout.todo_area = Rect::new(0, 5, 40, 3);
         state.begin_todo_add();
@@ -1508,7 +1542,7 @@ mod tests {
     /// rect.
     fn todo_click_state() -> AppState {
         let mut state = AppState::new("%99".into());
-        state.todos.items = vec![
+        state.todos.set_items(vec![
             TodoItem {
                 text: "Buy milk".into(),
                 done: false,
@@ -1517,7 +1551,7 @@ mod tests {
                 text: "Write the report".into(),
                 done: false,
             },
-        ];
+        ]);
         state.todos.visible = true;
         state.layout.todo_area = Rect::new(0, 2, 30, 4);
         state.layout.todo_row_targets = vec![
@@ -1541,7 +1575,7 @@ mod tests {
 
         state.handle_mouse_click(2, 1); // the marker column of item 0
 
-        assert!(state.todos.items[0].done, "the checkbox click toggles");
+        assert!(state.todos.items()[0].done, "the checkbox click toggles");
         assert_eq!(state.focus_state.focus, Focus::Todos);
         assert!(
             state.todos.editing.is_none(),
@@ -1562,7 +1596,7 @@ mod tests {
 
         assert_eq!(state.todos.selected, 1);
         assert_eq!(state.focus_state.focus, Focus::Todos);
-        assert!(!state.todos.items[1].done, "a text click must not toggle");
+        assert!(!state.todos.items()[1].done, "a text click must not toggle");
         assert!(
             state.todos.editing.is_none(),
             "the first click only selects"
@@ -1592,12 +1626,12 @@ mod tests {
     fn todo_checkbox_click_unchecks_a_done_item() {
         let mut state = todo_click_state();
         state.global.todo_hide_completed = false; // section expanded
-        state.todos.items[0].done = true;
+        state.todos.lists[0].items[0].done = true;
 
         state.handle_mouse_click(2, 3);
 
         assert!(
-            !state.todos.items[0].done,
+            !state.todos.items()[0].done,
             "the done block toggles from the mouse"
         );
         assert_eq!(
@@ -1610,7 +1644,7 @@ mod tests {
     fn todo_second_text_click_on_a_done_item_does_not_edit() {
         let mut state = todo_click_state();
         state.global.todo_hide_completed = false; // done block clickable
-        state.todos.items[0].done = true;
+        state.todos.lists[0].items[0].done = true;
         state.todos.selected = 1;
 
         state.handle_mouse_click(2, 5); // select the done item's text
@@ -1763,10 +1797,10 @@ mod tests {
             "the open edit must stay"
         );
         assert!(
-            !state.todos.items[0].done,
+            !state.todos.items()[0].done,
             "nothing toggles underneath the edit"
         );
-        assert!(!state.todos.items[1].done);
+        assert!(!state.todos.items()[1].done);
     }
 
     #[test]

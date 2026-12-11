@@ -54,6 +54,8 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("Enter / e / F2", "Edit the selected task"),
             ("Enter (editing)", "Save, then next task"),
             ("a", "New task (insert mode)"),
+            ("l", "New list (name it, Enter)"),
+            ("R", "Rename the current list"),
             ("Space", "Complete / uncomplete"),
             ("y", "Copy the selected task"),
             ("r", "Launch resume command"),
@@ -61,8 +63,10 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl-↓ / Ctrl-j", "Move task down"),
             ("Ctrl-↑ / Ctrl-k", "Move task up"),
             ("d / x", "Delete the selected task"),
+            ("m", "Move the task to another list"),
             ("D", "Clear completed"),
             ("u / Ctrl-z", "Undo delete/clear"),
+            ("Tab / Shift+Tab", "Next / previous list"),
             ("H", "Show / hide completed"),
             ("w", "Wrap / truncate task text"),
             ("Esc", "Save / back to list"),
@@ -286,6 +290,10 @@ mod tests {
         │ Enter / e / F2     Edit the selected task│
         │ Enter (editing)    Save, then next task  │
         │ a                  New task (insert mode)│
+        │ l                  New list (name it,    │
+        │                    Enter)                │
+        │ R                  Rename the current    │
+        │                    list                  │
         │ Space              Complete / uncomplete │
         │ y                  Copy the selected task│
         │ r                  Launch resume command │
@@ -295,21 +303,17 @@ mod tests {
         │ Ctrl-↑ / Ctrl-k    Move task up          │
         │ d / x              Delete the selected   │
         │                    task                  │
+        │ m                  Move the task to      │
+        │                    another list          │
         │ D                  Clear completed       │
         │ u / Ctrl-z         Undo delete/clear     │
+        │ Tab / Shift+Tab    Next / previous list  │
         │ H                  Show / hide completed │
         │ w                  Wrap / truncate task  │
         │                    text                  │
         │ Esc                Save / back to list   │
         │                                          │
         │ global                                   │
-        │ t                  Open / close TODO     │
-        │                    panel                 │
-        │ T                  Open / close project  │
-        │                    TODO section          │
-        │ c                  Toggle compact view   │
-        │ w                  List non-agent panes  │
-        │ ?                  Toggle this help      │
         ╰──────────────────────────────────────────╯
         ");
     }

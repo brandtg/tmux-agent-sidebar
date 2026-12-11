@@ -1051,16 +1051,20 @@ fn snapshot_manual_and_project_todos_stack_with_divider() {
     use tmux_agent_sidebar::project_todo::ProjectTodoItem;
     use tmux_agent_sidebar::todo::TodoItem;
     state.todos.visible = true;
-    state.todos.items = vec![
-        TodoItem {
-            text: "buy milk".into(),
-            done: false,
-        },
-        TodoItem {
-            text: "shipped".into(),
-            done: true,
-        },
-    ];
+    state.todos.lists = vec![tmux_agent_sidebar::todo::TodoList {
+        name: tmux_agent_sidebar::todo::DEFAULT_LIST_NAME.into(),
+        named: false,
+        items: vec![
+            TodoItem {
+                text: "buy milk".into(),
+                done: false,
+            },
+            TodoItem {
+                text: "shipped".into(),
+                done: true,
+            },
+        ],
+    }];
     state.global.project_todos_visible = true;
     state.project_todos.visible = true;
     state.project_todos.path = Some(std::path::PathBuf::from("/home/user/project/todos.md"));
@@ -1087,7 +1091,7 @@ fn snapshot_manual_and_project_todos_stack_with_divider() {
     ─ □ todos.md · 1/2──────────
     [ ] wire exporter
     [✓] done item
-    ─ □ todos · 1/2─────────────
+    ─ □ todos · default · 1/2───
     [ ] buy milk
     [✓] shipped
     ");

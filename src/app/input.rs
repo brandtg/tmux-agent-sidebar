@@ -130,21 +130,32 @@ pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
         }
         return true;
     }
+    if state.is_todo_move_popup_open() {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => state.close_todo_move_popup(),
+            KeyCode::Char('j') | KeyCode::Down => todo_move_popup_nav_down(state),
+            KeyCode::Char('n') if ctrl => todo_move_popup_nav_down(state),
+            KeyCode::Char('k') | KeyCode::Up => todo_move_popup_nav_up(state),
+            KeyCode::Char('p') if ctrl => todo_move_popup_nav_up(state),
+            KeyCode::Enter => state.confirm_todo_move_popup(),
+            _ => return false,
+        }
+        return true;
+    }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
     // Undo: a plain `u` (Google's ⌘Z, terminal-flavored) pops the newest
     // delete / clear-completed from the TODO undo history, from any focus
-    // that is not a text input. The TODO add/edit line and the search
-    // line type `u` / `z` into their buffers instead (they own the
-    // keyboard while open), and the popups above own theirs. With an
-    // empty history the arm is inert — `u` is not bound anywhere else,
-    // so this is a transient claim, not a global rebinding.
+    // that is not a text input. The TODO add line, the new-list name
+    // line, and the search line type `u` / `z` into their buffers instead
+    // (they own the keyboard while open), and the popups above own
+    // theirs. With an empty history the arm is inert — `u` is not bound
+    // anywhere else, so this is a transient claim, not a global rebinding.
     let undo_key = (key.code == KeyCode::Char('u') && key.modifiers == KeyModifiers::NONE)
         || (key.code == KeyCode::Char('z') && ctrl);
     if undo_key {
-        let input_open = state.todos.adding.is_some()
-            || state.todos.editing.is_some()
-            || state.search.is_active();
+        let input_open = state.todos.input_open() || state.search.is_active();
         if !input_open && state.undo_todo_last() {
             return true;
         }
@@ -153,10 +164,11 @@ pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
     // The TODO panel owns its keys while it has focus: j/k navigate items,
     // Ctrl-↑/↓ (and Ctrl-j/Ctrl-k) reorder the selected item within the
     // open block, Enter edits the selected task, Space toggles its
-    // checkbox, a adds, x/d delete, D clears completed, H flips
-    // hide-completed, and w flips text wrap. Global keys it does not
-    // claim (q, c, ?, /) still work. The add line, when open, owns
-    // printable keys; an open edit owns them on the item's own rows.
+    // checkbox, a adds, l names a new list, x/d delete, D clears
+    // completed, H flips hide-completed, and w flips text wrap. Global
+    // keys it does not claim (q, c, ?, /) still work. The add line, when
+    // open, owns printable keys; an open edit owns them on the item's own
+    // rows.
     if state.focus_state.focus == Focus::Todos {
         return handle_todo_key(key, state);
     }
@@ -435,6 +447,35 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
         return true;
     }
 
+    if state.todos.adding_list.is_some() {
+        match key.code {
+            KeyCode::Esc => state.todo_escape(),
+            // Commits the list and opens a fresh add line — a new list
+            // is made to fill it. An empty name just closes the line
+            // (see `commit_todo_add_list`).
+            KeyCode::Enter => state.commit_todo_add_list(),
+            // A plain pop: there is no previous task to fall back onto
+            // the way the add line's Backspace does — the list does not
+            // exist yet.
+            KeyCode::Backspace => state.todo_input_pop_char(),
+            // Same editing vocabulary as the add line above.
+            KeyCode::Home => state.todo_input_cursor_home(),
+            KeyCode::Char('a') if ctrl => state.todo_input_cursor_home(),
+            KeyCode::End => state.todo_input_cursor_end(),
+            KeyCode::Char('e') if ctrl => state.todo_input_cursor_end(),
+            KeyCode::Left if ctrl => state.todo_input_cursor_word_left(),
+            KeyCode::Right if ctrl => state.todo_input_cursor_word_right(),
+            KeyCode::Left => state.todo_input_cursor_move(-1),
+            KeyCode::Right => state.todo_input_cursor_move(1),
+            KeyCode::Delete => state.todo_input_delete_char(),
+            KeyCode::Char('u') if ctrl => state.todo_input_clear(),
+            KeyCode::Char('w') if ctrl => state.todo_input_pop_word(),
+            KeyCode::Char(c) if !ctrl => state.todo_input_push_char(c),
+            _ => return false,
+        }
+        return true;
+    }
+
     match key.code {
         KeyCode::Esc => state.todo_escape(),
         KeyCode::Char('t') => state.toggle_todo_panel(),
@@ -482,6 +523,18 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
         // stays inert, and the editor opens with the cursor at the end.
         KeyCode::F(2) => state.begin_todo_edit(),
         KeyCode::Char('a') => state.begin_todo_add(),
+        // New list: name it inline, Enter commits. `l` is free under
+        // Todos focus (the agent list's vim-right lives under Panes
+        // focus, and the two key sets are largely separate), and `#`
+        // — the line's marker — is the same header the file gains.
+        KeyCode::Char('l') => state.begin_todo_add_list(),
+        // Rename the active list: the same `#` line, opened prefilled
+        // with the current name; Enter commits the header text.
+        KeyCode::Char('R') => state.begin_todo_rename(),
+        // Move the selected task to another list: a picker over the
+        // file's other lists (j/k, Enter confirms, Esc cancels). The
+        // move lands at the destination's end; `u` puts the item back.
+        KeyCode::Char('m') => state.open_todo_move_popup(),
         // Yank: the selected item's text (checkbox stripped) to the
         // clipboard; a sink taking it lights the row's text in the
         // accent for a beat — no banner, which used to cover the
@@ -505,6 +558,16 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
         KeyCode::Char('x') | KeyCode::Char('d') => state.delete_todo_selected(),
         KeyCode::Char('D') => state.clear_completed_todos(),
         KeyCode::Char('H') => state.toggle_todo_hide_completed(),
+        // Cycle lists, Google-Tasks style: Tab forward, Shift+Tab back
+        // (crossterm normalizes Shift+Tab to BackTab on every backend
+        // this ships with). Inert with a single list — the pre-lists
+        // panel treated Tab as an unbound key.
+        KeyCode::Tab => {
+            state.cycle_todo_list(1);
+        }
+        KeyCode::BackTab => {
+            state.cycle_todo_list(-1);
+        }
         // `w` is the wrap toggle while a TODO panel owns the keyboard:
         // one-line truncated rows instead of word-wrapped ones. The
         // global show-windows toggle stays on the agent list's `w`.
@@ -642,6 +705,21 @@ fn repo_popup_nav_up(state: &mut AppState) {
     let current = state.repo_popup_selected();
     if current > 0 {
         state.set_repo_popup_selected(current - 1);
+    }
+}
+
+fn todo_move_popup_nav_down(state: &mut AppState) {
+    let count = state.todo_move_targets().len();
+    let current = state.todo_move_popup_selected();
+    if current + 1 < count {
+        state.set_todo_move_popup_selected(current + 1);
+    }
+}
+
+fn todo_move_popup_nav_up(state: &mut AppState) {
+    let current = state.todo_move_popup_selected();
+    if current > 0 {
+        state.set_todo_move_popup_selected(current - 1);
     }
 }
 
@@ -784,7 +862,12 @@ mod tests {
     }
 
     fn todo_texts(state: &AppState) -> Vec<&str> {
-        state.todos.items.iter().map(|i| i.text.as_str()).collect()
+        state
+            .todos
+            .items()
+            .iter()
+            .map(|i| i.text.as_str())
+            .collect()
     }
 
     #[test]
@@ -792,7 +875,7 @@ mod tests {
         let mut state = state_with_three_panes();
         state.global.selected_pane_row = 2;
         state.todos.visible = true;
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
 
         handle_key_event(key(KeyCode::Char('j')), &mut state);
 
@@ -854,7 +937,7 @@ mod tests {
         // with both visible, the walk enters the top of the stack.
         let mut state = state_with_project_section();
         state.todos.visible = true;
-        state.todos.items = todo_items(&["a"]);
+        state.todos.set_items(todo_items(&["a"]));
         state.global.selected_pane_row = 2;
 
         handle_key_event(key(KeyCode::Char('j')), &mut state);
@@ -867,7 +950,7 @@ mod tests {
     fn j_at_bottom_of_project_section_walks_into_the_manual_panel_below() {
         let mut state = state_with_project_section();
         state.todos.visible = true;
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         state.focus_state.focus = Focus::ProjectTodos;
         state.project_todos.selected = 2; // the last item
 
@@ -888,7 +971,7 @@ mod tests {
     fn j_at_bottom_of_manual_panel_stays_the_bottom_of_the_stack() {
         let mut state = state_with_project_section();
         state.todos.visible = true;
-        state.todos.items = todo_items(&["a"]);
+        state.todos.set_items(todo_items(&["a"]));
         state.focus_state.focus = Focus::Todos;
         state.todos.selected = 0;
 
@@ -901,7 +984,7 @@ mod tests {
     fn k_at_top_of_project_section_walks_up_onto_the_agents() {
         let mut state = state_with_project_section();
         state.todos.visible = true; // even open, it cannot steal this walk
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         state.focus_state.focus = Focus::ProjectTodos;
         state.project_todos.selected = 0;
 
@@ -918,7 +1001,7 @@ mod tests {
     fn k_at_top_of_manual_panel_walks_up_into_the_project_section() {
         let mut state = state_with_project_section();
         state.todos.visible = true;
-        state.todos.items = todo_items(&["a"]);
+        state.todos.set_items(todo_items(&["a"]));
         state.focus_state.focus = Focus::Todos;
         state.todos.selected = 0;
         state.project_todos.selected = 0;
@@ -1011,7 +1094,7 @@ mod tests {
         let _tmux_down = crate::tmux::test_fail_tmux::install();
         let mut state = state_with_three_panes();
         state.todos.visible = true;
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         state.focus_state.focus = Focus::Todos;
         assert!(state.global.todo_wrap, "wrap is the default");
 
@@ -1051,7 +1134,7 @@ mod tests {
         let mut state = state_with_three_panes();
         state.global.selected_pane_row = 0; // stale position from earlier
         state.todos.visible = true;
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         state.todos.selected = 0;
         state.focus_state.focus = Focus::Todos;
 
@@ -1065,7 +1148,7 @@ mod tests {
     fn k_on_a_middle_todo_still_moves_between_todos() {
         let mut state = state_with_three_panes();
         state.todos.visible = true;
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         state.todos.selected = 1;
         state.focus_state.focus = Focus::Todos;
 
@@ -1082,7 +1165,7 @@ mod tests {
         // through the todos into the agents, ending where it began.
         let mut state = state_with_three_panes();
         state.todos.visible = true;
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
 
         for _ in 0..4 {
             handle_key_event(key(KeyCode::Char('j')), &mut state);
@@ -1339,10 +1422,10 @@ mod tests {
         // list to walk; off a fully-folded (empty) list it must keep the
         // focus, or the fold keys go dead one keypress later.
         let mut state = state_with_search_groups();
-        state.todos.items = vec![crate::todo::TodoItem {
+        state.todos.set_items(vec![crate::todo::TodoItem {
             text: "Buy milk".into(),
             done: false,
-        }];
+        }]);
         state.todos.visible = true;
 
         handle_key_event(key(KeyCode::Char('Z')), &mut state);
@@ -1825,7 +1908,7 @@ mod tests {
 
     fn todo_fixture() -> AppState {
         let mut state = state_with_three_panes();
-        state.todos.items = vec![
+        state.todos.set_items(vec![
             crate::todo::TodoItem {
                 text: "a".into(),
                 done: false,
@@ -1834,8 +1917,213 @@ mod tests {
                 text: "b".into(),
                 done: false,
             },
-        ];
+        ]);
         state
+    }
+
+    #[test]
+    fn tab_cycles_todo_lists_and_backtab_cycles_back() {
+        let mut state = todo_fixture();
+        state.todos.lists.push(crate::todo::TodoList {
+            name: "Work".into(),
+            named: true,
+            items: todo_items(&["w"]),
+        });
+        handle_key_event(key(KeyCode::Char('t')), &mut state);
+        assert_eq!(state.todos.active, 0);
+
+        handle_key_event(key(KeyCode::Tab), &mut state);
+        assert_eq!(state.todos.active, 1);
+        assert_eq!(state.todos.active_name(), "Work");
+
+        handle_key_event(key(KeyCode::BackTab), &mut state);
+        assert_eq!(state.todos.active, 0);
+        assert_eq!(state.todos.active_name(), "default");
+
+        // BackTab from the first list wraps to the last.
+        handle_key_event(key(KeyCode::BackTab), &mut state);
+        assert_eq!(state.todos.active, 1);
+    }
+
+    #[test]
+    fn l_opens_the_new_list_line_and_enter_creates_it() {
+        let mut state = todo_fixture();
+        handle_key_event(key(KeyCode::Char('t')), &mut state);
+        assert_eq!(state.focus_state.focus, Focus::Todos);
+
+        handle_key_event(key(KeyCode::Char('l')), &mut state);
+        assert!(state.todos.adding_list.is_some());
+        assert!(state.todos.adding.is_none());
+
+        for c in "Work".chars() {
+            handle_key_event(key(KeyCode::Char(c)), &mut state);
+        }
+        handle_key_event(key(KeyCode::Enter), &mut state);
+
+        assert!(state.todos.adding_list.is_none(), "the name line closed");
+        assert_eq!(state.todos.active_name(), "Work");
+        assert_eq!(
+            state.todos.adding.as_deref(),
+            Some(""),
+            "a fresh add line waits for the new list's first task"
+        );
+
+        // `l` again while the name line is open types into the buffer
+        // instead of restarting it.
+        handle_key_event(key(KeyCode::Esc), &mut state);
+        handle_key_event(key(KeyCode::Char('l')), &mut state);
+        handle_key_event(key(KeyCode::Char('x')), &mut state);
+        assert_eq!(
+            state.todos.adding_list.as_ref().map(|i| i.text.as_str()),
+            Some("x")
+        );
+    }
+
+    #[test]
+    fn r_opens_the_rename_line_prefilled_and_enter_commits() {
+        let mut state = todo_fixture();
+        state.todos.lists.push(crate::todo::TodoList {
+            name: "Work".into(),
+            named: true,
+            items: Vec::new(),
+        });
+        handle_key_event(key(KeyCode::Char('t')), &mut state);
+        handle_key_event(key(KeyCode::Tab), &mut state);
+        assert_eq!(state.todos.active_name(), "Work");
+
+        handle_key_event(key(KeyCode::Char('R')), &mut state);
+        let input = state.todos.adding_list.as_ref().expect("the line opened");
+        assert!(input.rename, "R opens the rename flavor");
+        assert_eq!(input.text, "Work", "prefilled with the current name");
+        assert_eq!(state.todos.adding_cursor, 4, "the cursor sits at the end");
+
+        // Erase and type the new name.
+        for _ in 0..4 {
+            handle_key_event(key(KeyCode::Backspace), &mut state);
+        }
+        for c in "Life".chars() {
+            handle_key_event(key(KeyCode::Char(c)), &mut state);
+        }
+        handle_key_event(key(KeyCode::Enter), &mut state);
+
+        assert!(state.todos.adding_list.is_none());
+        assert_eq!(state.todos.active_name(), "Life");
+        assert!(state.todos.adding.is_none(), "a rename opens no add line");
+        assert_eq!(
+            state.todos.lists[0].items.len(),
+            2,
+            "the default list's items are untouched"
+        );
+    }
+
+    #[test]
+    fn rename_persists_and_the_default_group_gains_its_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = AppState::new("%99".into());
+        state.todos.attach(Some(tmp.path().to_path_buf()));
+        state.todos.add("a".into());
+
+        state.begin_todo_rename();
+        for _ in 0..7 {
+            state.todo_input_pop_char();
+        }
+        for c in "Life".chars() {
+            state.todo_input_push_char(c);
+        }
+        state.commit_todo_add_list();
+
+        let file = std::fs::read_to_string(tmp.path().join("todos.txt")).unwrap();
+        assert_eq!(file, "# Life\n[ ] a\n");
+        assert_eq!(state.todos.active_name(), "Life", "the view follows");
+        assert_eq!(state.todos.active, 0, "the section kept its position");
+    }
+
+    #[test]
+    fn rename_to_the_same_name_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("todos.txt"), "# Work\n[ ] w\n").unwrap();
+        let mut state = AppState::new("%99".into());
+        state.todos.attach(Some(tmp.path().to_path_buf()));
+        let stamp_before = state.todos.file_stamp;
+
+        state.begin_todo_rename();
+        state.commit_todo_add_list();
+
+        assert_eq!(state.todos.active_name(), "Work");
+        assert_eq!(
+            state.todos.file_stamp, stamp_before,
+            "a no-op rename does not touch the file"
+        );
+    }
+
+    #[test]
+    fn m_opens_the_move_picker_and_enter_confirms() {
+        let mut state = todo_fixture();
+        state.todos.lists.push(crate::todo::TodoList {
+            name: "Work".into(),
+            named: true,
+            items: Vec::new(),
+        });
+        handle_key_event(key(KeyCode::Char('t')), &mut state);
+        assert_eq!(state.focus_state.focus, Focus::Todos);
+
+        handle_key_event(key(KeyCode::Char('m')), &mut state);
+        assert!(state.is_todo_move_popup_open());
+
+        // One target: Down is inert, Enter confirms the highlighted row.
+        handle_key_event(key(KeyCode::Down), &mut state);
+        handle_key_event(key(KeyCode::Enter), &mut state);
+
+        assert!(matches!(state.popup, PopupState::None));
+        assert_eq!(state.todos.active_name(), "default", "the view stays put");
+        assert_eq!(
+            state.todos.items().len(),
+            1,
+            "only the selected item moved out"
+        );
+        assert_eq!(state.todos.lists[1].items[0].text, "a");
+    }
+
+    #[test]
+    fn esc_closes_the_move_picker_without_moving() {
+        let mut state = todo_fixture();
+        state.todos.lists.push(crate::todo::TodoList {
+            name: "Work".into(),
+            named: true,
+            items: Vec::new(),
+        });
+        handle_key_event(key(KeyCode::Char('t')), &mut state);
+        handle_key_event(key(KeyCode::Char('m')), &mut state);
+        handle_key_event(key(KeyCode::Esc), &mut state);
+
+        assert!(matches!(state.popup, PopupState::None));
+        assert_eq!(state.todos.items().len(), 2, "nothing moved");
+    }
+
+    #[test]
+    fn tab_is_inert_with_a_single_list() {
+        let mut state = todo_fixture();
+        handle_key_event(key(KeyCode::Char('t')), &mut state);
+        handle_key_event(key(KeyCode::Tab), &mut state);
+        handle_key_event(key(KeyCode::BackTab), &mut state);
+        assert_eq!(state.todos.active, 0);
+    }
+
+    #[test]
+    fn tab_does_not_reach_the_agent_list_or_the_spawn_modal() {
+        // The spawn modal owns Tab for field movement; the todos panel
+        // binding lives strictly under Todos focus with no modal open,
+        // so both features can keep their key.
+        let mut state = todo_fixture();
+        state.todos.lists.push(crate::todo::TodoList {
+            name: "Work".into(),
+            named: true,
+            items: todo_items(&["w"]),
+        });
+        handle_key_event(key(KeyCode::Char('t')), &mut state);
+        handle_key_event(key(KeyCode::Tab), &mut state);
+        assert_eq!(state.todos.active, 1);
+        assert!(!state.popup_mode, "no spawn modal opened");
     }
 
     #[test]
@@ -1867,7 +2155,7 @@ mod tests {
             0,
             "Enter opens the selected task for editing, Google Tasks style"
         );
-        assert!(!state.todos.items[0].done);
+        assert!(!state.todos.items()[0].done);
     }
 
     #[test]
@@ -1969,10 +2257,8 @@ mod tests {
 
         handle_key_event(key(KeyCode::Char('r')), &mut state);
 
-        assert_eq!(
-            state.take_flash().map(|(_, text)| text).as_deref(),
-            Some("not a resume command")
-        );
+        let message = state.chyron.current.as_ref().expect("the refusal shows");
+        assert_eq!(message.label, "not a resume command");
         assert!(state.todos.editing.is_none(), "r must not open the editor");
     }
 
@@ -1993,7 +2279,7 @@ mod tests {
 
         handle_key_event(key(KeyCode::Enter), &mut state);
 
-        assert_eq!(state.todos.items[0].text, "z", "the edit saved");
+        assert_eq!(state.todos.items()[0].text, "z", "the edit saved");
         assert!(state.todos.editing.is_none());
         assert_eq!(
             state.todos.adding.as_deref(),
@@ -2013,7 +2299,8 @@ mod tests {
         handle_key_event(key(KeyCode::Esc), &mut state);
 
         assert_eq!(
-            state.todos.items[0].text, "z",
+            state.todos.items()[0].text,
+            "z",
             "Esc is vim's insert-mode exit: the edit stays"
         );
         assert!(state.todos.editing.is_none());
@@ -2034,7 +2321,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -2154,7 +2441,7 @@ mod tests {
         // their Ctrl-a/e aliases, and the guard applies to the whole
         // or-pattern — plain Home/End matched nothing.
         let mut state = todo_fixture();
-        state.todos.items[0].text = "alpha beta".into();
+        state.todos.lists[0].items[0].text = "alpha beta".into();
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Enter), &mut state);
         let cursor = |s: &AppState| s.todos.editing.as_ref().unwrap().cursor;
@@ -2169,7 +2456,7 @@ mod tests {
     #[test]
     fn ctrl_arrows_move_the_edit_cursor_by_words() {
         let mut state = todo_fixture();
-        state.todos.items[0].text = "alpha beta gamma".into();
+        state.todos.lists[0].items[0].text = "alpha beta gamma".into();
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Enter), &mut state);
         let cursor = |s: &AppState| s.todos.editing.as_ref().unwrap().cursor;
@@ -2194,10 +2481,10 @@ mod tests {
         handle_key_event(key(KeyCode::Char('t')), &mut state);
 
         handle_key_event(key(KeyCode::Char(' ')), &mut state);
-        assert!(state.todos.items[0].done);
+        assert!(state.todos.items()[0].done);
 
         handle_key_event(key(KeyCode::Char(' ')), &mut state);
-        assert!(!state.todos.items[0].done);
+        assert!(!state.todos.items()[0].done);
     }
 
     #[test]
@@ -2205,17 +2492,17 @@ mod tests {
         let mut state = todo_fixture();
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('d')), &mut state);
-        assert_eq!(state.todos.items.len(), 1);
+        assert_eq!(state.todos.items().len(), 1);
 
         handle_key_event(ctrl_key('z'), &mut state);
 
-        assert_eq!(state.todos.items.len(), 2, "Ctrl-z restores the delete");
+        assert_eq!(state.todos.items().len(), 2, "Ctrl-z restores the delete");
     }
 
     #[test]
     fn x_deletes_the_selected_todo() {
         let mut state = state_with_three_panes();
-        state.todos.items = vec![
+        state.todos.set_items(vec![
             crate::todo::TodoItem {
                 text: "a".into(),
                 done: false,
@@ -2224,19 +2511,19 @@ mod tests {
                 text: "b".into(),
                 done: false,
             },
-        ];
+        ]);
         handle_key_event(key(KeyCode::Char('t')), &mut state);
 
         handle_key_event(key(KeyCode::Char('x')), &mut state);
-        assert_eq!(state.todos.items.len(), 1);
-        assert_eq!(state.todos.items[0].text, "b");
+        assert_eq!(state.todos.items().len(), 1);
+        assert_eq!(state.todos.items()[0].text, "b");
         assert_eq!(state.todos.selected, 0);
     }
 
     #[test]
     fn shift_d_clears_completed_todos() {
         let mut state = state_with_three_panes();
-        state.todos.items = vec![
+        state.todos.set_items(vec![
             crate::todo::TodoItem {
                 text: "open".into(),
                 done: false,
@@ -2245,21 +2532,21 @@ mod tests {
                 text: "done".into(),
                 done: true,
             },
-        ];
+        ]);
         handle_key_event(key(KeyCode::Char('t')), &mut state);
 
         handle_key_event(key(KeyCode::Char('D')), &mut state);
-        assert_eq!(state.todos.items.len(), 1);
-        assert_eq!(state.todos.items[0].text, "open");
+        assert_eq!(state.todos.items().len(), 1);
+        assert_eq!(state.todos.items()[0].text, "open");
     }
 
     #[test]
     fn e_edits_the_selected_todo() {
         let mut state = state_with_three_panes();
-        state.todos.items = vec![crate::todo::TodoItem {
+        state.todos.set_items(vec![crate::todo::TodoItem {
             text: "old".into(),
             done: false,
-        }];
+        }]);
         handle_key_event(key(KeyCode::Char('t')), &mut state);
 
         handle_key_event(key(KeyCode::Char('e')), &mut state);
@@ -2271,7 +2558,7 @@ mod tests {
         }
         handle_key_event(key(KeyCode::Enter), &mut state);
 
-        assert_eq!(state.todos.items[0].text, "new");
+        assert_eq!(state.todos.items()[0].text, "new");
         assert!(state.todos.editing.is_none());
         assert_eq!(state.focus_state.focus, Focus::Todos);
     }
@@ -2287,8 +2574,8 @@ mod tests {
         assert_eq!(state.todos.adding.as_deref(), Some("q"));
 
         handle_key_event(key(KeyCode::Enter), &mut state);
-        assert_eq!(state.todos.items.len(), 1);
-        assert_eq!(state.todos.items[0].text, "q");
+        assert_eq!(state.todos.items().len(), 1);
+        assert_eq!(state.todos.items()[0].text, "q");
     }
 
     #[test]
@@ -2314,7 +2601,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -2326,7 +2613,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -2338,7 +2625,7 @@ mod tests {
     #[test]
     fn ctrl_j_and_ctrl_k_reorder_the_selected_todo() {
         let mut state = state_with_three_panes();
-        state.todos.items = todo_items(&["a", "b", "c"]);
+        state.todos.set_items(todo_items(&["a", "b", "c"]));
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         assert_eq!(state.todos.selected, 0);
 
@@ -2358,7 +2645,7 @@ mod tests {
     #[test]
     fn ctrl_k_at_the_top_of_the_open_block_is_a_no_op() {
         let mut state = state_with_three_panes();
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         handle_key_event(key(KeyCode::Char('t')), &mut state);
 
         handle_key_event(ctrl_key('k'), &mut state);
@@ -2375,7 +2662,7 @@ mod tests {
     #[test]
     fn ctrl_j_never_reorders_the_completed_block() {
         let mut state = state_with_three_panes();
-        state.todos.items = vec![
+        state.todos.set_items(vec![
             crate::todo::TodoItem {
                 text: "a".into(),
                 done: false,
@@ -2392,7 +2679,7 @@ mod tests {
                 text: "d".into(),
                 done: true,
             },
-        ];
+        ]);
         state.global.todo_hide_completed = false;
         handle_key_event(key(KeyCode::Char('t')), &mut state);
 
@@ -2402,7 +2689,7 @@ mod tests {
             state.todos.selected, 2,
             "a moved to c's slot; the done block stayed put"
         );
-        assert!(state.todos.items[1].done && state.todos.items[3].done);
+        assert!(state.todos.items()[1].done && state.todos.items()[3].done);
 
         // a is now the last open item: the boundary no-ops instead of
         // pushing it into the done block.
@@ -2418,14 +2705,14 @@ mod tests {
 
         handle_key_event(ctrl_key('j'), &mut state);
 
-        assert!(state.todos.items.is_empty());
+        assert!(state.todos.items().is_empty());
         assert_eq!(state.focus_state.focus, Focus::Todos);
     }
 
     #[test]
     fn ctrl_j_while_the_add_line_is_open_does_not_reorder() {
         let mut state = state_with_three_panes();
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('a')), &mut state);
 
@@ -2445,7 +2732,7 @@ mod tests {
     #[test]
     fn u_restores_a_deleted_todo() {
         let mut state = state_with_three_panes();
-        state.todos.items = todo_items(&["a", "b", "c"]);
+        state.todos.set_items(todo_items(&["a", "b", "c"]));
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('j')), &mut state); // select b
         handle_key_event(key(KeyCode::Char('x')), &mut state);
@@ -2456,8 +2743,8 @@ mod tests {
             "the delete stashes the item"
         );
         assert!(
-            state.flash.is_none(),
-            "no banner — the list is the feedback"
+            state.chyron.current.is_none(),
+            "no message — the list is the feedback"
         );
 
         handle_key_event(key(KeyCode::Char('u')), &mut state);
@@ -2473,7 +2760,7 @@ mod tests {
     #[test]
     fn u_restores_cleared_completed_todos() {
         let mut state = state_with_three_panes();
-        state.todos.items = vec![
+        state.todos.set_items(vec![
             crate::todo::TodoItem {
                 text: "a".into(),
                 done: true,
@@ -2482,7 +2769,7 @@ mod tests {
                 text: "b".into(),
                 done: false,
             },
-        ];
+        ]);
         handle_key_event(key(KeyCode::Char('t')), &mut state);
 
         handle_key_event(key(KeyCode::Char('D')), &mut state);
@@ -2490,7 +2777,7 @@ mod tests {
 
         handle_key_event(key(KeyCode::Char('u')), &mut state);
         assert_eq!(todo_texts(&state), vec!["a", "b"], "file order restored");
-        assert!(state.todos.items[0].done, "the done flag comes back too");
+        assert!(state.todos.items()[0].done, "the done flag comes back too");
         assert!(state.todos.undo_stack.is_empty());
     }
 
@@ -2513,7 +2800,7 @@ mod tests {
     #[test]
     fn u_while_the_add_line_is_open_types_into_the_buffer() {
         let mut state = state_with_three_panes();
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('x')), &mut state); // stash pending
         assert!(!state.todos.undo_stack.is_empty());
@@ -2533,7 +2820,7 @@ mod tests {
     #[test]
     fn u_while_editing_types_into_the_edit_buffer() {
         let mut state = state_with_three_panes();
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('x')), &mut state); // stash pending
         handle_key_event(key(KeyCode::Char('e')), &mut state); // edit b
@@ -2551,7 +2838,7 @@ mod tests {
     #[test]
     fn u_from_panes_focus_undoes_a_pending_delete() {
         let mut state = state_with_three_panes();
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('x')), &mut state);
         assert_eq!(todo_texts(&state), vec!["b"]);
@@ -2571,7 +2858,7 @@ mod tests {
     #[test]
     fn ctrl_u_does_not_fire_undo() {
         let mut state = state_with_three_panes();
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('x')), &mut state);
         assert!(!state.todos.undo_stack.is_empty());
@@ -2589,7 +2876,7 @@ mod tests {
     #[test]
     fn u_types_into_the_search_query_not_undo() {
         let mut state = state_with_three_panes();
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('x')), &mut state);
         assert!(!state.todos.undo_stack.is_empty());

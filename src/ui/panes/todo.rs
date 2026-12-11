@@ -211,16 +211,15 @@ pub(super) fn panel_height(state: &AppState, area: Rect, agent_rows: usize) -> u
                 } else {
                     match state.todos.cached_wrap(index, text_width) {
                         Some((lines, _)) => lines.len(),
-                        None => {
-                            wrap_flow(&state.todos.items[index].text, text_width, text_width).len()
-                        }
+                        None => wrap_flow(&state.todos.items()[index].text, text_width, text_width)
+                            .len(),
                     }
                 }
             }
         };
         rows += text_rows.max(1);
     }
-    if state.todos.adding.is_some() {
+    if state.todos.open_inline_input().is_some() {
         rows += 1;
     }
 
@@ -309,7 +308,7 @@ pub(super) fn render_todo_panel(frame: &mut Frame, state: &mut AppState, area: R
 
     let text_width = width.saturating_sub(CHECKBOX_WIDTH).max(1);
     for &index in &visible {
-        let item = &state.todos.items[index];
+        let item = &state.todos.items()[index];
         let is_selected = panel_focused && index == selected;
         let checkbox = if item.done { "[✓]" } else { "[ ]" };
         // The checkbox column lights up in the accent only for open items
@@ -503,20 +502,22 @@ pub(super) fn render_todo_panel(frame: &mut Frame, state: &mut AppState, area: R
         state.todos.fill_wrap_cache(text_width, &visible);
     }
 
-    // Inline add line. New items are appended here; edits happen in
-    // place on the item's own rows. The row carries the wash across its
-    // full width; no key hints — `?` documents the flow. The cursor
-    // moves with the arrow keys like the editor's: past the end of the
+    // Inline input line. New items are appended on the `+` line; the
+    // new-list name is typed on the `#` line (`l`) — the same marker
+    // the file gains for the list's header. Edits happen in place on
+    // the item's own rows. The row carries the wash across its full
+    // width; no key hints — `?` documents the flow. The cursor moves
+    // with the arrow keys like the editor's: past the end of the
     // buffer it is the accent block glyph after the text, over a char
     // it covers that char in place, so nothing shifts as it moves.
     let mut input_line: Option<usize> = None;
-    if let Some(input) = &state.todos.adding {
+    if let Some((marker, input)) = state.todos.open_inline_input() {
         input_line = Some(lines.len());
         let bg = row_bg;
-        // "+ " prefix plus one column for the end-of-buffer glyph.
+        // "<marker> " prefix plus one column for the end-of-buffer glyph.
         let (visible, cursor) =
             fit_input_window(input, state.todos.adding_cursor, width.saturating_sub(3));
-        let mut spans = vec![Span::styled("+ ", accent.bg(bg))];
+        let mut spans = vec![Span::styled(format!("{marker} "), accent.bg(bg))];
         let mut used = 2usize;
         if cursor >= visible.chars().count() {
             used += display_width(&visible) + 1;
@@ -606,7 +607,8 @@ pub(super) fn render_todo_panel(frame: &mut Frame, state: &mut AppState, area: R
         chrome
     };
     let header = format!(
-        "─ □ todos · {}/{}",
+        "─ □ todos · {} · {}/{}",
+        state.todos.active_name(),
         state.todos.open_count(),
         state.todos.total_count()
     );
@@ -717,7 +719,7 @@ mod tests {
 
     fn todo_state() -> AppState {
         let mut state = AppState::new("%99".into());
-        state.todos.items = vec![
+        state.todos.set_items(vec![
             TodoItem {
                 text: "Buy milk".into(),
                 done: false,
@@ -730,7 +732,7 @@ mod tests {
                 text: "Read the tmux changelog and try the new paste behaviour".into(),
                 done: false,
             },
-        ];
+        ]);
         state.todos.visible = true;
         state.focus_state.focus = Focus::Todos;
         // The focused-panel chrome also requires the sidebar to hold the
@@ -826,7 +828,7 @@ mod tests {
         state.todos.selected = 0;
         let output = render_panel(&mut state, 40, 8);
         insta::assert_snapshot!(output, @"
-        ─ □ todos · 2/3─────────────────────────
+        ─ □ todos · default · 2/3───────────────
         [ ] Buy milk
         [ ] Read the tmux changelog and try the
             new paste behaviour
@@ -841,7 +843,7 @@ mod tests {
         state.todos.selected = 0;
         let output = render_panel(&mut state, 40, 8);
         insta::assert_snapshot!(output, @"
-        ─ □ todos · 2/3─────────────────────────
+        ─ □ todos · default · 2/3───────────────
         [ ] Buy milk
         [ ] Read the tmux changelog and try the
             new paste behaviour
@@ -855,7 +857,7 @@ mod tests {
         state.todos.selected = 2;
         let output = render_panel(&mut state, 24, 10);
         insta::assert_snapshot!(output, @"
-        ─ □ todos · 2/3─────────
+        ─ □ todos · default · 2…
         [ ] Buy milk
         [ ] Read the tmux
             changelog and try
@@ -873,7 +875,7 @@ mod tests {
         }
         let output = render_panel(&mut state, 40, 10);
         insta::assert_snapshot!(output, @"
-        ─ □ todos · 2/3─────────────────────────
+        ─ □ todos · default · 2/3───────────────
         [ ] Buy milk
         [ ] Read the tmux changelog and try the
             new paste behaviour
@@ -883,15 +885,36 @@ mod tests {
     }
 
     #[test]
+    fn new_list_line_renders_with_a_hash_marker() {
+        // `l` opens the new-list name line: same inline-input chrome as
+        // the add line, `#` marker — the same header the file gains on
+        // commit.
+        let mut state = todo_state();
+        state.begin_todo_add_list();
+        for c in "Work".chars() {
+            state.todo_input_push_char(c);
+        }
+        let output = render_panel(&mut state, 40, 10);
+        insta::assert_snapshot!(output, @"
+        ─ □ todos · default · 2/3───────────────
+        [ ] Buy milk
+        [ ] Read the tmux changelog and try the
+            new paste behaviour
+        [✓] Send the invoice
+        # Work█
+        ");
+    }
+
+    #[test]
     fn add_line_cursor_covers_the_char_it_sits_on() {
         // Left twice from the end: the cursor covers the char at its
         // position in place — the same look as the editor's on-char
         // cursor — instead of the trailing block glyph.
         let mut state = AppState::new("%99".into());
-        state.todos.items = vec![TodoItem {
+        state.todos.set_items(vec![TodoItem {
             text: "Buy milk".into(),
             done: false,
-        }];
+        }]);
         state.todos.visible = true;
         state.focus_state.focus = Focus::Todos;
         // The focused-panel chrome also requires the sidebar to hold the
@@ -904,7 +927,7 @@ mod tests {
         state.todo_input_cursor_move(-2);
         let output = render_panel_styled(&mut state, 40, 4);
         insta::assert_snapshot!(output, @"
-        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]1[fg:153,bold]/[fg:153,bold]1[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
+        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]d[fg:153,bold]e[fg:153,bold]f[fg:153,bold]a[fg:153,bold]u[fg:153,bold]l[fg:153,bold]t[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]1[fg:153,bold]/[fg:153,bold]1[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
         [[fg:153,bg:236] [fg:153,bg:236]][fg:153,bg:236] [fg:153,bg:236]B[fg:255,bg:236]u[fg:255,bg:236]y[fg:255,bg:236] [fg:255,bg:236]m[fg:255,bg:236]i[fg:255,bg:236]l[fg:255,bg:236]k[fg:255,bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236]
         +[fg:153,bg:236] [fg:153,bg:236]h[fg:255,bg:236]e[fg:255,bg:236]l[fg:255,bg:236]l[fg:255,bg:236,rev]o[fg:255,bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236]
         ");
@@ -931,14 +954,14 @@ mod tests {
         }
         let output = render_panel(&mut state, 20, 4);
         insta::assert_snapshot!(output, @"
-        ─ □ todos · 0/0─────
+        ─ □ todos · default…
         + … brown fox jumps█
         ");
 
         state.todo_input_cursor_move(-21);
         let output = render_panel(&mut state, 20, 4);
         insta::assert_snapshot!(output, @"
-        ─ □ todos · 0/0─────
+        ─ □ todos · default…
         + the quick brown …
         ");
     }
@@ -988,7 +1011,7 @@ mod tests {
         state.begin_todo_edit();
         let output = render_panel(&mut state, 40, 8);
         insta::assert_snapshot!(output, @"
-        ─ □ todos · 2/3─────────────────────────
+        ─ □ todos · default · 2/3───────────────
         [ ] Buy milk█
         [ ] Read the tmux changelog and try the
             new paste behaviour
@@ -1007,7 +1030,7 @@ mod tests {
         state.todo_input_push_char('X');
         let output = render_panel_styled(&mut state, 40, 8);
         insta::assert_snapshot!(output, @"
-        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]2[fg:153,bold]/[fg:153,bold]3[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
+        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]d[fg:153,bold]e[fg:153,bold]f[fg:153,bold]a[fg:153,bold]u[fg:153,bold]l[fg:153,bold]t[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]2[fg:153,bold]/[fg:153,bold]3[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
         [[fg:153,bg:60] [fg:153,bg:60]][fg:153,bg:60] [fg:153,bg:60]B[fg:255,bg:60]u[fg:255,bg:60]y[fg:255,bg:60] [fg:255,bg:60]m[fg:255,bg:60]i[fg:255,bg:60]X[fg:255,bg:60]l[fg:255,bg:60,rev]k[fg:255,bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60]
         [[fg:153] [fg:153]][fg:153] [fg:153]R[fg:255]e[fg:255]a[fg:255]d[fg:255] [fg:255]t[fg:255]h[fg:255]e[fg:255] [fg:255]t[fg:255]m[fg:255]u[fg:255]x[fg:255] [fg:255]c[fg:255]h[fg:255]a[fg:255]n[fg:255]g[fg:255]e[fg:255]l[fg:255]o[fg:255]g[fg:255] [fg:255]a[fg:255]n[fg:255]d[fg:255] [fg:255]t[fg:255]r[fg:255]y[fg:255] [fg:255]t[fg:255]h[fg:255]e[fg:255]
          [fg:153] [fg:153] [fg:153] [fg:153]n[fg:255]e[fg:255]w[fg:255] [fg:255]p[fg:255]a[fg:255]s[fg:255]t[fg:255]e[fg:255] [fg:255]b[fg:255]e[fg:255]h[fg:255]a[fg:255]v[fg:255]i[fg:255]o[fg:255]u[fg:255]r[fg:255]
@@ -1023,7 +1046,7 @@ mod tests {
         state.todo_input_cursor_home();
         let output = render_panel_styled(&mut state, 24, 10);
         insta::assert_snapshot!(output, @"
-        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]2[fg:153,bold]/[fg:153,bold]3[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
+        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]d[fg:153,bold]e[fg:153,bold]f[fg:153,bold]a[fg:153,bold]u[fg:153,bold]l[fg:153,bold]t[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]2[fg:153,bold]…[fg:153,bold]
         [[fg:153] [fg:153]][fg:153] [fg:153]B[fg:255]u[fg:255]y[fg:255] [fg:255]m[fg:255]i[fg:255]l[fg:255]k[fg:255]
         [[fg:153,bg:60] [fg:153,bg:60]][fg:153,bg:60] [fg:153,bg:60]R[fg:255,bg:60,rev]e[fg:255,bg:60]a[fg:255,bg:60]d[fg:255,bg:60] [fg:255,bg:60]t[fg:255,bg:60]h[fg:255,bg:60]e[fg:255,bg:60] [fg:255,bg:60]t[fg:255,bg:60]m[fg:255,bg:60]u[fg:255,bg:60]x[fg:255,bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60]
          [fg:153,bg:60] [fg:153,bg:60] [fg:153,bg:60] [fg:153,bg:60]c[fg:255,bg:60]h[fg:255,bg:60]a[fg:255,bg:60]n[fg:255,bg:60]g[fg:255,bg:60]e[fg:255,bg:60]l[fg:255,bg:60]o[fg:255,bg:60]g[fg:255,bg:60] [fg:255,bg:60]a[fg:255,bg:60]n[fg:255,bg:60]d[fg:255,bg:60] [fg:255,bg:60]t[fg:255,bg:60]r[fg:255,bg:60]y[fg:255,bg:60] [bg:60] [bg:60] [bg:60]
@@ -1041,7 +1064,7 @@ mod tests {
         state.todo_input_clear();
         let output = render_panel(&mut state, 40, 8);
         insta::assert_snapshot!(output, @"
-        ─ □ todos · 2/3─────────────────────────
+        ─ □ todos · default · 2/3───────────────
         [ ] █
         [ ] Read the tmux changelog and try the
             new paste behaviour
@@ -1052,10 +1075,10 @@ mod tests {
     #[test]
     fn panel_height_counts_the_extra_cursor_line() {
         let mut state = todo_state();
-        state.todos.items = vec![TodoItem {
+        state.todos.set_items(vec![TodoItem {
             text: "abcd".into(),
             done: false,
-        }];
+        }]);
         state.todos.selected = 0;
         // 8 columns − 4 checkbox = 4 text columns: "abcd" is exactly full,
         // so the end-of-buffer cursor glyph spills onto its own row.
@@ -1066,10 +1089,10 @@ mod tests {
     #[test]
     fn panel_height_ignores_an_on_char_cursor() {
         let mut state = todo_state();
-        state.todos.items = vec![TodoItem {
+        state.todos.set_items(vec![TodoItem {
             text: "abcd".into(),
             done: false,
-        }];
+        }]);
         state.todos.selected = 0;
         // The cursor covers a char in place — no extra column, so the
         // exactly full line needs no spill row.
@@ -1087,16 +1110,16 @@ mod tests {
         // keyboard (audit B-17) — the fixtures render focused panels.
         state.focus_state.sidebar_focused = true;
         let output = render_panel(&mut state, 40, 4);
-        insta::assert_snapshot!(output, @"─ □ todos · 0/0─────────────────────────");
+        insta::assert_snapshot!(output, @"─ □ todos · default · 0/0───────────────");
     }
 
     #[test]
     fn all_completed_collapsed_shows_only_the_struck_item() {
         let mut state = AppState::new("%99".into());
-        state.todos.items = vec![TodoItem {
+        state.todos.set_items(vec![TodoItem {
             text: "done thing".into(),
             done: true,
-        }];
+        }]);
         state.todos.visible = true;
         state.global.todo_hide_completed = true;
         state.focus_state.focus = Focus::Todos;
@@ -1104,7 +1127,7 @@ mod tests {
         // keyboard (audit B-17) — the fixtures render focused panels.
         state.focus_state.sidebar_focused = true;
         let output = render_panel(&mut state, 40, 4);
-        insta::assert_snapshot!(output, @"─ □ todos · 0/1─────────────────────────");
+        insta::assert_snapshot!(output, @"─ □ todos · default · 0/1───────────────");
     }
 
     #[test]
@@ -1113,7 +1136,7 @@ mod tests {
         // first line — a view over the text, done rows included — while
         // plain items render exactly as before.
         let mut state = AppState::new("%99".into());
-        state.todos.items = vec![
+        state.todos.set_items(vec![
             TodoItem {
                 text: "claude --resume f4ac0121-58e7-4d9c-a5c6-e0db65c6c49e".into(),
                 done: false,
@@ -1126,7 +1149,7 @@ mod tests {
                 text: "opencode -s ses_e1eb53dd9ffemw0k3treOa3PBO @ ~/Projects/w".into(),
                 done: true,
             },
-        ];
+        ]);
         state.todos.visible = true;
         state.focus_state.focus = Focus::Todos;
         // The focused-panel chrome also requires the sidebar to hold the
@@ -1135,7 +1158,7 @@ mod tests {
         state.todos.selected = 1;
         let output = render_panel(&mut state, 72, 8);
         insta::assert_snapshot!(output, @"
-        ─ □ todos · 2/3─────────────────────────────────────────────────────────
+        ─ □ todos · default · 2/3───────────────────────────────────────────────
         [ ] claude --resume f4ac0121-58e7-4d9c-a5c6-e0db65c6c49e               ↻
         [ ] Buy milk
         [✓] opencode -s ses_e1eb53dd9ffemw0k3treOa3PBO @ ~/Projects/w          ↻
@@ -1147,15 +1170,56 @@ mod tests {
     }
 
     #[test]
+    fn the_header_carries_the_active_list_name() {
+        // The implicit unnamed group shows as `default`; a named list
+        // shows its header text. Counts are the active list's.
+        let mut state = AppState::new("%99".into());
+        state.todos.set_items(vec![
+            TodoItem {
+                text: "Buy milk".into(),
+                done: false,
+            },
+            TodoItem {
+                text: "Shipped".into(),
+                done: true,
+            },
+        ]);
+        state.todos.lists.push(crate::todo::TodoList {
+            name: "DGX Spark".into(),
+            named: true,
+            items: vec![TodoItem {
+                text: "flash the model".into(),
+                done: false,
+            }],
+        });
+        state.todos.visible = true;
+        state.focus_state.focus = Focus::Todos;
+        state.focus_state.sidebar_focused = true;
+        let output = render_panel(&mut state, 72, 6);
+        insta::assert_snapshot!(output, @"
+        ─ □ todos · default · 1/2───────────────────────────────────────────────
+        [ ] Buy milk
+        [✓] Shipped
+        ");
+
+        state.todos.active = 1;
+        let output = render_panel(&mut state, 72, 6);
+        insta::assert_snapshot!(output, @"
+        ─ □ todos · DGX Spark · 1/1─────────────────────────────────────────────
+        [ ] flash the model
+        ");
+    }
+
+    #[test]
     fn the_glyph_rides_the_selection_wash_and_survives_an_edit() {
         // Selected: the glyph keeps the selection bg. While the row is
         // being edited the buffer replaces the stored text, so the
         // glyph (which describes the stored text) stands down.
         let mut state = AppState::new("%99".into());
-        state.todos.items = vec![TodoItem {
+        state.todos.set_items(vec![TodoItem {
             text: "codex resume 4e71c60a-de52".into(),
             done: false,
-        }];
+        }]);
         state.todos.visible = true;
         state.focus_state.focus = Focus::Todos;
         // The focused-panel chrome also requires the sidebar to hold the
@@ -1164,7 +1228,7 @@ mod tests {
         state.todos.selected = 0;
         let output = render_panel_styled(&mut state, 40, 6);
         insta::assert_snapshot!(output, @"
-        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]1[fg:153,bold]/[fg:153,bold]1[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
+        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]d[fg:153,bold]e[fg:153,bold]f[fg:153,bold]a[fg:153,bold]u[fg:153,bold]l[fg:153,bold]t[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]1[fg:153,bold]/[fg:153,bold]1[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
         [[fg:153,bg:236] [fg:153,bg:236]][fg:153,bg:236] [fg:153,bg:236]c[fg:255,bg:236]o[fg:255,bg:236]d[fg:255,bg:236]e[fg:255,bg:236]x[fg:255,bg:236] [fg:255,bg:236]r[fg:255,bg:236]e[fg:255,bg:236]s[fg:255,bg:236]u[fg:255,bg:236]m[fg:255,bg:236]e[fg:255,bg:236] [fg:255,bg:236]4[fg:255,bg:236]e[fg:255,bg:236]7[fg:255,bg:236]1[fg:255,bg:236]c[fg:255,bg:236]6[fg:255,bg:236]0[fg:255,bg:236]a[fg:255,bg:236]-[fg:255,bg:236]d[fg:255,bg:236]e[fg:255,bg:236]5[fg:255,bg:236]2[fg:255,bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236]↻[fg:244,bg:236]
         ");
     }
@@ -1172,7 +1236,7 @@ mod tests {
     #[test]
     fn open_only_list_renders_no_divider_row() {
         let mut state = todo_state();
-        state.todos.items = vec![
+        state.todos.set_items(vec![
             TodoItem {
                 text: "First".into(),
                 done: false,
@@ -1181,11 +1245,11 @@ mod tests {
                 text: "Second".into(),
                 done: false,
             },
-        ];
+        ]);
         state.todos.selected = 0;
         let output = render_panel(&mut state, 40, 6);
         insta::assert_snapshot!(output, @"
-        ─ □ todos · 2/2─────────────────────────
+        ─ □ todos · default · 2/2───────────────
         [ ] First
         [ ] Second
         ");
@@ -1198,7 +1262,7 @@ mod tests {
         let mut state = todo_state();
         let output = render_panel(&mut state, 40, 8);
         insta::assert_snapshot!(output, @"
-        ─ □ todos · 2/3─────────────────────────
+        ─ □ todos · default · 2/3───────────────
         [ ] Buy milk
         [ ] Read the tmux changelog and try the
             new paste behaviour
@@ -1213,7 +1277,7 @@ mod tests {
         state.todos.selected = 1; // the completed item
         let output = render_panel(&mut state, 40, 8);
         insta::assert_snapshot!(output, @"
-        ─ □ todos · 2/3─────────────────────────
+        ─ □ todos · default · 2/3───────────────
         [ ] Buy milk
         [ ] Read the tmux changelog and try the
             new paste behaviour
@@ -1234,7 +1298,7 @@ mod tests {
         state.todos.selected = 0;
         let output = render_panel(&mut state, 40, 4);
         insta::assert_snapshot!(output, @"
-        ─ □ todos · 2/3──────────────── 1 more ↓
+        ─ □ todos · default · 2/3────── 1 more ↓
         [ ] Buy milk
         [ ] Read the tmux changelog and try the
             new paste behaviour
@@ -1248,7 +1312,7 @@ mod tests {
         state.todos.selected = 1; // the done item, auto-scrolled into view
         let output = render_panel(&mut state, 40, 4);
         insta::assert_snapshot!(output, @"
-        ─ □ todos · 2/3────────────────────── ↑1
+        ─ □ todos · default · 2/3──────────── ↑1
         [ ] Read the tmux changelog and try the
             new paste behaviour
         [✓] Send the invoice
@@ -1258,10 +1322,24 @@ mod tests {
     #[test]
     fn mid_scroll_shows_hidden_lines_in_both_directions() {
         let mut state = todo_state();
-        state.todos.items.push(TodoItem {
-            text: "Fourth".into(),
-            done: false,
-        });
+        state.todos.set_items(vec![
+            TodoItem {
+                text: "Buy milk".into(),
+                done: false,
+            },
+            TodoItem {
+                text: "Send the invoice".into(),
+                done: true,
+            },
+            TodoItem {
+                text: "Read the tmux changelog and try the new paste behaviour".into(),
+                done: false,
+            },
+            TodoItem {
+                text: "Fourth".into(),
+                done: false,
+            },
+        ]);
         state.global.todo_hide_completed = false;
         // Open items first, completed last: selecting the fourth item
         // (just above the completed block) leaves lines hidden both
@@ -1269,7 +1347,7 @@ mod tests {
         state.todos.selected = 3;
         let output = render_panel(&mut state, 40, 4);
         insta::assert_snapshot!(output, @"
-        ─ □ todos · 3/4─────────── ↑1 · 1 more ↓
+        ─ □ todos · default · 3/4─ ↑1 · 1 more ↓
         [ ] Read the tmux changelog and try the
             new paste behaviour
         [ ] Fourth
@@ -1297,23 +1375,27 @@ mod tests {
         // the agents only need 3 of the 48 free rows, so the panel takes
         // exactly what its content needs (header + 30 items) — no
         // scrolling.
-        state.todos.items = (0..30)
-            .map(|i| TodoItem {
-                text: format!("task {i}"),
-                done: false,
-            })
-            .collect();
+        state.todos.set_items(
+            (0..30)
+                .map(|i| TodoItem {
+                    text: format!("task {i}"),
+                    done: false,
+                })
+                .collect(),
+        );
         assert_eq!(panel_height(&state, Rect::new(0, 0, 40, 50), 3), 31);
 
         // 60 rows of content overflow the 45 spare rows: the panel stops
         // right where growing one more row would cover the first agent
         // (50 − 2 headers − 3 agents) and scrolls inside that instead.
-        state.todos.items = (0..60)
-            .map(|i| TodoItem {
-                text: format!("task {i}"),
-                done: false,
-            })
-            .collect();
+        state.todos.set_items(
+            (0..60)
+                .map(|i| TodoItem {
+                    text: format!("task {i}"),
+                    done: false,
+                })
+                .collect(),
+        );
         assert_eq!(panel_height(&state, Rect::new(0, 0, 40, 50), 3), 45);
     }
 
@@ -1322,12 +1404,14 @@ mod tests {
         let mut state = AppState::new("%99".into());
         state.todos.visible = true;
         state.global.todo_hide_completed = false;
-        state.todos.items = (0..30)
-            .map(|i| TodoItem {
-                text: format!("task {i}"),
-                done: false,
-            })
-            .collect();
+        state.todos.set_items(
+            (0..30)
+                .map(|i| TodoItem {
+                    text: format!("task {i}"),
+                    done: false,
+                })
+                .collect(),
+        );
         // Agents alone need more rows than the sidebar has: no spare
         // space, so the panel keeps its baseline window and scrolls
         // inside it.
@@ -1419,7 +1503,7 @@ mod tests {
         state.focus_state.focus = Focus::Panes;
         let output = render_panel_styled(&mut state, 40, 6);
         insta::assert_snapshot!(output, @"
-        ─[fg:240] [fg:240]□[fg:240] [fg:240]t[fg:240]o[fg:240]d[fg:240]o[fg:240]s[fg:240] [fg:240]·[fg:240] [fg:240]2[fg:240]/[fg:240]3[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]
+        ─[fg:240] [fg:240]□[fg:240] [fg:240]t[fg:240]o[fg:240]d[fg:240]o[fg:240]s[fg:240] [fg:240]·[fg:240] [fg:240]d[fg:240]e[fg:240]f[fg:240]a[fg:240]u[fg:240]l[fg:240]t[fg:240] [fg:240]·[fg:240] [fg:240]2[fg:240]/[fg:240]3[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]
         [[fg:240] [fg:240]][fg:240] [fg:240]B[fg:255]u[fg:255]y[fg:255] [fg:255]m[fg:255]i[fg:255]l[fg:255]k[fg:255]
         [[fg:240] [fg:240]][fg:240] [fg:240]R[fg:255]e[fg:255]a[fg:255]d[fg:255] [fg:255]t[fg:255]h[fg:255]e[fg:255] [fg:255]t[fg:255]m[fg:255]u[fg:255]x[fg:255] [fg:255]c[fg:255]h[fg:255]a[fg:255]n[fg:255]g[fg:255]e[fg:255]l[fg:255]o[fg:255]g[fg:255] [fg:255]a[fg:255]n[fg:255]d[fg:255] [fg:255]t[fg:255]r[fg:255]y[fg:255] [fg:255]t[fg:255]h[fg:255]e[fg:255]
          [fg:240] [fg:240] [fg:240] [fg:240]n[fg:255]e[fg:255]w[fg:255] [fg:255]p[fg:255]a[fg:255]s[fg:255]t[fg:255]e[fg:255] [fg:255]b[fg:255]e[fg:255]h[fg:255]a[fg:255]v[fg:255]i[fg:255]o[fg:255]u[fg:255]r[fg:255]
@@ -1435,7 +1519,7 @@ mod tests {
         let mut state = state_chrome_state();
         let output = render_panel_styled(&mut state, 40, 6);
         insta::assert_snapshot!(output, @"
-        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]2[fg:153,bold]/[fg:153,bold]3[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
+        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]d[fg:153,bold]e[fg:153,bold]f[fg:153,bold]a[fg:153,bold]u[fg:153,bold]l[fg:153,bold]t[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]2[fg:153,bold]/[fg:153,bold]3[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
         [[fg:153,bg:236] [fg:153,bg:236]][fg:153,bg:236] [fg:153,bg:236]B[fg:255,bg:236]u[fg:255,bg:236]y[fg:255,bg:236] [fg:255,bg:236]m[fg:255,bg:236]i[fg:255,bg:236]l[fg:255,bg:236]k[fg:255,bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236]
         [[fg:153] [fg:153]][fg:153] [fg:153]R[fg:255]e[fg:255]a[fg:255]d[fg:255] [fg:255]t[fg:255]h[fg:255]e[fg:255] [fg:255]t[fg:255]m[fg:255]u[fg:255]x[fg:255] [fg:255]c[fg:255]h[fg:255]a[fg:255]n[fg:255]g[fg:255]e[fg:255]l[fg:255]o[fg:255]g[fg:255] [fg:255]a[fg:255]n[fg:255]d[fg:255] [fg:255]t[fg:255]r[fg:255]y[fg:255] [fg:255]t[fg:255]h[fg:255]e[fg:255]
          [fg:153] [fg:153] [fg:153] [fg:153]n[fg:255]e[fg:255]w[fg:255] [fg:255]p[fg:255]a[fg:255]s[fg:255]t[fg:255]e[fg:255] [fg:255]b[fg:255]e[fg:255]h[fg:255]a[fg:255]v[fg:255]i[fg:255]o[fg:255]u[fg:255]r[fg:255]
@@ -1455,7 +1539,7 @@ mod tests {
         }
         let output = render_panel_styled(&mut state, 40, 7);
         insta::assert_snapshot!(output, @"
-        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]2[fg:153,bold]/[fg:153,bold]3[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
+        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]d[fg:153,bold]e[fg:153,bold]f[fg:153,bold]a[fg:153,bold]u[fg:153,bold]l[fg:153,bold]t[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]2[fg:153,bold]/[fg:153,bold]3[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
         [[fg:153,bg:236] [fg:153,bg:236]][fg:153,bg:236] [fg:153,bg:236]B[fg:255,bg:236]u[fg:255,bg:236]y[fg:255,bg:236] [fg:255,bg:236]m[fg:255,bg:236]i[fg:255,bg:236]l[fg:255,bg:236]k[fg:255,bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236]
         [[fg:153] [fg:153]][fg:153] [fg:153]R[fg:255]e[fg:255]a[fg:255]d[fg:255] [fg:255]t[fg:255]h[fg:255]e[fg:255] [fg:255]t[fg:255]m[fg:255]u[fg:255]x[fg:255] [fg:255]c[fg:255]h[fg:255]a[fg:255]n[fg:255]g[fg:255]e[fg:255]l[fg:255]o[fg:255]g[fg:255] [fg:255]a[fg:255]n[fg:255]d[fg:255] [fg:255]t[fg:255]r[fg:255]y[fg:255] [fg:255]t[fg:255]h[fg:255]e[fg:255]
          [fg:153] [fg:153] [fg:153] [fg:153]n[fg:255]e[fg:255]w[fg:255] [fg:255]p[fg:255]a[fg:255]s[fg:255]t[fg:255]e[fg:255] [fg:255]b[fg:255]e[fg:255]h[fg:255]a[fg:255]v[fg:255]i[fg:255]o[fg:255]u[fg:255]r[fg:255]
@@ -1474,7 +1558,7 @@ mod tests {
         state.begin_todo_edit();
         let output = render_panel_styled(&mut state, 40, 6);
         insta::assert_snapshot!(output, @"
-        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]2[fg:153,bold]/[fg:153,bold]3[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
+        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]d[fg:153,bold]e[fg:153,bold]f[fg:153,bold]a[fg:153,bold]u[fg:153,bold]l[fg:153,bold]t[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]2[fg:153,bold]/[fg:153,bold]3[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
         [[fg:153,bg:60] [fg:153,bg:60]][fg:153,bg:60] [fg:153,bg:60]B[fg:255,bg:60]u[fg:255,bg:60]y[fg:255,bg:60] [fg:255,bg:60]m[fg:255,bg:60]i[fg:255,bg:60]l[fg:255,bg:60]k[fg:255,bg:60]█[fg:153,bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60] [bg:60]
         [[fg:153] [fg:153]][fg:153] [fg:153]R[fg:255]e[fg:255]a[fg:255]d[fg:255] [fg:255]t[fg:255]h[fg:255]e[fg:255] [fg:255]t[fg:255]m[fg:255]u[fg:255]x[fg:255] [fg:255]c[fg:255]h[fg:255]a[fg:255]n[fg:255]g[fg:255]e[fg:255]l[fg:255]o[fg:255]g[fg:255] [fg:255]a[fg:255]n[fg:255]d[fg:255] [fg:255]t[fg:255]r[fg:255]y[fg:255] [fg:255]t[fg:255]h[fg:255]e[fg:255]
          [fg:153] [fg:153] [fg:153] [fg:153]n[fg:255]e[fg:255]w[fg:255] [fg:255]p[fg:255]a[fg:255]s[fg:255]t[fg:255]e[fg:255] [fg:255]b[fg:255]e[fg:255]h[fg:255]a[fg:255]v[fg:255]i[fg:255]o[fg:255]u[fg:255]r[fg:255]
@@ -1498,7 +1582,7 @@ mod tests {
 
         let before = render_panel(&mut state, 30, 10);
         insta::assert_snapshot!(before, @"
-        ─ □ todos · 2/3───────────────
+        ─ □ todos · default · 2/3─────
         [ ] Buy milk for the cat█
         [ ] Read the tmux changelog
             and try the new paste
@@ -1509,7 +1593,7 @@ mod tests {
         state.todo_input_push_char(' ');
         let after = render_panel(&mut state, 30, 10);
         insta::assert_snapshot!(after, @"
-        ─ □ todos · 2/3───────────────
+        ─ □ todos · default · 2/3─────
         [ ] Buy milk for the cat █
         [ ] Read the tmux changelog
             and try the new paste
@@ -1530,7 +1614,7 @@ mod tests {
         state.todos.yank_flash = Some((0, "Buy milk".into(), std::time::Instant::now()));
         let output = render_panel_styled(&mut state, 40, 8);
         insta::assert_snapshot!(output, @"
-        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]2[fg:153,bold]/[fg:153,bold]3[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
+        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]d[fg:153,bold]e[fg:153,bold]f[fg:153,bold]a[fg:153,bold]u[fg:153,bold]l[fg:153,bold]t[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]2[fg:153,bold]/[fg:153,bold]3[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
         [[fg:153,bg:236] [fg:153,bg:236]][fg:153,bg:236] [fg:153,bg:236]B[fg:153,bg:236]u[fg:153,bg:236]y[fg:153,bg:236] [fg:153,bg:236]m[fg:153,bg:236]i[fg:153,bg:236]l[fg:153,bg:236]k[fg:153,bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236]
         [[fg:153] [fg:153]][fg:153] [fg:153]R[fg:255]e[fg:255]a[fg:255]d[fg:255] [fg:255]t[fg:255]h[fg:255]e[fg:255] [fg:255]t[fg:255]m[fg:255]u[fg:255]x[fg:255] [fg:255]c[fg:255]h[fg:255]a[fg:255]n[fg:255]g[fg:255]e[fg:255]l[fg:255]o[fg:255]g[fg:255] [fg:255]a[fg:255]n[fg:255]d[fg:255] [fg:255]t[fg:255]r[fg:255]y[fg:255] [fg:255]t[fg:255]h[fg:255]e[fg:255]
          [fg:153] [fg:153] [fg:153] [fg:153]n[fg:255]e[fg:255]w[fg:255] [fg:255]p[fg:255]a[fg:255]s[fg:255]t[fg:255]e[fg:255] [fg:255]b[fg:255]e[fg:255]h[fg:255]a[fg:255]v[fg:255]i[fg:255]o[fg:255]u[fg:255]r[fg:255]
@@ -1549,7 +1633,7 @@ mod tests {
         state.todos.yank_flash = Some((0, "Buy milk".into(), lapsed));
         let output = render_panel_styled(&mut state, 40, 6);
         insta::assert_snapshot!(output, @"
-        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]2[fg:153,bold]/[fg:153,bold]3[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
+        ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]d[fg:153,bold]e[fg:153,bold]f[fg:153,bold]a[fg:153,bold]u[fg:153,bold]l[fg:153,bold]t[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]2[fg:153,bold]/[fg:153,bold]3[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
         [[fg:153,bg:236] [fg:153,bg:236]][fg:153,bg:236] [fg:153,bg:236]B[fg:255,bg:236]u[fg:255,bg:236]y[fg:255,bg:236] [fg:255,bg:236]m[fg:255,bg:236]i[fg:255,bg:236]l[fg:255,bg:236]k[fg:255,bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236]
         [[fg:153] [fg:153]][fg:153] [fg:153]R[fg:255]e[fg:255]a[fg:255]d[fg:255] [fg:255]t[fg:255]h[fg:255]e[fg:255] [fg:255]t[fg:255]m[fg:255]u[fg:255]x[fg:255] [fg:255]c[fg:255]h[fg:255]a[fg:255]n[fg:255]g[fg:255]e[fg:255]l[fg:255]o[fg:255]g[fg:255] [fg:255]a[fg:255]n[fg:255]d[fg:255] [fg:255]t[fg:255]r[fg:255]y[fg:255] [fg:255]t[fg:255]h[fg:255]e[fg:255]
          [fg:153] [fg:153] [fg:153] [fg:153]n[fg:255]e[fg:255]w[fg:255] [fg:255]p[fg:255]a[fg:255]s[fg:255]t[fg:255]e[fg:255] [fg:255]b[fg:255]e[fg:255]h[fg:255]a[fg:255]v[fg:255]i[fg:255]o[fg:255]u[fg:255]r[fg:255]
@@ -1566,7 +1650,7 @@ mod tests {
         state.global.todo_wrap = false;
         let output = render_panel(&mut state, 40, 10);
         insta::assert_snapshot!(output, @"
-        ─ □ todos · 2/3─────────────────────────
+        ─ □ todos · default · 2/3───────────────
         [ ] Buy milk
         [ ] Read the tmux changelog and try the…
         [✓] Send the invoice
@@ -1577,7 +1661,7 @@ mod tests {
         state.global.todo_wrap = true;
         let output = render_panel(&mut state, 40, 10);
         insta::assert_snapshot!(output, @"
-        ─ □ todos · 2/3─────────────────────────
+        ─ □ todos · default · 2/3───────────────
         [ ] Buy milk
         [ ] Read the tmux changelog and try the
             new paste behaviour
@@ -1601,7 +1685,7 @@ mod tests {
         }
         let output = render_panel(&mut state, 40, 10);
         insta::assert_snapshot!(output, @"
-        ─ □ todos · 2/3─────────────────────────
+        ─ □ todos · default · 2/3───────────────
         [ ] Buy milk
         [ ] Read the tmux changelog and try the
             new paste behaviour and then some
