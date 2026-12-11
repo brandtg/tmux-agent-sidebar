@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
 use super::{AppState, Focus, PopupOpResult, TodoScope};
-use crate::todo::TodoItem;
+use crate::todo::{DEFAULT_LIST_NAME, TodoItem, TodoList};
 
 /// One delete / clear-completed in the undo history. `items` keeps each
 /// removed item with its index into `TodoState.items` at the moment of
@@ -44,18 +44,27 @@ pub struct TodoEdit {
     pub original_text: String,
 }
 
-/// Manual TODO list state for one sidebar instance.
+/// Manual TODO lists state for one sidebar instance.
 ///
-/// The item list itself is shared across instances through the file
-/// backing `dir`; `visible` follows the shared panel state when the
-/// scope is global (the default), and `selected` plus the add-line
-/// buffer stay per-instance. `dir` is `None` in unit-test builds (and
-/// when no state directory is available), which keeps every mutation in
+/// The lists themselves are shared across instances through the file
+/// backing `dir` (one file, several `# name` sections); `visible`
+/// follows the shared panel state when the scope is global (the
+/// default), and `active`, `selected`, plus the add-line buffer stay
+/// per-instance. `dir` is `None` in unit-test builds (and when no
+/// state directory is available), which keeps every mutation in
 /// memory so the tests never touch the user's real list.
 #[derive(Debug, Clone, Default)]
 pub struct TodoState {
-    pub items: Vec<TodoItem>,
-    /// Selected item index into `items` (not into the visible subset).
+    /// Every list in the file, in file order. The implicit group of
+    /// items before the first `#` header is `named: false` and reports
+    /// the `default` name.
+    pub lists: Vec<TodoList>,
+    /// Index into `lists` of the list this instance is viewing and
+    /// editing. Per-instance, like `selected`; preserved by name
+    /// across external reloads when the file still contains it.
+    pub active: usize,
+    /// Selected item index into the active list's items (not into the
+    /// visible subset).
     pub selected: usize,
     /// Panel visibility. Mirrors the shared `@sidebar_todo_visible` value
     /// when the panel scope is global (the default), so opening the panel
@@ -170,22 +179,85 @@ impl TodoState {
             .is_some_and(|(_, _, at)| at.elapsed() < Self::YANK_FEEDBACK_DURATION)
     }
 
-    /// Point this instance at a state directory and load its list.
-    /// Passing `None` keeps the list in memory.
+    /// Point this instance at a state directory and load its lists.
+    /// Passing `None` keeps the lists in memory.
     pub fn attach(&mut self, dir: Option<PathBuf>) {
         self.dir = dir;
         self.reload();
     }
 
-    /// Load the on-disk list, recording its stamp. A missing file is an
-    /// empty list, not an error.
+    /// The active list's items — every read-side helper (selection,
+    /// counts, wrap caches) is scoped to this slice, so the panel shows
+    /// and edits one list at a time.
+    pub fn items(&self) -> &[TodoItem] {
+        self.lists
+            .get(self.active)
+            .map(|list| list.items.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// The active list's display name: its header text, or `default`
+    /// for the implicit unnamed group (and for a file with no lists).
+    pub fn active_name(&self) -> &str {
+        self.lists
+            .get(self.active)
+            .map(TodoList::display_name)
+            .unwrap_or(DEFAULT_LIST_NAME)
+    }
+
+    /// Whether the panel has more than one list to cycle through.
+    pub fn multiple_lists(&self) -> bool {
+        self.lists.len() > 1
+    }
+
+    /// Make sure a list exists to mutate: a fresh (or wiped) file
+    /// parses to no lists, and the first item lands in the implicit
+    /// default group.
+    fn ensure_active_list(&mut self) {
+        if self.lists.is_empty() {
+            self.lists.push(TodoList {
+                name: DEFAULT_LIST_NAME.into(),
+                named: false,
+                items: Vec::new(),
+            });
+        }
+        if self.active >= self.lists.len() {
+            self.active = 0;
+        }
+    }
+
+    /// Replace the active list's items in memory. Test-fixture helper
+    /// (render and state tests build fixtures this way) and the
+    /// in-memory bootstrap for dir-less instances; it never touches
+    /// the backing file.
+    #[cfg(test)]
+    pub(crate) fn set_items(&mut self, items: Vec<TodoItem>) {
+        self.ensure_active_list();
+        self.lists[self.active].items = items;
+    }
+
+    /// Take a freshly loaded file: store the lists, keep the active
+    /// list by name when the file still contains it (an external edit
+    /// may have added or removed sections), else clamp to the first.
+    fn adopt(&mut self, lists: Vec<TodoList>) {
+        let previous = self.active_name().to_string();
+        self.lists = lists;
+        self.active = self
+            .lists
+            .iter()
+            .position(|list| list.display_name() == previous)
+            .unwrap_or(0);
+    }
+
+    /// Load the on-disk lists, recording the stamp. A missing file is
+    /// no lists, not an error.
     pub fn reload(&mut self) {
         let Some(dir) = self.dir.clone() else {
             return;
         };
         match crate::todo::load_in(&dir) {
-            Ok(items) => {
-                self.items = items;
+            Ok(lists) => {
+                self.adopt(lists);
                 self.file_stamp = crate::todo::stamp_in(&dir);
                 self.error = None;
             }
@@ -198,7 +270,7 @@ impl TodoState {
     /// Reload when another instance changed the file. Cheap enough to run
     /// once per refresh tick: one `stat` per second. An external change
     /// also clears the undo history: the stashed indices are relative to
-    /// this instance's own mutation sequence, and a list another
+    /// this instance's own mutation sequence, and a file another
     /// instance rewrote no longer matches them (restoring over newer
     /// external state would resurrect stale data).
     pub fn refresh_if_changed(&mut self, hide_completed: bool) {
@@ -212,8 +284,8 @@ impl TodoState {
         self.file_stamp = stamp;
         self.undo_stack.clear();
         match crate::todo::load_in(&dir) {
-            Ok(items) => {
-                self.items = items;
+            Ok(lists) => {
+                self.adopt(lists);
                 self.error = None;
                 self.reanchor_edit();
                 self.clamp_selection(hide_completed);
@@ -236,14 +308,14 @@ impl TodoState {
             return;
         };
         if self
-            .items
+            .items()
             .get(edit.index)
             .is_some_and(|item| item.text == edit.original_text)
         {
             return;
         }
         let matches: Vec<usize> = self
-            .items
+            .items()
             .iter()
             .enumerate()
             .filter(|(_, item)| item.text == edit.original_text)
@@ -259,14 +331,15 @@ impl TodoState {
         }
     }
 
-    /// Indices into `items` in display order: every open item (in
-    /// `items` order) first, then every completed item (in `items`
-    /// order) below it. With `hide_completed` on the completed section
-    /// is collapsed and only the open block is returned.
+    /// Indices into the active list's items in display order: every
+    /// open item (in item order) first, then every completed item (in
+    /// item order) below it. With `hide_completed` on the completed
+    /// section is collapsed and only the open block is returned.
     pub fn visible_indices(&self, hide_completed: bool) -> Vec<usize> {
-        let mut visible = Vec::with_capacity(self.items.len());
+        let items = self.items();
+        let mut visible = Vec::with_capacity(items.len());
         let mut done = Vec::new();
-        for (i, item) in self.items.iter().enumerate() {
+        for (i, item) in items.iter().enumerate() {
             if item.done {
                 done.push(i);
             } else {
@@ -280,7 +353,7 @@ impl TodoState {
     }
 
     pub fn open_count(&self) -> usize {
-        self.items.iter().filter(|item| !item.done).count()
+        self.items().iter().filter(|item| !item.done).count()
     }
 
     /// The memoized wrap for a visible item, when the cache matches this
@@ -292,7 +365,7 @@ impl TodoState {
             return None;
         }
         let entry = cache.entries.iter().find(|entry| entry.index == index)?;
-        if entry.text != self.items[index].text {
+        if entry.text != self.items()[index].text {
             return None;
         }
         Some((entry.lines.as_slice(), entry.is_resume))
@@ -323,7 +396,7 @@ impl TodoState {
                         .entries
                         .iter()
                         .find(|entry| entry.index == index)
-                        .is_none_or(|entry| entry.text != self.items[index].text)
+                        .is_none_or(|entry| entry.text != self.items()[index].text)
                 })
                 .collect()
         };
@@ -333,9 +406,14 @@ impl TodoState {
                 entries: Vec::new(),
             });
         }
+        // Clone the texts up front: the cache borrow below is live for
+        // the whole loop, so `self.items()` cannot be read inside it.
+        let texts: Vec<String> = misses
+            .iter()
+            .map(|&index| self.items()[index].text.clone())
+            .collect();
         if let Some(cache) = self.wrap_cache.as_mut() {
-            for index in misses {
-                let text = self.items[index].text.clone();
+            for (index, text) in misses.into_iter().zip(texts) {
                 let is_resume = crate::park::recognize_resume(&text).is_some();
                 let lines = crate::ui::text::wrap_flow(&text, text_width, text_width);
                 match cache.entries.iter_mut().find(|entry| entry.index == index) {
@@ -402,7 +480,7 @@ impl TodoState {
     }
 
     pub fn total_count(&self) -> usize {
-        self.items.len()
+        self.items().len()
     }
 
     /// Keep the selection on a visible item. When the selected item was
@@ -429,10 +507,10 @@ impl TodoState {
     /// The selected index when it points at an item the panel actually
     /// shows: `None` on an empty view (or a selection left pointing at a
     /// completed item the collapsed view hides). Every selected-item
-    /// mutation gates on this — indexing `items[self.selected]` directly
-    /// let `x`/`d`/`Space`/`y`/`r` silently delete, toggle, yank, or
-    /// launch hidden completed items on a visually empty panel (audit
-    /// B-20).
+    /// mutation gates on this — indexing the active list's items by
+    /// `self.selected` directly let `x`/`d`/`Space`/`y`/`r` silently
+    /// delete, toggle, yank, or launch hidden completed items on a
+    /// visually empty panel (audit B-20).
     pub fn selected_visible_index(&self, hide_completed: bool) -> Option<usize> {
         let selected = self.selected;
         self.visible_indices(hide_completed)
@@ -459,32 +537,59 @@ impl TodoState {
         true
     }
 
-    /// Toggle the checkbox of the item at `index`, persisting first when
-    /// a backing directory exists. On a persistence failure the change
-    /// still lands in memory so the UI stays responsive, and the error is
-    /// surfaced in the panel.
-    pub fn toggle(&mut self, index: usize, hide_completed: bool) {
-        if index >= self.items.len() {
-            return;
+    /// Switch to the next (`delta: 1`) or previous (`delta: -1`) list,
+    /// wrapping around. A no-op while there is only one list. The undo
+    /// history is dropped on a switch: its stashed indices are relative
+    /// to the list the removal happened in, and restoring them into
+    /// another list would resurrect items in the wrong place. Returns
+    /// whether the list changed.
+    pub fn cycle_list(&mut self, delta: isize, hide_completed: bool) -> bool {
+        if !self.multiple_lists() {
+            return false;
         }
+        let len = self.lists.len() as isize;
+        let next = (self.active as isize + delta).rem_euclid(len) as usize;
+        if next == self.active {
+            return false;
+        }
+        self.active = next;
+        self.undo_stack.clear();
+        self.clamp_selection(hide_completed);
+        true
+    }
+
+    /// Toggle the checkbox of the item at `index` (into the active
+    /// list), persisting first when a backing directory exists. On a
+    /// persistence failure the change still lands in memory so the UI
+    /// stays responsive, and the error is surfaced in the panel.
+    pub fn toggle(&mut self, index: usize, hide_completed: bool) {
+        let active = self.active;
         match self.dir.clone() {
             None => {
-                if let Some(item) = self.items.get_mut(index) {
+                if let Some(item) = self
+                    .lists
+                    .get_mut(active)
+                    .and_then(|list| list.items.get_mut(index))
+                {
                     item.done = !item.done;
                 }
             }
-            Some(dir) => match crate::todo::update_in(&dir, |items| {
-                if let Some(item) = items.get_mut(index) {
+            Some(dir) => match crate::todo::update_in(&dir, |lists| {
+                if let Some(item) = lists.get_mut(active).and_then(|l| l.items.get_mut(index)) {
                     item.done = !item.done;
                 }
             }) {
-                Ok(items) => {
-                    self.items = items;
+                Ok(lists) => {
+                    self.adopt(lists);
                     self.file_stamp = crate::todo::stamp_in(&dir);
                     self.error = None;
                 }
                 Err(err) => {
-                    if let Some(item) = self.items.get_mut(index) {
+                    if let Some(item) = self
+                        .lists
+                        .get_mut(active)
+                        .and_then(|list| list.items.get_mut(index))
+                    {
                         item.done = !item.done;
                     }
                     self.error = Some(format!("save failed: {err}"));
@@ -494,54 +599,82 @@ impl TodoState {
         self.clamp_selection(hide_completed);
     }
 
-    /// Append an item and select it.
+    /// The file-side list to mutate inside an `update_in` closure,
+    /// bootstrapping the implicit default group when the file has no
+    /// lists yet (a fresh file parses to none, and an add must land
+    /// somewhere). Only `add` uses this; the index-guarded mutations
+    /// skip instead of landing on a clamped, possibly wrong list when a
+    /// concurrent edit restructured the file.
+    fn file_list(lists: &mut Vec<TodoList>, active: usize) -> Option<&mut TodoList> {
+        if lists.is_empty() {
+            lists.push(TodoList {
+                name: DEFAULT_LIST_NAME.into(),
+                named: false,
+                items: Vec::new(),
+            });
+        }
+        let index = active.min(lists.len() - 1);
+        lists.get_mut(index)
+    }
+
+    /// Append an item to the active list and select it.
     pub fn add(&mut self, text: String) {
         let text = text.trim().to_string();
         if text.is_empty() {
             return;
         }
+        self.ensure_active_list();
+        let active = self.active;
         let item = TodoItem { text, done: false };
         match self.dir.clone() {
-            None => self.items.push(item),
-            Some(dir) => match crate::todo::update_in(&dir, |items| items.push(item.clone())) {
-                Ok(items) => {
-                    self.items = items;
+            None => self.lists[active].items.push(item),
+            Some(dir) => match crate::todo::update_in(&dir, |lists| {
+                if let Some(list) = Self::file_list(lists, active) {
+                    list.items.push(item.clone());
+                }
+            }) {
+                Ok(lists) => {
+                    self.adopt(lists);
                     self.file_stamp = crate::todo::stamp_in(&dir);
                     self.error = None;
                 }
                 Err(err) => {
-                    self.items.push(item);
+                    self.lists[active].items.push(item);
                     self.error = Some(format!("save failed: {err}"));
                 }
             },
         }
-        self.selected = self.items.len().saturating_sub(1);
+        self.selected = self.items().len().saturating_sub(1);
     }
 
-    /// Delete every completed item (both visible and hidden), recording
-    /// them in the undo history with their indices at removal time.
-    /// Returns the removed items in file order; empty when there was
-    /// nothing to clear (and no entry was recorded).
+    /// Delete every completed item of the active list (both visible and
+    /// hidden), recording them in the undo history with their indices at
+    /// removal time. Returns the removed items in file order; empty when
+    /// there was nothing to clear (and no entry was recorded).
     pub fn clear_completed(&mut self, hide_completed: bool) -> Vec<(usize, TodoItem)> {
-        if !self.items.iter().any(|item| item.done) {
+        if !self.items().iter().any(|item| item.done) {
             return Vec::new();
         }
+        self.ensure_active_list();
+        let active = self.active;
         let mut landed = false;
         let removed = match self.dir.clone() {
             None => {
                 landed = true;
-                let removed = Self::completed_entries(&self.items);
-                self.items.retain(|item| !item.done);
+                let removed = Self::completed_entries(&self.lists[active].items);
+                self.lists[active].items.retain(|item| !item.done);
                 removed
             }
             Some(dir) => {
                 let mut disk = Vec::new();
-                match crate::todo::update_in(&dir, |items| {
-                    disk = Self::completed_entries(items);
-                    items.retain(|item| !item.done);
+                match crate::todo::update_in(&dir, |lists| {
+                    if let Some(list) = lists.get_mut(active) {
+                        disk = Self::completed_entries(&list.items);
+                        list.items.retain(|item| !item.done);
+                    }
                 }) {
-                    Ok(items) => {
-                        self.items = items;
+                    Ok(lists) => {
+                        self.adopt(lists);
                         self.file_stamp = crate::todo::stamp_in(&dir);
                         self.error = None;
                         landed = true;
@@ -552,8 +685,8 @@ impl TodoState {
                         // only — the file still holds the completed
                         // items, so the undo must restore memory-only
                         // instead of writing a second copy back.
-                        let removed = Self::completed_entries(&self.items);
-                        self.items.retain(|item| !item.done);
+                        let removed = Self::completed_entries(&self.lists[active].items);
+                        self.lists[active].items.retain(|item| !item.done);
                         self.error = Some(format!("save failed: {err}"));
                         removed
                     }
@@ -567,53 +700,61 @@ impl TodoState {
         removed
     }
 
-    /// Replace the text of the item at `index`, persisting first.
-    /// Whitespace-only text is ignored. `expected_original` guards the
-    /// shared file against a shifted list: when the item at `index` no
-    /// longer holds the text the edit started from, the write is
-    /// refused and `false` returned — the commit must never land on
-    /// whatever moved into place (audit 2026-11-19 B3).
+    /// Replace the text of the item at `index` (into the active list),
+    /// persisting first. Whitespace-only text is ignored.
+    /// `expected_original` guards the shared file against a shifted
+    /// list: when the item at `index` no longer holds the text the edit
+    /// started from, the write is refused and `false` returned — the
+    /// commit must never land on whatever moved into place (audit
+    /// 2026-11-19 B3).
     pub fn set_text(&mut self, index: usize, text: String, expected_original: &str) -> bool {
         let text = text.trim().to_string();
-        if text.is_empty() || index >= self.items.len() {
+        if text.is_empty() || index >= self.items().len() {
             return false;
         }
+        self.ensure_active_list();
+        let active = self.active;
         match self.dir.clone() {
             None => {
                 if self
-                    .items
-                    .get(index)
+                    .lists
+                    .get(active)
+                    .and_then(|list| list.items.get(index))
                     .is_none_or(|item| item.text != expected_original)
                 {
                     return false;
                 }
-                if let Some(item) = self.items.get_mut(index) {
-                    item.text = text;
-                }
+                self.lists[active].items[index].text = text;
                 true
             }
             Some(dir) => {
                 let mut wrote = false;
-                match crate::todo::update_in(&dir, |items| {
-                    if let Some(item) = items.get_mut(index) {
+                match crate::todo::update_in(&dir, |lists| {
+                    if let Some(item) = lists
+                        .get_mut(active)
+                        .and_then(|list| list.items.get_mut(index))
+                    {
                         if item.text == expected_original {
                             item.text = text.clone();
                             wrote = true;
                         }
                     }
                 }) {
-                    Ok(items) => {
-                        self.items = items;
+                    Ok(lists) => {
+                        self.adopt(lists);
                         self.file_stamp = crate::todo::stamp_in(&dir);
                         self.error = None;
                         wrote
                     }
                     Err(err) => {
-                        if let Some(item) = self.items.get(index) {
-                            if item.text == expected_original {
-                                self.items[index].text = text;
-                                wrote = true;
-                            }
+                        if self
+                            .lists
+                            .get(active)
+                            .and_then(|list| list.items.get(index))
+                            .is_some_and(|item| item.text == expected_original)
+                        {
+                            self.lists[active].items[index].text = text;
+                            wrote = true;
                         }
                         self.error = Some(format!("save failed: {err}"));
                         wrote
@@ -623,31 +764,36 @@ impl TodoState {
         }
     }
 
-    /// Delete the item at `index`, recording it in the undo history.
-    /// Returns the deleted item, or `None` when nothing was deleted
-    /// (bad index, or a concurrent edit that already removed the file
-    /// slot) — no history entry is recorded in that case.
+    /// Delete the item at `index` (into the active list), recording it
+    /// in the undo history. Returns the deleted item, or `None` when
+    /// nothing was deleted (bad index, or a concurrent edit that already
+    /// removed the file slot) — no history entry is recorded in that
+    /// case.
     pub fn delete(&mut self, index: usize, hide_completed: bool) -> Option<TodoItem> {
-        if index >= self.items.len() {
+        if index >= self.items().len() {
             return None;
         }
+        self.ensure_active_list();
+        let active = self.active;
         let mut landed = false;
         let removed = match self.dir.clone() {
             None => {
                 landed = true;
-                Some((index, self.items.remove(index)))
+                Some((index, self.lists[active].items.remove(index)))
             }
             Some(dir) => {
                 let mut removed = None;
-                match crate::todo::update_in(&dir, |items| {
-                    if index < items.len() {
-                        removed = Some((index, items.remove(index)));
+                match crate::todo::update_in(&dir, |lists| {
+                    if let Some(list) = lists.get_mut(active)
+                        && index < list.items.len()
+                    {
+                        removed = Some((index, list.items.remove(index)));
                     }
                 }) {
-                    Ok(items) => {
+                    Ok(lists) => {
                         // A concurrent edit that shrank the file skips
                         // the removal; the fresh file wins (no undo).
-                        self.items = items;
+                        self.adopt(lists);
                         self.file_stamp = crate::todo::stamp_in(&dir);
                         self.error = None;
                         landed = true;
@@ -658,7 +804,7 @@ impl TodoState {
                         // only — the file still holds the item, so the
                         // undo must restore memory-only instead of
                         // writing a second copy back (`TodoUndo::landed`).
-                        let item = self.items.remove(index);
+                        let item = self.lists[active].items.remove(index);
                         self.error = Some(format!("save failed: {err}"));
                         Some((index, item))
                     }
@@ -666,7 +812,7 @@ impl TodoState {
             }
         };
         // A concurrent edit that shrank the file skipped the removal and
-        // left a shorter `items` behind; keep the selection pinned before
+        // left a shorter list behind; keep the selection pinned before
         // either return — the `?` included.
         if let Some((index, item)) = removed {
             // Advance within the completed block when a completed item
@@ -701,12 +847,12 @@ impl TodoState {
         }
         // Rank of the deleted item among the completed items that came
         // before it — the position it held in the completed block.
-        let rank = self.items[..deleted.min(self.items.len())]
+        let items = self.items();
+        let rank = items[..deleted.min(items.len())]
             .iter()
             .filter(|item| item.done)
             .count();
-        let done: Vec<usize> = self
-            .items
+        let done: Vec<usize> = items
             .iter()
             .enumerate()
             .filter(|(_, item)| item.done)
@@ -766,30 +912,39 @@ impl TodoState {
             self.undo_stack.clear();
             return TodosUndo::Stale;
         }
+        self.ensure_active_list();
+        let active = self.active;
         let undo = self.undo_stack.pop().expect("the stack is non-empty");
         let mut entries = undo.items;
         entries.sort_unstable_by_key(|(index, _)| *index);
-        let restore = |items: &mut Vec<TodoItem>| {
+        let restore = |lists: &mut Vec<TodoList>| {
+            // The unnamed default group vanishes from the file when it
+            // empties out (no header to keep it), so a restore into it
+            // must be able to recreate it — same must-land semantics as
+            // `add`.
+            let Some(list) = Self::file_list(lists, active) else {
+                return;
+            };
             for (rank, (index, item)) in entries.iter().enumerate().rev() {
                 // `rank` stashed entries sit earlier in the original
                 // order and are still missing, each shifting this slot
                 // left by one.
-                let position = (index - rank).min(items.len());
-                items.insert(position, item.clone());
+                let position = (index - rank).min(list.items.len());
+                list.items.insert(position, item.clone());
             }
         };
         match self.dir.clone() {
-            None => restore(&mut self.items),
+            None => restore(&mut self.lists),
             // The removal reached the file: the restore is a write like
             // any other mutation.
             Some(dir) if undo.landed => match crate::todo::update_in(&dir, restore) {
-                Ok(items) => {
-                    self.items = items;
+                Ok(lists) => {
+                    self.adopt(lists);
                     self.file_stamp = crate::todo::stamp_in(&dir);
                     self.error = None;
                 }
                 Err(err) => {
-                    restore(&mut self.items);
+                    restore(&mut self.lists);
                     self.error = Some(format!("save failed: {err}"));
                 }
             },
@@ -805,7 +960,8 @@ impl TodoState {
         TodosUndo::Restored
     }
 
-    /// The completed items with their indices into `items`.
+    /// The completed items with their indices into the active list's
+    /// items.
     fn completed_entries(items: &[TodoItem]) -> Vec<(usize, TodoItem)> {
         items
             .iter()
@@ -816,11 +972,12 @@ impl TodoState {
     }
 
     /// Move the item at `index` one position up or down **within the open
-    /// block**: it swaps with its open neighbor in file order, so a
-    /// completed item may sit between them, but the moved item never
-    /// enters or crosses the completed block (done items are a
-    /// graveyard, not reorderable work). A move of a completed item, a
-    /// bad index, or a move at the block boundary is a no-op.
+    /// block of the active list**: it swaps with its open neighbor in
+    /// file order, so a completed item may sit between them, but the
+    /// moved item never enters or crosses the completed block (done
+    /// items are a graveyard, not reorderable work). A move of a
+    /// completed item, a bad index, or a move at the block boundary is a
+    /// no-op.
     ///
     /// Persists through `update_in` when a backing directory exists; on a
     /// persistence failure the swap still lands in memory and the error is
@@ -830,7 +987,7 @@ impl TodoState {
     /// is accepted for now (no stable IDs in the file format).
     pub fn move_item(&mut self, index: usize, delta: isize) -> Option<usize> {
         let open: Vec<usize> = self
-            .items
+            .items()
             .iter()
             .enumerate()
             .filter(|(_, item)| !item.done)
@@ -844,29 +1001,34 @@ impl TodoState {
             return None;
         }
         let partner = open[target as usize];
+        self.ensure_active_list();
+        let active = self.active;
         let moved = match self.dir.clone() {
             None => {
-                self.items.swap(index, partner);
+                self.lists[active].items.swap(index, partner);
                 true
             }
             Some(dir) => {
                 let swapped = &mut false;
-                match crate::todo::update_in(&dir, |items| {
-                    if index < items.len() && partner < items.len() {
-                        items.swap(index, partner);
+                match crate::todo::update_in(&dir, |lists| {
+                    if let Some(list) = lists.get_mut(active)
+                        && index < list.items.len()
+                        && partner < list.items.len()
+                    {
+                        list.items.swap(index, partner);
                         *swapped = true;
                     }
                 }) {
-                    Ok(items) => {
+                    Ok(lists) => {
                         // A concurrent edit that shrank the file skips the
                         // swap; the fresh file then wins (the move is lost).
-                        self.items = items;
+                        self.adopt(lists);
                         self.file_stamp = crate::todo::stamp_in(&dir);
                         self.error = None;
                         *swapped
                     }
                     Err(err) => {
-                        self.items.swap(index, partner);
+                        self.lists[active].items.swap(index, partner);
                         self.error = Some(format!("save failed: {err}"));
                         true
                     }
@@ -1016,6 +1178,22 @@ impl AppState {
         moved
     }
 
+    /// Tab / Shift+Tab: cycle to the next (`delta: 1`) or previous
+    /// (`delta: -1`) list. A no-op with fewer than two lists (Tab stays
+    /// inert, as before the feature). The viewport restarts at the top
+    /// of the new list — a stale offset into another list's rows would
+    /// show a blank or misplaced window for a frame.
+    pub fn cycle_todo_list(&mut self, delta: isize) -> bool {
+        let moved = self
+            .todos
+            .cycle_list(delta, self.global.todo_hide_completed);
+        if moved {
+            self.scrolls.todos.offset = 0;
+            self.scrolls.todos.follow_selection = true;
+        }
+        moved
+    }
+
     /// Move the selected item one position up or down within the open
     /// block; the selection follows it. A no-op for a completed
     /// selection, an empty list, or a boundary position.
@@ -1125,7 +1303,7 @@ impl AppState {
         else {
             return false;
         };
-        let Some(text) = self.todos.items.get(index).map(|item| item.text.clone()) else {
+        let Some(text) = self.todos.items().get(index).map(|item| item.text.clone()) else {
             return false;
         };
         let ok = crate::clipboard::copy_to_clipboard(&text);
@@ -1166,7 +1344,7 @@ impl AppState {
         else {
             return;
         };
-        let Some(item) = self.todos.items.get(index) else {
+        let Some(item) = self.todos.items().get(index) else {
             return;
         };
         let text = item.text.clone();
@@ -1253,7 +1431,7 @@ impl AppState {
         else {
             return;
         };
-        let Some(text) = self.todos.items.get(index).map(|item| item.text.clone()) else {
+        let Some(text) = self.todos.items().get(index).map(|item| item.text.clone()) else {
             return;
         };
         self.open_spawn_input_from_selection_with(text, true);
@@ -1353,20 +1531,21 @@ impl AppState {
     /// covers the mouse's click-to-edit path, which routes through here.
     pub fn begin_todo_edit(&mut self) {
         let index = self.todos.selected;
-        let Some(item) = self.todos.items.get(index) else {
+        let Some(item) = self.todos.items().get(index) else {
             return;
         };
         if item.done {
             return;
         }
         let input = item.text.clone();
+        let original_text = input.clone();
         let cursor = input.chars().count();
         self.todos.adding = None;
         self.todos.editing = Some(TodoEdit {
             index,
             input,
             cursor,
-            original_text: item.text.clone(),
+            original_text,
         });
     }
 
@@ -1446,7 +1625,7 @@ impl AppState {
             self.todo_input_pop_char();
             return;
         }
-        let Some(target) = self.todos.items.iter().rposition(|item| !item.done) else {
+        let Some(target) = self.todos.items().iter().rposition(|item| !item.done) else {
             return;
         };
         self.todos.selected = target;
@@ -1554,10 +1733,20 @@ mod tests {
 
     fn state_with(items: Vec<TodoItem>) -> AppState {
         let mut state = AppState::new("%99".into());
-        state.todos.items = items;
+        state.todos.set_items(items);
         state.todos.visible = true;
         state.focus_state.focus = Focus::Todos;
         state
+    }
+
+    /// Flatten the file's lists to its items, for tests that assert on
+    /// what the on-disk file holds.
+    fn file_items(path: &std::path::Path) -> Vec<TodoItem> {
+        crate::todo::load_in(path)
+            .unwrap()
+            .into_iter()
+            .flat_map(|list| list.items)
+            .collect()
     }
 
     #[test]
@@ -1565,7 +1754,7 @@ mod tests {
         let state = AppState::new("%99".into());
         assert!(!state.todos.visible);
         assert!(!state.global.todo_visible);
-        assert!(state.todos.items.is_empty());
+        assert!(state.todos.items().is_empty());
         assert!(state.todos.dir.is_none());
     }
 
@@ -1733,7 +1922,7 @@ mod tests {
 
         state.toggle_todo_selected();
 
-        assert!(!state.todos.items[1].done);
+        assert!(!state.todos.items()[1].done);
         assert_eq!(
             state.todos.selected, 1,
             "the item stays selected, now inside the open block"
@@ -1751,7 +1940,7 @@ mod tests {
         state.global.todo_hide_completed = true;
 
         state.toggle_todo_selected();
-        assert!(state.todos.items[0].done);
+        assert!(state.todos.items()[0].done);
         assert_eq!(
             state.todos.selected, 1,
             "selection moves to the next open item"
@@ -1782,11 +1971,11 @@ mod tests {
             cursor: 13,
             original_text: "two".into(),
         });
-        state.todos.items[1].text = "three".into();
+        state.todos.lists[0].items[1].text = "three".into();
 
         state.commit_todo_edit();
 
-        assert_eq!(state.todos.items[1].text, "three");
+        assert_eq!(state.todos.items()[1].text, "three");
         assert!(state.todos.editing.is_none());
         assert!(state.flash.is_some(), "the refusal is surfaced");
     }
@@ -1803,7 +1992,7 @@ mod tests {
 
         state.commit_todo_edit();
 
-        assert_eq!(state.todos.items[1].text, "two rewritten");
+        assert_eq!(state.todos.items()[1].text, "two rewritten");
         assert!(state.flash.is_none());
     }
 
@@ -1817,7 +2006,7 @@ mod tests {
             original_text: "c".into(),
         });
         // Another instance deleted "b"; "c" moved up one row.
-        state.todos.items.remove(1);
+        state.todos.lists[0].items.remove(1);
 
         state.todos.reanchor_edit();
 
@@ -1880,8 +2069,8 @@ mod tests {
         }
         state.commit_todo_add();
 
-        assert_eq!(state.todos.items.len(), 2);
-        assert_eq!(state.todos.items[1].text, "new task");
+        assert_eq!(state.todos.items().len(), 2);
+        assert_eq!(state.todos.items()[1].text, "new task");
         assert_eq!(state.todos.selected, 1);
         assert_eq!(
             state.todos.adding.as_deref(),
@@ -1904,16 +2093,16 @@ mod tests {
         }
         state.commit_todo_add();
 
-        assert_eq!(state.todos.items.len(), 2);
-        assert_eq!(state.todos.items[0].text, "first");
-        assert_eq!(state.todos.items[1].text, "second");
+        assert_eq!(state.todos.items().len(), 2);
+        assert_eq!(state.todos.items()[0].text, "first");
+        assert_eq!(state.todos.items()[1].text, "second");
         assert_eq!(state.todos.selected, 1);
         assert_eq!(state.todos.adding.as_deref(), Some(""));
 
         // Esc ends the streak without adding the empty line.
         state.todo_escape();
         assert!(state.todos.adding.is_none());
-        assert_eq!(state.todos.items.len(), 2);
+        assert_eq!(state.todos.items().len(), 2);
     }
 
     #[test]
@@ -1922,7 +2111,7 @@ mod tests {
         state.begin_todo_add();
         state.todo_input_push_char(' ');
         state.commit_todo_add();
-        assert!(state.todos.items.is_empty());
+        assert!(state.todos.items().is_empty());
         assert_eq!(
             state.todos.adding, None,
             "Enter on an empty line ends the streak, like Google's empty Return"
@@ -1955,7 +2144,7 @@ mod tests {
 
         state.commit_todo_edit_and_next();
 
-        assert_eq!(state.todos.items[0].text, "renamed", "the edit saved");
+        assert_eq!(state.todos.items()[0].text, "renamed", "the edit saved");
         assert!(state.todos.editing.is_none());
         assert_eq!(
             state.todos.adding.as_deref(),
@@ -1969,8 +2158,8 @@ mod tests {
             state.todo_input_push_char(c);
         }
         state.commit_todo_add();
-        assert_eq!(state.todos.items.len(), 2);
-        assert_eq!(state.todos.items[1].text, "next");
+        assert_eq!(state.todos.items().len(), 2);
+        assert_eq!(state.todos.items()[1].text, "next");
         assert_eq!(state.todos.adding.as_deref(), Some(""));
 
         // Enter on the empty buffer finishes the streak.
@@ -1993,7 +2182,7 @@ mod tests {
         }
         state.commit_todo_edit();
 
-        assert_eq!(state.todos.items[0].text, "new text");
+        assert_eq!(state.todos.items()[0].text, "new text");
         assert!(state.todos.editing.is_none());
     }
 
@@ -2307,7 +2496,7 @@ mod tests {
         state.todo_input_clear();
         state.commit_todo_edit();
 
-        assert_eq!(state.todos.items[0].text, "keep me");
+        assert_eq!(state.todos.items()[0].text, "keep me");
         assert!(state.todos.editing.is_none());
     }
 
@@ -2323,8 +2512,8 @@ mod tests {
             state.todos.editing.is_none(),
             "the editor never opens on struck-through text"
         );
-        assert_eq!(state.todos.items[1].text, "b");
-        assert!(state.todos.items[1].done);
+        assert_eq!(state.todos.items()[1].text, "b");
+        assert!(state.todos.items()[1].done);
     }
 
     #[test]
@@ -2338,7 +2527,8 @@ mod tests {
 
         assert!(state.todos.editing.is_none());
         assert_eq!(
-            state.todos.items[0].text, "original!",
+            state.todos.items()[0].text,
+            "original!",
             "Esc saves the edit instead of discarding it"
         );
         assert_eq!(state.focus_state.focus, Focus::Todos);
@@ -2358,7 +2548,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -2375,7 +2565,7 @@ mod tests {
         state.todo_escape();
 
         assert!(state.todos.adding.is_none());
-        assert_eq!(state.todos.items.len(), 1, "nothing was created");
+        assert_eq!(state.todos.items().len(), 1, "nothing was created");
     }
 
     #[test]
@@ -2393,14 +2583,14 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
             vec!["c", "b", "a", "d"],
             "c swaps with a across the done b; done items stay put"
         );
-        assert!(state.todos.items[1].done);
+        assert!(state.todos.items()[1].done);
         assert_eq!(state.todos.selected, 0, "selection follows the moved item");
     }
 
@@ -2417,7 +2607,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -2439,7 +2629,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -2451,7 +2641,7 @@ mod tests {
     fn move_item_rejects_bad_indexes_and_empty_lists() {
         let mut todos = TodoState::default();
         assert!(todos.move_item(0, 1).is_none(), "empty list");
-        todos.items = vec![item("a", false), item("b", true)];
+        todos.set_items(vec![item("a", false), item("b", true)]);
         assert!(todos.move_item(5, 1).is_none(), "bad index");
         assert!(
             todos.move_item(1, 1).is_none(),
@@ -2475,7 +2665,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -2484,8 +2674,8 @@ mod tests {
         );
         assert_eq!(state.todos.selected, 2);
         assert_eq!(
-            crate::todo::load_in(tmp.path()).unwrap(),
-            state.todos.items,
+            file_items(tmp.path()),
+            state.todos.items(),
             "the on-disk file agrees with memory"
         );
     }
@@ -2503,9 +2693,9 @@ mod tests {
 
         state.clear_completed_todos();
 
-        assert_eq!(state.todos.items.len(), 2);
-        assert_eq!(state.todos.items[0].text, "a");
-        assert_eq!(state.todos.items[1].text, "c");
+        assert_eq!(state.todos.items().len(), 2);
+        assert_eq!(state.todos.items()[0].text, "a");
+        assert_eq!(state.todos.items()[1].text, "c");
         assert_eq!(state.todos.selected, 1);
     }
 
@@ -2514,7 +2704,7 @@ mod tests {
         let mut state = state_with(vec![item("a", false), item("b", false)]);
         state.todos.selected = 1;
         state.delete_todo_selected();
-        assert_eq!(state.todos.items.len(), 1);
+        assert_eq!(state.todos.items().len(), 1);
         assert_eq!(state.todos.selected, 0);
     }
 
@@ -2546,7 +2736,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -2566,7 +2756,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -2593,7 +2783,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -2685,7 +2875,8 @@ mod tests {
             Some("not a resume command")
         );
         assert_eq!(
-            state.todos.items[0].text, "Buy milk",
+            state.todos.items()[0].text,
+            "Buy milk",
             "the item is never modified"
         );
 
@@ -2710,10 +2901,10 @@ mod tests {
         state.resume_todo_selected();
         assert!(state.flash.is_some());
         assert_eq!(
-            state.todos.items[0].text,
+            state.todos.items()[0].text,
             "claude --resume f4ac0121-58e7-4d9c-a5c6-e0db65c6c49e"
         );
-        assert!(!state.todos.items[0].done);
+        assert!(!state.todos.items()[0].done);
     }
 
     #[test]
@@ -2942,7 +3133,7 @@ mod tests {
         state.todos.selected = 1;
 
         state.delete_todo_selected();
-        assert_eq!(state.todos.items.len(), 2);
+        assert_eq!(state.todos.items().len(), 2);
         assert!(
             !state.todos.undo_stack.is_empty(),
             "the delete stashes the item"
@@ -2953,7 +3144,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -2974,19 +3165,19 @@ mod tests {
         ]);
 
         state.clear_completed_todos();
-        assert_eq!(state.todos.items.len(), 2);
+        assert_eq!(state.todos.items().len(), 2);
 
         state.undo_todo_last();
 
         assert_eq!(
-            state.todos.items.len(),
+            state.todos.items().len(),
             4,
             "the file order comes back whole"
         );
-        assert!(state.todos.items[0].done && state.todos.items[0].text == "a");
-        assert!(!state.todos.items[1].done && state.todos.items[1].text == "b");
-        assert!(state.todos.items[2].done && state.todos.items[2].text == "c");
-        assert!(!state.todos.items[3].done && state.todos.items[3].text == "d");
+        assert!(state.todos.items()[0].done && state.todos.items()[0].text == "a");
+        assert!(!state.todos.items()[1].done && state.todos.items()[1].text == "b");
+        assert!(state.todos.items()[2].done && state.todos.items()[2].text == "c");
+        assert!(!state.todos.items()[3].done && state.todos.items()[3].text == "d");
         assert!(state.todos.undo_stack.is_empty());
     }
 
@@ -3006,7 +3197,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -3018,7 +3209,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -3031,7 +3222,7 @@ mod tests {
     fn undo_with_no_pending_stash_is_a_no_op() {
         let mut state = state_with(vec![item("a", false)]);
         assert!(!state.undo_todo_last());
-        assert_eq!(state.todos.items.len(), 1);
+        assert_eq!(state.todos.items().len(), 1);
         assert!(state.todos.undo_stack.is_empty());
     }
 
@@ -3052,7 +3243,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -3068,7 +3259,7 @@ mod tests {
 
         state.delete_todo_selected();
 
-        assert_eq!(state.todos.items.len(), 1);
+        assert_eq!(state.todos.items().len(), 1);
         assert!(
             state.flash.is_none(),
             "the list changing is the feedback; no banner"
@@ -3097,7 +3288,7 @@ mod tests {
         assert!(state.todos.undo_stack.is_empty());
         assert!(state.flash.is_none(), "an empty-list delete is a no-op");
 
-        state.todos.items = vec![item("open", false)];
+        state.todos.set_items(vec![item("open", false)]);
         state.clear_completed_todos();
         assert!(state.todos.undo_stack.is_empty());
         assert!(state.flash.is_none(), "a no-completed clear is a no-op");
@@ -3113,22 +3304,22 @@ mod tests {
         state.todos.add("c".into());
         state.todos.selected = 1;
         state.delete_todo_selected();
-        assert_eq!(crate::todo::load_in(tmp.path()).unwrap().len(), 2);
+        assert_eq!(file_items(tmp.path()).len(), 2);
 
         state.undo_todo_last();
 
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
             vec!["a", "b", "c"]
         );
         assert_eq!(
-            crate::todo::load_in(tmp.path()).unwrap(),
-            state.todos.items,
+            file_items(tmp.path()),
+            state.todos.items(),
             "the on-disk file agrees with memory after the restore"
         );
     }
@@ -3144,14 +3335,14 @@ mod tests {
         state.todos.toggle(1, false);
 
         state.clear_completed_todos();
-        assert!(state.todos.items.is_empty());
+        assert!(state.todos.items().is_empty());
 
         state.undo_todo_last();
 
-        assert_eq!(state.todos.items.len(), 2);
-        assert!(state.todos.items[0].done && state.todos.items[0].text == "a");
-        assert!(state.todos.items[1].done && state.todos.items[1].text == "b");
-        assert_eq!(crate::todo::load_in(tmp.path()).unwrap(), state.todos.items,);
+        assert_eq!(state.todos.items().len(), 2);
+        assert!(state.todos.items()[0].done && state.todos.items()[0].text == "a");
+        assert!(state.todos.items()[1].done && state.todos.items()[1].text == "b");
+        assert_eq!(file_items(tmp.path()), state.todos.items(),);
     }
 
     #[test]
@@ -3171,7 +3362,7 @@ mod tests {
         std::fs::create_dir(tmp.path().join("todos.lock")).unwrap();
 
         state.delete_todo_selected();
-        assert_eq!(state.todos.items.len(), 2, "the delete applied in memory");
+        assert_eq!(state.todos.items().len(), 2, "the delete applied in memory");
         assert!(state.todos.error.is_some(), "the save failure is surfaced");
 
         state.undo_todo_last();
@@ -3179,7 +3370,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -3187,7 +3378,7 @@ mod tests {
             "memory is restored"
         );
         assert_eq!(
-            crate::todo::load_in(tmp.path()).unwrap(),
+            file_items(tmp.path()),
             vec![item("a", false), item("b", false), item("c", false)],
             "the file never lost b, so the restore must not write a second copy"
         );
@@ -3210,11 +3401,13 @@ mod tests {
         // Another instance edits the list while the undo history is
         // pending; the per-tick refresh picks it up and clears the
         // history.
-        crate::todo::update_in(tmp.path(), |items| {
-            items.push(TodoItem {
-                text: "c".into(),
-                done: false,
-            });
+        crate::todo::update_in(tmp.path(), |lists| {
+            if let Some(list) = lists.first_mut() {
+                list.items.push(TodoItem {
+                    text: "c".into(),
+                    done: false,
+                });
+            }
         })
         .unwrap();
         state
@@ -3226,7 +3419,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -3249,11 +3442,13 @@ mod tests {
         // Another instance writes while the per-tick stamp cache is still
         // stale: no refresh_if_changed runs, so the cached stamp still
         // matches the stash — the fresh stat at undo time must catch it.
-        crate::todo::update_in(tmp.path(), |items| {
-            items.push(TodoItem {
-                text: "c".into(),
-                done: false,
-            });
+        crate::todo::update_in(tmp.path(), |lists| {
+            if let Some(list) = lists.first_mut() {
+                list.items.push(TodoItem {
+                    text: "c".into(),
+                    done: false,
+                });
+            }
         })
         .unwrap();
 
@@ -3264,7 +3459,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -3272,7 +3467,7 @@ mod tests {
             "nothing is resurrected over the newer external state"
         );
         assert_eq!(
-            crate::todo::load_in(tmp.path()).unwrap().len(),
+            file_items(tmp.path()).len(),
             2,
             "the external write stands untouched"
         );
@@ -3310,7 +3505,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -3320,7 +3515,7 @@ mod tests {
 
         state.toggle_todo_selected();
         assert!(
-            state.todos.items[1].done,
+            state.todos.items()[1].done,
             "toggle must not resurrect the hidden item"
         );
 
@@ -3356,7 +3551,7 @@ mod tests {
 
         state.toggle_todo_selected();
         assert!(
-            !state.todos.items[0].done,
+            !state.todos.items()[0].done,
             "the shown item toggles back open"
         );
         assert_eq!(state.todos.selected_visible_index(false), Some(0));
@@ -3386,5 +3581,228 @@ mod tests {
         assert_eq!(state.todos.adding.as_deref(), Some("write docs "));
         state.todo_input_pop_word();
         assert_eq!(state.todos.adding.as_deref(), Some("write "));
+    }
+
+    // ─── Lists ─────────────────────────────────────────────────────────
+
+    fn list(name: &str, named: bool, items: Vec<TodoItem>) -> TodoList {
+        TodoList {
+            name: name.into(),
+            named,
+            items,
+        }
+    }
+
+    #[test]
+    fn the_unnamed_group_reports_default_and_a_header_reports_its_name() {
+        let mut state = state_with(vec![item("naked", false)]);
+        state.todos.lists.push(list("Work", true, vec![]));
+        assert_eq!(state.todos.active_name(), "default");
+        assert_eq!(state.todos.items().len(), 1);
+
+        state.todos.active = 1;
+        assert_eq!(state.todos.active_name(), "Work");
+        assert!(state.todos.items().is_empty());
+    }
+
+    #[test]
+    fn counts_are_scoped_to_the_active_list() {
+        let mut state = state_with(vec![item("a", false), item("b", true)]);
+        state.todos.lists.push(list(
+            "Work",
+            true,
+            vec![item("w", false), item("x", false), item("y", true)],
+        ));
+        assert_eq!(state.todos.open_count(), 1);
+        assert_eq!(state.todos.total_count(), 2);
+
+        state.todos.active = 1;
+        assert_eq!(state.todos.open_count(), 2);
+        assert_eq!(state.todos.total_count(), 3);
+    }
+
+    #[test]
+    fn add_lands_in_the_active_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("todos.txt"), "[ ] a\n# Work\n[ ] w\n").unwrap();
+        let mut state = AppState::new("%99".into());
+        state.todos.attach(Some(tmp.path().to_path_buf()));
+        state.todos.active = 1;
+        state.todos.selected = 0;
+
+        state.todos.add("w2".into());
+
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("todos.txt")).unwrap(),
+            "[ ] a\n# Work\n[ ] w\n[ ] w2\n",
+            "the item lands under the active list's header"
+        );
+        assert_eq!(state.todos.items().len(), 2);
+        assert_eq!(state.todos.selected, 1, "the new item is selected");
+    }
+
+    #[test]
+    fn add_to_a_fresh_file_starts_the_default_list_without_a_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = AppState::new("%99".into());
+        state.todos.attach(Some(tmp.path().to_path_buf()));
+
+        state.todos.add("first".into());
+
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("todos.txt")).unwrap(),
+            "[ ] first\n",
+            "a headerless file stays headerless"
+        );
+        assert_eq!(state.todos.active_name(), "default");
+    }
+
+    #[test]
+    fn mutations_stay_scoped_to_the_active_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("todos.txt"),
+            "[ ] a\n[ ] b\n# Work\n[ ] w\n",
+        )
+        .unwrap();
+        let mut state = AppState::new("%99".into());
+        state.todos.attach(Some(tmp.path().to_path_buf()));
+        state.todos.active = 1;
+
+        // Toggle the Work item; the default list's file lines are untouched.
+        state.todos.toggle(0, false);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("todos.txt")).unwrap(),
+            "[ ] a\n[ ] b\n# Work\n[✓] w\n"
+        );
+
+        // Delete it; the header survives with an empty list.
+        state.todos.delete(0, false);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("todos.txt")).unwrap(),
+            "[ ] a\n[ ] b\n# Work\n"
+        );
+    }
+
+    #[test]
+    fn cycling_wraps_and_clamps_the_selection() {
+        let mut state = state_with(vec![item("a", false), item("b", false)]);
+        state
+            .todos
+            .lists
+            .push(list("Work", true, vec![item("w", false)]));
+        state.todos.selected = 1;
+
+        assert!(state.todos.cycle_list(1, false));
+        assert_eq!(state.todos.active, 1);
+        assert_eq!(state.todos.active_name(), "Work");
+        assert_eq!(state.todos.selected, 0, "clamped onto the new list");
+
+        assert!(state.todos.cycle_list(1, false));
+        assert_eq!(state.todos.active, 0, "wraps around to the first list");
+
+        assert!(state.todos.cycle_list(-1, false));
+        assert_eq!(state.todos.active, 1, "Shift+Tab cycles backwards");
+    }
+
+    #[test]
+    fn cycling_is_inert_with_a_single_list() {
+        let mut state = state_with(vec![item("a", false)]);
+        assert!(!state.todos.cycle_list(1, false));
+        assert!(!state.todos.cycle_list(-1, false));
+        assert_eq!(state.todos.active, 0);
+    }
+
+    #[test]
+    fn cycling_clears_the_undo_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = AppState::new("%99".into());
+        state.todos.attach(Some(tmp.path().to_path_buf()));
+        state.todos.add("a".into());
+        state.todos.add("b".into());
+        state.todos.selected = 1;
+        state.delete_todo_selected();
+        assert_eq!(state.todos.undo_stack.len(), 1);
+
+        // A second list to cycle to; the stashed index belongs to the
+        // old list, so the switch must drop the history.
+        crate::todo::update_in(tmp.path(), |lists| {
+            lists.push(list("Work", true, vec![item("w", false)]));
+        })
+        .unwrap();
+        state.todos.reload();
+
+        assert!(state.todos.cycle_list(1, false));
+        assert!(state.todos.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn an_external_reload_keeps_the_active_list_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("todos.txt"), "[ ] a\n# Work\n[ ] w\n").unwrap();
+        let mut state = AppState::new("%99".into());
+        state.todos.attach(Some(tmp.path().to_path_buf()));
+        state.todos.active = 1;
+
+        // Another instance rewrites the file; Work is still there.
+        crate::todo::update_in(tmp.path(), |lists| {
+            if let Some(list) = lists.first_mut() {
+                list.items.push(item("a2", false));
+            }
+        })
+        .unwrap();
+        state.todos.refresh_if_changed(false);
+
+        assert_eq!(state.todos.active, 1);
+        assert_eq!(state.todos.active_name(), "Work");
+
+        // The list disappears: clamp to the first.
+        std::fs::write(tmp.path().join("todos.txt"), "[ ] a\n[ ] a2\n").unwrap();
+        state.todos.refresh_if_changed(false);
+        assert_eq!(state.todos.active, 0);
+        assert_eq!(state.todos.active_name(), "default");
+    }
+
+    #[test]
+    fn undo_restores_into_the_active_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("todos.txt"), "[ ] a\n# Work\n[ ] w\n").unwrap();
+        let mut state = AppState::new("%99".into());
+        state.todos.attach(Some(tmp.path().to_path_buf()));
+        state.todos.active = 1;
+        state.todos.selected = 0;
+
+        state.delete_todo_selected();
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("todos.txt")).unwrap(),
+            "[ ] a\n# Work\n"
+        );
+
+        assert!(state.undo_todo_last());
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("todos.txt")).unwrap(),
+            "[ ] a\n# Work\n[ ] w\n",
+            "the restore lands back under its own header"
+        );
+    }
+
+    #[test]
+    fn the_add_line_commits_into_the_active_list() {
+        let mut state = state_with(vec![item("a", false)]);
+        state.todos.lists.push(list("Work", true, vec![]));
+        state.todos.active = 1;
+
+        state.begin_todo_add();
+        for c in "work thing".chars() {
+            state.todo_input_push_char(c);
+        }
+        state.commit_todo_add();
+
+        assert_eq!(state.todos.items()[0].text, "work thing");
+        assert_eq!(
+            state.todos.lists[0].items.len(),
+            1,
+            "the default list is untouched"
+        );
     }
 }

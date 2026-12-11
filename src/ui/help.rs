@@ -63,6 +63,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("d / x", "Delete the selected task"),
             ("D", "Clear completed"),
             ("u / Ctrl-z", "Undo delete/clear"),
+            ("Tab / Shift+Tab", "Next / previous list"),
             ("H", "Show / hide completed"),
             ("w", "Wrap / truncate task text"),
             ("Esc", "Save / back to list"),
@@ -297,6 +298,7 @@ mod tests {
         │                    task                  │
         │ D                  Clear completed       │
         │ u / Ctrl-z         Undo delete/clear     │
+        │ Tab / Shift+Tab    Next / previous list  │
         │ H                  Show / hide completed │
         │ w                  Wrap / truncate task  │
         │                    text                  │
@@ -309,7 +311,6 @@ mod tests {
         │                    TODO section          │
         │ c                  Toggle compact view   │
         │ w                  List non-agent panes  │
-        │ ?                  Toggle this help      │
         ╰──────────────────────────────────────────╯
         ");
     }

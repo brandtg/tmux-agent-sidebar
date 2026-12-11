@@ -167,6 +167,15 @@ shared by every sidebar through `~/.local/state/tmux-agent-sidebar/todos.txt`
 (or `$XDG_STATE_HOME` when set). Completed items sink to the bottom of the
 list, struck through; `H` collapses the section (shared across open sidebars).
 
+The file holds multiple named lists, Google-Tasks style: a markdown-style
+header line (`# Work`) starts a list, and every item under it belongs to that
+list. Items before the first header form the implicit list, shown as
+`default` — renaming it is putting a header at the top of the file. Tab /
+Shift+Tab cycles through the lists while the panel has focus; the header
+always names the list in view, with its own open/total counts. A new list is
+created by hand-editing a header into the file (an empty named list survives
+rewrites), and `todo add` appends to the last list in the file.
+
 The panel's open/closed state is shared across every sidebar by default: open
 it in one tmux session and it opens in the others, so the same list stays in
 view as you jump between sessions. Set `@sidebar_todo_scope local` to keep the
@@ -197,6 +206,7 @@ Space completes; Esc backs out without creating anything.
 | `Enter` / `e` / `F2` | Edit the selected item's text; with no item selected, start a new one |
 | `Enter` (while editing or adding) | Save and start the next item; on an empty line, finish entry |
 | `Space`         | Toggle the selected item's checkbox                           |
+| `Tab` / `Shift+Tab` | Cycle to the next / previous list (inert with a single list) |
 | `y`             | Copy the selected item's text to the clipboard                |
 | `r`             | Resume a resume-shaped item (`claude --resume <id>`, `codex resume <id>`, `opencode -s <id>`) in a new window |
 | `x` / `d`       | Delete the selected item                                      |

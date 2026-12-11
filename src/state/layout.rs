@@ -1372,10 +1372,10 @@ mod tests {
         let mut state = two_group_state();
         state.layout.toolbar_row = 0;
         state.layout.line_to_row = vec![Some(0), Some(1)];
-        state.todos.items = vec![TodoItem {
+        state.todos.set_items(vec![TodoItem {
             text: "task".into(),
             done: false,
-        }];
+        }]);
         state.todos.selected = 0;
         state.begin_todo_edit();
         state.focus_state.focus = Focus::Todos;
@@ -1397,10 +1397,10 @@ mod tests {
             label: "backend".into(),
             shown_at: std::time::Instant::now(),
         });
-        state.todos.items = vec![TodoItem {
+        state.todos.set_items(vec![TodoItem {
             text: "task".into(),
             done: false,
-        }];
+        }]);
         state.todos.selected = 0;
         state.begin_todo_edit();
 
@@ -1422,10 +1422,10 @@ mod tests {
         // Audit B-38: clicking a selected TODO while an add draft was
         // open ran begin_todo_edit, silently discarding the draft.
         let mut state = two_group_state();
-        state.todos.items = vec![TodoItem {
+        state.todos.set_items(vec![TodoItem {
             text: "task".into(),
             done: false,
-        }];
+        }]);
         state.todos.visible = true;
         state.layout.todo_area = Rect::new(0, 5, 40, 3);
         state.begin_todo_add();
@@ -1508,7 +1508,7 @@ mod tests {
     /// rect.
     fn todo_click_state() -> AppState {
         let mut state = AppState::new("%99".into());
-        state.todos.items = vec![
+        state.todos.set_items(vec![
             TodoItem {
                 text: "Buy milk".into(),
                 done: false,
@@ -1517,7 +1517,7 @@ mod tests {
                 text: "Write the report".into(),
                 done: false,
             },
-        ];
+        ]);
         state.todos.visible = true;
         state.layout.todo_area = Rect::new(0, 2, 30, 4);
         state.layout.todo_row_targets = vec![
@@ -1541,7 +1541,7 @@ mod tests {
 
         state.handle_mouse_click(2, 1); // the marker column of item 0
 
-        assert!(state.todos.items[0].done, "the checkbox click toggles");
+        assert!(state.todos.items()[0].done, "the checkbox click toggles");
         assert_eq!(state.focus_state.focus, Focus::Todos);
         assert!(
             state.todos.editing.is_none(),
@@ -1562,7 +1562,7 @@ mod tests {
 
         assert_eq!(state.todos.selected, 1);
         assert_eq!(state.focus_state.focus, Focus::Todos);
-        assert!(!state.todos.items[1].done, "a text click must not toggle");
+        assert!(!state.todos.items()[1].done, "a text click must not toggle");
         assert!(
             state.todos.editing.is_none(),
             "the first click only selects"
@@ -1592,12 +1592,12 @@ mod tests {
     fn todo_checkbox_click_unchecks_a_done_item() {
         let mut state = todo_click_state();
         state.global.todo_hide_completed = false; // section expanded
-        state.todos.items[0].done = true;
+        state.todos.lists[0].items[0].done = true;
 
         state.handle_mouse_click(2, 3);
 
         assert!(
-            !state.todos.items[0].done,
+            !state.todos.items()[0].done,
             "the done block toggles from the mouse"
         );
         assert_eq!(
@@ -1610,7 +1610,7 @@ mod tests {
     fn todo_second_text_click_on_a_done_item_does_not_edit() {
         let mut state = todo_click_state();
         state.global.todo_hide_completed = false; // done block clickable
-        state.todos.items[0].done = true;
+        state.todos.lists[0].items[0].done = true;
         state.todos.selected = 1;
 
         state.handle_mouse_click(2, 5); // select the done item's text
@@ -1763,10 +1763,10 @@ mod tests {
             "the open edit must stay"
         );
         assert!(
-            !state.todos.items[0].done,
+            !state.todos.items()[0].done,
             "nothing toggles underneath the edit"
         );
-        assert!(!state.todos.items[1].done);
+        assert!(!state.todos.items()[1].done);
     }
 
     #[test]

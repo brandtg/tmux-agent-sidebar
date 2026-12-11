@@ -1,0 +1,90 @@
+# Named todo lists in todos.txt
+
+## Goal
+
+Multiple named lists inside the single `todos.txt`, Google-Tasks style. The
+panel title shows the active list: `todos · {name} · {open}/{total}`. Tab /
+Shift+Tab cycles lists while the panel is focused. The file stays one
+hand-editable plain-text file.
+
+## File format
+
+- A markdown-style ATX header line — one or more `#`, whitespace, a
+  non-empty name (`# Work`, `## Groceries`) — starts a new list. Every
+  checkbox line after it belongs to that list, until the next header.
+- Items before the first header form the implicit list, displayed as
+  `default`. Renaming it = putting a header at the top of the file
+  (`# Work` first → the panel shows `Work`, never forcing `default`).
+- `#` alone, `# ` (empty name), and `#tag` (no whitespace after the
+  hashes) remain ignored comment lines, matching markdown and the old
+  parser's comment behavior.
+- No headers at all → the old single-list file, unchanged format.
+- Same-named sections are distinct lists (file structure is preserved
+  1:1 on rewrite; no silent merging/reordering).
+
+## Storage (src/todo.rs)
+
+- New `pub struct TodoList { name: String, named: bool, items:
+  Vec<TodoItem> }`. `display_name()` returns the header text, or
+  `default` (`DEFAULT_LIST_NAME`) for the implicit unnamed group.
+- `parse(contents) -> Vec<TodoList>`; the unnamed group appears only
+  when it has items. `serialize(&[TodoList])` emits `# name` before
+  each named group (empty named lists survive — that is how a new list
+  is created: hand-write `# Groceries` into the file), bare items for
+  the unnamed group, canonical `[ ]` / `[✓]` markers otherwise.
+  Parse→serialize round-trips headers.
+- `load_in` / `update_in` now traffic in `Vec<TodoList>`; flock + atomic
+  rename unchanged (the lock already covers the whole file).
+
+## State (src/state/todo.rs)
+
+- `TodoState` gains `lists: Vec<TodoList>` and `active: usize`;
+  `items` becomes an accessor over the active list (single source of
+  truth — no synced copy to drift). `active_name()` feeds the title.
+- Every mutation (`toggle`, `add`, `set_text`, `delete`,
+  `clear_completed`, `move_item`, `undo`) operates on the active list
+  inside the `update_in` closure, guarded for a concurrent edit that
+  removed/reordered lists (same index-drift acceptance as item indices
+  today).
+- Selection stays a per-instance index into the active list's items;
+  `visible_indices` / counts / clamping become list-scoped by reading
+  `items()`.
+- `cycle_list(delta)`: no-op with fewer than two lists; wraps modulo;
+  clears the undo stack (its stashed indices are relative to the old
+  list's items); clamps the selection. The AppState wrapper resets the
+  panel scroll offset and re-arms follow-selection.
+- External reload (`refresh_if_changed`) keeps the active list by name
+  when the file still contains it, else clamps. Add/edit input modes
+  make Tab inert naturally (they intercept keys before the panel
+  match).
+
+## UI
+
+- Title: `─ □ todos · {name} · {open}/{total}`, counts scoped to the
+  active list. The `·` separator matches the existing header style.
+- Help popup: `Tab / Shift+Tab — Next / previous list` in the todos
+  section.
+
+## CLI (src/cli/todo.rs)
+
+- `todo add` appends to the last list in the file (end of file — the
+  old "append" behavior); creates the implicit default list when the
+  file is empty.
+- `todo list` prints `# name` header lines between globally-numbered
+  items, so the structure is visible.
+- `todo done|open|rm <n>` keep 1-based numbering across the whole file
+  (item n = the n-th checkbox line), matching `todo list` output.
+
+## Docs
+
+README todos section, website keybindings reference, and
+docs/state-management.md gain the lists/Tab coverage.
+
+## Out of scope (first cut)
+
+- Keys to create/rename/delete lists (hand-edit the file; cycling
+  reveals new headers).
+- Per-list remembered selection or scroll position.
+- Sharing the active list across sidebar instances (per-instance, like
+  `selected` today).
+- A CLI flag to target a specific list.

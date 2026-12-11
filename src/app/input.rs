@@ -505,6 +505,16 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
         KeyCode::Char('x') | KeyCode::Char('d') => state.delete_todo_selected(),
         KeyCode::Char('D') => state.clear_completed_todos(),
         KeyCode::Char('H') => state.toggle_todo_hide_completed(),
+        // Cycle lists, Google-Tasks style: Tab forward, Shift+Tab back
+        // (crossterm normalizes Shift+Tab to BackTab on every backend
+        // this ships with). Inert with a single list — the pre-lists
+        // panel treated Tab as an unbound key.
+        KeyCode::Tab => {
+            state.cycle_todo_list(1);
+        }
+        KeyCode::BackTab => {
+            state.cycle_todo_list(-1);
+        }
         // `w` is the wrap toggle while a TODO panel owns the keyboard:
         // one-line truncated rows instead of word-wrapped ones. The
         // global show-windows toggle stays on the agent list's `w`.
@@ -784,7 +794,12 @@ mod tests {
     }
 
     fn todo_texts(state: &AppState) -> Vec<&str> {
-        state.todos.items.iter().map(|i| i.text.as_str()).collect()
+        state
+            .todos
+            .items()
+            .iter()
+            .map(|i| i.text.as_str())
+            .collect()
     }
 
     #[test]
@@ -792,7 +807,7 @@ mod tests {
         let mut state = state_with_three_panes();
         state.global.selected_pane_row = 2;
         state.todos.visible = true;
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
 
         handle_key_event(key(KeyCode::Char('j')), &mut state);
 
@@ -854,7 +869,7 @@ mod tests {
         // with both visible, the walk enters the top of the stack.
         let mut state = state_with_project_section();
         state.todos.visible = true;
-        state.todos.items = todo_items(&["a"]);
+        state.todos.set_items(todo_items(&["a"]));
         state.global.selected_pane_row = 2;
 
         handle_key_event(key(KeyCode::Char('j')), &mut state);
@@ -867,7 +882,7 @@ mod tests {
     fn j_at_bottom_of_project_section_walks_into_the_manual_panel_below() {
         let mut state = state_with_project_section();
         state.todos.visible = true;
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         state.focus_state.focus = Focus::ProjectTodos;
         state.project_todos.selected = 2; // the last item
 
@@ -888,7 +903,7 @@ mod tests {
     fn j_at_bottom_of_manual_panel_stays_the_bottom_of_the_stack() {
         let mut state = state_with_project_section();
         state.todos.visible = true;
-        state.todos.items = todo_items(&["a"]);
+        state.todos.set_items(todo_items(&["a"]));
         state.focus_state.focus = Focus::Todos;
         state.todos.selected = 0;
 
@@ -901,7 +916,7 @@ mod tests {
     fn k_at_top_of_project_section_walks_up_onto_the_agents() {
         let mut state = state_with_project_section();
         state.todos.visible = true; // even open, it cannot steal this walk
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         state.focus_state.focus = Focus::ProjectTodos;
         state.project_todos.selected = 0;
 
@@ -918,7 +933,7 @@ mod tests {
     fn k_at_top_of_manual_panel_walks_up_into_the_project_section() {
         let mut state = state_with_project_section();
         state.todos.visible = true;
-        state.todos.items = todo_items(&["a"]);
+        state.todos.set_items(todo_items(&["a"]));
         state.focus_state.focus = Focus::Todos;
         state.todos.selected = 0;
         state.project_todos.selected = 0;
@@ -1011,7 +1026,7 @@ mod tests {
         let _tmux_down = crate::tmux::test_fail_tmux::install();
         let mut state = state_with_three_panes();
         state.todos.visible = true;
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         state.focus_state.focus = Focus::Todos;
         assert!(state.global.todo_wrap, "wrap is the default");
 
@@ -1051,7 +1066,7 @@ mod tests {
         let mut state = state_with_three_panes();
         state.global.selected_pane_row = 0; // stale position from earlier
         state.todos.visible = true;
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         state.todos.selected = 0;
         state.focus_state.focus = Focus::Todos;
 
@@ -1065,7 +1080,7 @@ mod tests {
     fn k_on_a_middle_todo_still_moves_between_todos() {
         let mut state = state_with_three_panes();
         state.todos.visible = true;
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         state.todos.selected = 1;
         state.focus_state.focus = Focus::Todos;
 
@@ -1082,7 +1097,7 @@ mod tests {
         // through the todos into the agents, ending where it began.
         let mut state = state_with_three_panes();
         state.todos.visible = true;
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
 
         for _ in 0..4 {
             handle_key_event(key(KeyCode::Char('j')), &mut state);
@@ -1339,10 +1354,10 @@ mod tests {
         // list to walk; off a fully-folded (empty) list it must keep the
         // focus, or the fold keys go dead one keypress later.
         let mut state = state_with_search_groups();
-        state.todos.items = vec![crate::todo::TodoItem {
+        state.todos.set_items(vec![crate::todo::TodoItem {
             text: "Buy milk".into(),
             done: false,
-        }];
+        }]);
         state.todos.visible = true;
 
         handle_key_event(key(KeyCode::Char('Z')), &mut state);
@@ -1825,7 +1840,7 @@ mod tests {
 
     fn todo_fixture() -> AppState {
         let mut state = state_with_three_panes();
-        state.todos.items = vec![
+        state.todos.set_items(vec![
             crate::todo::TodoItem {
                 text: "a".into(),
                 done: false,
@@ -1834,8 +1849,58 @@ mod tests {
                 text: "b".into(),
                 done: false,
             },
-        ];
+        ]);
         state
+    }
+
+    #[test]
+    fn tab_cycles_todo_lists_and_backtab_cycles_back() {
+        let mut state = todo_fixture();
+        state.todos.lists.push(crate::todo::TodoList {
+            name: "Work".into(),
+            named: true,
+            items: todo_items(&["w"]),
+        });
+        handle_key_event(key(KeyCode::Char('t')), &mut state);
+        assert_eq!(state.todos.active, 0);
+
+        handle_key_event(key(KeyCode::Tab), &mut state);
+        assert_eq!(state.todos.active, 1);
+        assert_eq!(state.todos.active_name(), "Work");
+
+        handle_key_event(key(KeyCode::BackTab), &mut state);
+        assert_eq!(state.todos.active, 0);
+        assert_eq!(state.todos.active_name(), "default");
+
+        // BackTab from the first list wraps to the last.
+        handle_key_event(key(KeyCode::BackTab), &mut state);
+        assert_eq!(state.todos.active, 1);
+    }
+
+    #[test]
+    fn tab_is_inert_with_a_single_list() {
+        let mut state = todo_fixture();
+        handle_key_event(key(KeyCode::Char('t')), &mut state);
+        handle_key_event(key(KeyCode::Tab), &mut state);
+        handle_key_event(key(KeyCode::BackTab), &mut state);
+        assert_eq!(state.todos.active, 0);
+    }
+
+    #[test]
+    fn tab_does_not_reach_the_agent_list_or_the_spawn_modal() {
+        // The spawn modal owns Tab for field movement; the todos panel
+        // binding lives strictly under Todos focus with no modal open,
+        // so both features can keep their key.
+        let mut state = todo_fixture();
+        state.todos.lists.push(crate::todo::TodoList {
+            name: "Work".into(),
+            named: true,
+            items: todo_items(&["w"]),
+        });
+        handle_key_event(key(KeyCode::Char('t')), &mut state);
+        handle_key_event(key(KeyCode::Tab), &mut state);
+        assert_eq!(state.todos.active, 1);
+        assert!(!state.popup_mode, "no spawn modal opened");
     }
 
     #[test]
@@ -1867,7 +1932,7 @@ mod tests {
             0,
             "Enter opens the selected task for editing, Google Tasks style"
         );
-        assert!(!state.todos.items[0].done);
+        assert!(!state.todos.items()[0].done);
     }
 
     #[test]
@@ -1993,7 +2058,7 @@ mod tests {
 
         handle_key_event(key(KeyCode::Enter), &mut state);
 
-        assert_eq!(state.todos.items[0].text, "z", "the edit saved");
+        assert_eq!(state.todos.items()[0].text, "z", "the edit saved");
         assert!(state.todos.editing.is_none());
         assert_eq!(
             state.todos.adding.as_deref(),
@@ -2013,7 +2078,8 @@ mod tests {
         handle_key_event(key(KeyCode::Esc), &mut state);
 
         assert_eq!(
-            state.todos.items[0].text, "z",
+            state.todos.items()[0].text,
+            "z",
             "Esc is vim's insert-mode exit: the edit stays"
         );
         assert!(state.todos.editing.is_none());
@@ -2034,7 +2100,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -2154,7 +2220,7 @@ mod tests {
         // their Ctrl-a/e aliases, and the guard applies to the whole
         // or-pattern — plain Home/End matched nothing.
         let mut state = todo_fixture();
-        state.todos.items[0].text = "alpha beta".into();
+        state.todos.lists[0].items[0].text = "alpha beta".into();
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Enter), &mut state);
         let cursor = |s: &AppState| s.todos.editing.as_ref().unwrap().cursor;
@@ -2169,7 +2235,7 @@ mod tests {
     #[test]
     fn ctrl_arrows_move_the_edit_cursor_by_words() {
         let mut state = todo_fixture();
-        state.todos.items[0].text = "alpha beta gamma".into();
+        state.todos.lists[0].items[0].text = "alpha beta gamma".into();
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Enter), &mut state);
         let cursor = |s: &AppState| s.todos.editing.as_ref().unwrap().cursor;
@@ -2194,10 +2260,10 @@ mod tests {
         handle_key_event(key(KeyCode::Char('t')), &mut state);
 
         handle_key_event(key(KeyCode::Char(' ')), &mut state);
-        assert!(state.todos.items[0].done);
+        assert!(state.todos.items()[0].done);
 
         handle_key_event(key(KeyCode::Char(' ')), &mut state);
-        assert!(!state.todos.items[0].done);
+        assert!(!state.todos.items()[0].done);
     }
 
     #[test]
@@ -2205,17 +2271,17 @@ mod tests {
         let mut state = todo_fixture();
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('d')), &mut state);
-        assert_eq!(state.todos.items.len(), 1);
+        assert_eq!(state.todos.items().len(), 1);
 
         handle_key_event(ctrl_key('z'), &mut state);
 
-        assert_eq!(state.todos.items.len(), 2, "Ctrl-z restores the delete");
+        assert_eq!(state.todos.items().len(), 2, "Ctrl-z restores the delete");
     }
 
     #[test]
     fn x_deletes_the_selected_todo() {
         let mut state = state_with_three_panes();
-        state.todos.items = vec![
+        state.todos.set_items(vec![
             crate::todo::TodoItem {
                 text: "a".into(),
                 done: false,
@@ -2224,19 +2290,19 @@ mod tests {
                 text: "b".into(),
                 done: false,
             },
-        ];
+        ]);
         handle_key_event(key(KeyCode::Char('t')), &mut state);
 
         handle_key_event(key(KeyCode::Char('x')), &mut state);
-        assert_eq!(state.todos.items.len(), 1);
-        assert_eq!(state.todos.items[0].text, "b");
+        assert_eq!(state.todos.items().len(), 1);
+        assert_eq!(state.todos.items()[0].text, "b");
         assert_eq!(state.todos.selected, 0);
     }
 
     #[test]
     fn shift_d_clears_completed_todos() {
         let mut state = state_with_three_panes();
-        state.todos.items = vec![
+        state.todos.set_items(vec![
             crate::todo::TodoItem {
                 text: "open".into(),
                 done: false,
@@ -2245,21 +2311,21 @@ mod tests {
                 text: "done".into(),
                 done: true,
             },
-        ];
+        ]);
         handle_key_event(key(KeyCode::Char('t')), &mut state);
 
         handle_key_event(key(KeyCode::Char('D')), &mut state);
-        assert_eq!(state.todos.items.len(), 1);
-        assert_eq!(state.todos.items[0].text, "open");
+        assert_eq!(state.todos.items().len(), 1);
+        assert_eq!(state.todos.items()[0].text, "open");
     }
 
     #[test]
     fn e_edits_the_selected_todo() {
         let mut state = state_with_three_panes();
-        state.todos.items = vec![crate::todo::TodoItem {
+        state.todos.set_items(vec![crate::todo::TodoItem {
             text: "old".into(),
             done: false,
-        }];
+        }]);
         handle_key_event(key(KeyCode::Char('t')), &mut state);
 
         handle_key_event(key(KeyCode::Char('e')), &mut state);
@@ -2271,7 +2337,7 @@ mod tests {
         }
         handle_key_event(key(KeyCode::Enter), &mut state);
 
-        assert_eq!(state.todos.items[0].text, "new");
+        assert_eq!(state.todos.items()[0].text, "new");
         assert!(state.todos.editing.is_none());
         assert_eq!(state.focus_state.focus, Focus::Todos);
     }
@@ -2287,8 +2353,8 @@ mod tests {
         assert_eq!(state.todos.adding.as_deref(), Some("q"));
 
         handle_key_event(key(KeyCode::Enter), &mut state);
-        assert_eq!(state.todos.items.len(), 1);
-        assert_eq!(state.todos.items[0].text, "q");
+        assert_eq!(state.todos.items().len(), 1);
+        assert_eq!(state.todos.items()[0].text, "q");
     }
 
     #[test]
@@ -2314,7 +2380,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -2326,7 +2392,7 @@ mod tests {
         assert_eq!(
             state
                 .todos
-                .items
+                .items()
                 .iter()
                 .map(|i| i.text.as_str())
                 .collect::<Vec<_>>(),
@@ -2338,7 +2404,7 @@ mod tests {
     #[test]
     fn ctrl_j_and_ctrl_k_reorder_the_selected_todo() {
         let mut state = state_with_three_panes();
-        state.todos.items = todo_items(&["a", "b", "c"]);
+        state.todos.set_items(todo_items(&["a", "b", "c"]));
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         assert_eq!(state.todos.selected, 0);
 
@@ -2358,7 +2424,7 @@ mod tests {
     #[test]
     fn ctrl_k_at_the_top_of_the_open_block_is_a_no_op() {
         let mut state = state_with_three_panes();
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         handle_key_event(key(KeyCode::Char('t')), &mut state);
 
         handle_key_event(ctrl_key('k'), &mut state);
@@ -2375,7 +2441,7 @@ mod tests {
     #[test]
     fn ctrl_j_never_reorders_the_completed_block() {
         let mut state = state_with_three_panes();
-        state.todos.items = vec![
+        state.todos.set_items(vec![
             crate::todo::TodoItem {
                 text: "a".into(),
                 done: false,
@@ -2392,7 +2458,7 @@ mod tests {
                 text: "d".into(),
                 done: true,
             },
-        ];
+        ]);
         state.global.todo_hide_completed = false;
         handle_key_event(key(KeyCode::Char('t')), &mut state);
 
@@ -2402,7 +2468,7 @@ mod tests {
             state.todos.selected, 2,
             "a moved to c's slot; the done block stayed put"
         );
-        assert!(state.todos.items[1].done && state.todos.items[3].done);
+        assert!(state.todos.items()[1].done && state.todos.items()[3].done);
 
         // a is now the last open item: the boundary no-ops instead of
         // pushing it into the done block.
@@ -2418,14 +2484,14 @@ mod tests {
 
         handle_key_event(ctrl_key('j'), &mut state);
 
-        assert!(state.todos.items.is_empty());
+        assert!(state.todos.items().is_empty());
         assert_eq!(state.focus_state.focus, Focus::Todos);
     }
 
     #[test]
     fn ctrl_j_while_the_add_line_is_open_does_not_reorder() {
         let mut state = state_with_three_panes();
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('a')), &mut state);
 
@@ -2445,7 +2511,7 @@ mod tests {
     #[test]
     fn u_restores_a_deleted_todo() {
         let mut state = state_with_three_panes();
-        state.todos.items = todo_items(&["a", "b", "c"]);
+        state.todos.set_items(todo_items(&["a", "b", "c"]));
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('j')), &mut state); // select b
         handle_key_event(key(KeyCode::Char('x')), &mut state);
@@ -2473,7 +2539,7 @@ mod tests {
     #[test]
     fn u_restores_cleared_completed_todos() {
         let mut state = state_with_three_panes();
-        state.todos.items = vec![
+        state.todos.set_items(vec![
             crate::todo::TodoItem {
                 text: "a".into(),
                 done: true,
@@ -2482,7 +2548,7 @@ mod tests {
                 text: "b".into(),
                 done: false,
             },
-        ];
+        ]);
         handle_key_event(key(KeyCode::Char('t')), &mut state);
 
         handle_key_event(key(KeyCode::Char('D')), &mut state);
@@ -2490,7 +2556,7 @@ mod tests {
 
         handle_key_event(key(KeyCode::Char('u')), &mut state);
         assert_eq!(todo_texts(&state), vec!["a", "b"], "file order restored");
-        assert!(state.todos.items[0].done, "the done flag comes back too");
+        assert!(state.todos.items()[0].done, "the done flag comes back too");
         assert!(state.todos.undo_stack.is_empty());
     }
 
@@ -2513,7 +2579,7 @@ mod tests {
     #[test]
     fn u_while_the_add_line_is_open_types_into_the_buffer() {
         let mut state = state_with_three_panes();
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('x')), &mut state); // stash pending
         assert!(!state.todos.undo_stack.is_empty());
@@ -2533,7 +2599,7 @@ mod tests {
     #[test]
     fn u_while_editing_types_into_the_edit_buffer() {
         let mut state = state_with_three_panes();
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('x')), &mut state); // stash pending
         handle_key_event(key(KeyCode::Char('e')), &mut state); // edit b
@@ -2551,7 +2617,7 @@ mod tests {
     #[test]
     fn u_from_panes_focus_undoes_a_pending_delete() {
         let mut state = state_with_three_panes();
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('x')), &mut state);
         assert_eq!(todo_texts(&state), vec!["b"]);
@@ -2571,7 +2637,7 @@ mod tests {
     #[test]
     fn ctrl_u_does_not_fire_undo() {
         let mut state = state_with_three_panes();
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('x')), &mut state);
         assert!(!state.todos.undo_stack.is_empty());
@@ -2589,7 +2655,7 @@ mod tests {
     #[test]
     fn u_types_into_the_search_query_not_undo() {
         let mut state = state_with_three_panes();
-        state.todos.items = todo_items(&["a", "b"]);
+        state.todos.set_items(todo_items(&["a", "b"]));
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         handle_key_event(key(KeyCode::Char('x')), &mut state);
         assert!(!state.todos.undo_stack.is_empty());
