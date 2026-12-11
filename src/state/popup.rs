@@ -20,8 +20,10 @@ pub enum HelpCachedLine {
 /// 2026-11-25 L-UI-7).
 #[derive(Debug, Clone)]
 pub struct HelpLineCache {
-    pub key_col: usize,
-    pub action_width: usize,
+    /// The sidebar inner width the lines were wrapped for. Per-section
+    /// key columns are derived from it inside the wrap, so it alone
+    /// identifies the geometry.
+    pub inner_width: usize,
     pub lines: Vec<HelpCachedLine>,
 }
 
@@ -148,10 +150,10 @@ pub enum PopupState {
         content: u16,
         /// Visible inner height, as of the last render.
         viewport: u16,
-        /// The wrapped help content, memoized per (key column, action
-        /// width): the old render re-wrapped every description every
-        /// frame the overlay stayed open (audit 2026-11-25 L-UI-7).
-        /// Style-free strings — the theme is applied at render time.
+        /// The wrapped help content, memoized per sidebar inner width:
+        /// the old render re-wrapped every description every frame the
+        /// overlay stayed open (audit 2026-11-25 L-UI-7). Style-free
+        /// strings — the theme is applied at render time.
         cache: Option<HelpLineCache>,
     },
     /// "Move to list" picker shown when the user presses `m` inside
@@ -467,52 +469,42 @@ impl AppState {
 
     /// Whether the help cache matches this geometry. `false` sends the
     /// renderer to a fresh wrap.
-    pub fn help_cache_matches(&self, key_col: usize, action_width: usize) -> bool {
+    pub fn help_cache_matches(&self, inner_width: usize) -> bool {
         matches!(
             &self.popup,
             PopupState::Help {
                 cache: Some(cache),
                 ..
-            } if cache.key_col == key_col && cache.action_width == action_width
+            } if cache.inner_width == inner_width
         )
     }
 
     /// Store the freshly wrapped help content for this geometry.
-    pub fn store_help_cache(
-        &mut self,
-        key_col: usize,
-        action_width: usize,
-        lines: Vec<HelpCachedLine>,
-    ) {
+    pub fn store_help_cache(&mut self, inner_width: usize, lines: Vec<HelpCachedLine>) {
         if let PopupState::Help { cache, .. } = &mut self.popup {
-            *cache = Some(HelpLineCache {
-                key_col,
-                action_width,
-                lines,
-            });
+            *cache = Some(HelpLineCache { inner_width, lines });
         }
     }
 
     /// The cached help content, when the geometry matches.
-    pub fn help_cache(&self, key_col: usize, action_width: usize) -> Option<&[HelpCachedLine]> {
+    pub fn help_cache(&self, inner_width: usize) -> Option<&[HelpCachedLine]> {
         match &self.popup {
             PopupState::Help {
                 cache:
                     Some(HelpLineCache {
-                        key_col: k,
-                        action_width: a,
+                        inner_width: w,
                         lines,
                     }),
                 ..
-            } if *k == key_col && *a == action_width => Some(lines),
+            } if *w == inner_width => Some(lines),
             _ => None,
         }
     }
 
     /// The cached content's line count, when the geometry matches; 0
     /// otherwise (the renderer stores the cache before measuring).
-    pub fn help_cache_len(&self, key_col: usize, action_width: usize) -> u16 {
-        self.help_cache(key_col, action_width)
+    pub fn help_cache_len(&self, inner_width: usize) -> u16 {
+        self.help_cache(inner_width)
             .map(|lines| lines.len() as u16)
             .unwrap_or(0)
     }
