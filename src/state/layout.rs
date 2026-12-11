@@ -1097,6 +1097,15 @@ impl AppState {
         let header_rows = self.layout.toolbar_row.saturating_add(1);
         let line_index = row.saturating_sub(header_rows) as usize + self.scrolls.panes.offset;
         if let Some(Some(agent_row)) = self.layout.line_to_row.get(line_index) {
+            // M-02 2026-12-08: in popup mode the first tap on a row only
+            // selects it. A mistap must not eject the user from the
+            // sidebar — inside a popup re-entry costs a key press, and
+            // the jump (a switch-client chain) closes the popup outright.
+            // Tapping the already-selected row, or pressing Enter, jumps.
+            // Desktop keeps the documented click-to-select-and-jump
+            // convention.
+            let already_selected = self.global.selected_pane_row == *agent_row
+                && self.focus_state.focus == Focus::Panes;
             self.global.selected_pane_row = *agent_row;
             self.global.queue_cursor_save();
             // The click acted inside the agents panel, so it takes the
@@ -1109,6 +1118,9 @@ impl AppState {
             // A click is a selection move: the render's auto-scroll
             // follows it again (audit B-17).
             self.scrolls.panes.follow_selection = true;
+            if self.popup_mode && !already_selected {
+                return;
+            }
             self.activate_selected_pane();
         }
     }
@@ -1416,6 +1428,76 @@ mod tests {
 
         assert_eq!(state.global.selected_pane_row, 0);
         assert_eq!(state.focus_state.focus, Focus::Panes);
+    }
+
+    #[test]
+    fn a_desktop_pane_row_click_jumps_immediately() {
+        // The documented convention: click to select and jump. Only
+        // popup mode defers the jump to a second tap (M-02 2026-12-08).
+        let mut state = two_group_state();
+        state.layout.toolbar_row = 0;
+        state.layout.line_to_row = vec![Some(0), Some(1)];
+        state.focus_state.focused_pane_id = None;
+
+        state.handle_mouse_click(2, 5);
+
+        assert_eq!(state.global.selected_pane_row, 1);
+        assert_eq!(
+            state.focus_state.focused_pane_id.as_deref(),
+            Some("%2"),
+            "the jump's optimistic focus update ran on the first click"
+        );
+    }
+
+    #[test]
+    fn a_popup_pane_row_click_selects_before_it_jumps() {
+        // M-02 2026-12-08: one tap on an agent row must not eject the
+        // user from the popup. First tap selects; tapping the
+        // already-selected row jumps.
+        let mut state = two_group_state();
+        state.popup_mode = true;
+        state.layout.toolbar_row = 0;
+        state.layout.line_to_row = vec![Some(0), Some(1)];
+        state.focus_state.focused_pane_id = None;
+
+        // First tap on a row that is not selected: select only.
+        state.handle_mouse_click(2, 5);
+        assert_eq!(state.global.selected_pane_row, 1);
+        assert_eq!(state.focus_state.focus, Focus::Panes);
+        assert_eq!(
+            state.focus_state.focused_pane_id, None,
+            "the first tap must not jump"
+        );
+
+        // Second tap on the now-selected row: jump.
+        state.handle_mouse_click(2, 5);
+        assert_eq!(
+            state.focus_state.focused_pane_id.as_deref(),
+            Some("%2"),
+            "the second tap jumps"
+        );
+    }
+
+    #[test]
+    fn a_popup_pane_row_click_after_a_focus_change_still_selects_first() {
+        // The already-selected guard requires Panes focus: after the
+        // keyboard moved focus to a TODO panel, the first tap re-selects
+        // (and re-takes focus) instead of jumping from a stale match.
+        let mut state = two_group_state();
+        state.popup_mode = true;
+        state.layout.toolbar_row = 0;
+        state.layout.line_to_row = vec![Some(0), Some(1)];
+        state.global.selected_pane_row = 1;
+        state.focus_state.focus = Focus::Todos;
+        state.focus_state.focused_pane_id = None;
+
+        state.handle_mouse_click(2, 5);
+
+        assert_eq!(state.focus_state.focus, Focus::Panes);
+        assert_eq!(
+            state.focus_state.focused_pane_id, None,
+            "no jump while the row was not selected under Panes focus"
+        );
     }
 
     #[test]
