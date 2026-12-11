@@ -217,25 +217,31 @@ semantics across panels) and the vim/readline vocabularies (convention 4).
 ## Resolution — scheme C landed
 
 The cleanup shipped on branch `hotkey-mnemonics` (2026-12-11): scheme C, one
-leader into list mode, with the leader on capital `L` — free under every
-focus (the agent list's vim vocabulary stops at `g`/`G` and `z`/`Z`).
+leader into list mode, with the leader on `l` — free under Todos focus since
+the direct new-list binding was retired. The agent list's vim-right `l` stays
+under Panes focus: focus is the namespace (convention 1), so the same letter
+means jump-into-pane there and list-mode-leader here without collision.
 
 What shipped:
 
-- `L` under Todos focus enters a transient list mode. The panel header
+- `l` under Todos focus enters a transient list mode. The panel header
   carries it as the `#` list marker — the add line's marker, promoted to the
   header: zero width cost, and `#` is already this app's list glyph (the
   file's section headers, the name line).
 - Inside the mode everything is lowercase and honest: `c` create list (the
-  old `l`), `r` rename (the old `R`), `m` move item (the letter survives —
-  inside the mode there is no second "move" to confuse it with), `d` delete
-  list (new — the first in-app list removal; it drops the undo history like
-  a list switch and is not undoable), `j`/`k`/arrows and `Tab`/`Shift+Tab`
-  cycle, `Esc` leaves. Unbound keys are swallowed — the mode owns the
-  keyboard like a popup, and `u` stays inert under it.
-- The direct `l`, `R`, and `m` bindings are retired. `c` and `r` hand off to
-  the `#` name line (mode ends); `m` hands off to the picker only when it
-  opens (a single-list refusal leaves the mode open); `d` deletes and stays;
+  old direct binding), `r` rename (the old `R`), `m` move item (the letter
+  survives — inside the mode there is no second "move" to confuse it with),
+  `d` delete list (new — the first in-app list removal; it drops the undo
+  history like a list switch and is not undoable), `e` open the file itself
+  in `$EDITOR` (the raw-file escape hatch: a new window of the sidebar's tmux
+  session, typed into with the resume flow's create-then-type pattern; the
+  refresh tick reloads the file when the editor saves it), `j`/`k`/arrows and
+  `Tab`/`Shift+Tab` cycle, `Esc` leaves. Unbound keys are swallowed — the
+  mode owns the keyboard like a popup, and `u` stays inert under it.
+- The direct `R` and `m` bindings are retired, and `l` moves from "new list"
+  to leader. `c` and `r` hand off to the `#` name line (mode ends); `m` hands
+  off to the picker only when it opens (a single-list refusal leaves the mode
+  open); `d` deletes and stays; `e` hands off to the editor window and ends;
   any click drops the mode.
 - `Tab` / `Shift+Tab` cycling stays a direct binding as well as working
   inside the mode: the case study's verdict on it was "clean", and it is the
@@ -243,9 +249,9 @@ What shipped:
 - The two constants survive: convention 2 (parallel semantics across panels)
   and convention 4 (the vim/readline vocabularies). `D` and `H` keep their
   intra-list capitals — the mode never needed to evict them.
-- The help overlay gained one row (`L` — List mode · c create · r rename · m
-  move · d delete); README, the website keybindings reference, and
-  docs/state-management.md follow.
+- The help overlay gained one row (`l` — List mode · c create · r rename · m
+  move · d delete · e edit file in $EDITOR); README, the website keybindings
+  reference, and docs/state-management.md follow.
 
 The collision inventory and convention tables above catalog the pre-cleanup
 state; the appendix below is the shipped set.
@@ -310,14 +316,14 @@ repeated per row.
 | `y` | Copy the item's text |
 | `r` | Launch a resume-shaped item in a new window |
 | `p` | Spawn an agent seeded with the item's text |
-| `L` | Enter list mode (below) |
+| `l` | Enter list mode (below) |
 | `Tab` / `Shift+Tab` | Cycle to the next / previous list |
 | `H` | Show / hide completed (shared) |
 | `w` | Wrap / truncate item text (shared) |
 | `u` / `Ctrl-z` | Undo delete / clear (global arm) |
 | `Esc` | Save / commit, or hand focus back to the agent list |
 
-### List mode (entered with `L` under Todos focus)
+### List mode (entered with `l` under Todos focus)
 
 A transient mode that owns the keyboard like a popup; the panel header
 carries a `#` marker while it is open. Unbound keys are swallowed, any
@@ -329,6 +335,7 @@ click drops the mode, and `u` stays inert under it.
 | `r` | Rename the current list (same line, prefilled) — hands off; the mode ends |
 | `m` | Move the item to another list (picker) — hands off when the picker opens; a single-list refusal leaves the mode |
 | `d` | Delete the active list — header and items; not undoable; the mode stays |
+| `e` | Open the file itself in `$EDITOR` (new tmux window) — hands off; the mode ends |
 | `j` / `↓` / `Tab` | Next list |
 | `k` / `↑` / `Shift+Tab` | Previous list |
 | `Esc` | Leave the mode |

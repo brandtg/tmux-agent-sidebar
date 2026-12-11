@@ -148,6 +148,13 @@ pub struct TodoState {
     /// whatever it is. Silent no-op while set, like the spawn/remove
     /// working guards.
     pub resume_in_flight: bool,
+    /// True while the list-mode `e` editor launch runs on the
+    /// popup-op worker: a second press before the result arrives would
+    /// open a second editor window on the same file (same guard shape
+    /// as [`Self::resume_in_flight`]). Cleared in
+    /// `AppState::flash_editor_result`, which receives the result
+    /// whatever it is. Silent no-op while set, like the resume latch.
+    pub editor_in_flight: bool,
     /// Yank feedback: the item last copied with `y` as
     /// (index, text, stamp). The renderer lights the row's text in the
     /// accent while the stamp is inside
@@ -1825,6 +1832,55 @@ impl AppState {
         }
     }
 
+    /// The editor launch's outcome, same one-sink shape as resume: the
+    /// chyron text on success, the failure message otherwise. Clears
+    /// the in-flight latch whatever the outcome — the launch is over.
+    pub(super) fn flash_editor_result(&mut self, result: Result<String, String>) {
+        self.todos.editor_in_flight = false;
+        match result {
+            Ok(flash) => self.set_chyron_info(flash),
+            Err(err) => self.set_chyron_error(err),
+        }
+    }
+
+    /// `e` inside list mode: open the shared list file in `$EDITOR`.
+    /// The editor takes a new foreground window of the sidebar's own
+    /// tmux session — the resume flow's create-then-type pattern, on
+    /// the worker so the tmux calls never stall the input thread — and
+    /// the refresh tick reloads the file when the editor saves it (the
+    /// external-change reload re-anchors the lists by name). One
+    /// launch at a time: a second press before the result arrives
+    /// would open a second editor on the same file.
+    pub fn open_todo_file_in_editor(&mut self) {
+        if self.todos.editor_in_flight {
+            return;
+        }
+        let Some(dir) = self.todos.dir.clone() else {
+            self.set_chyron_error("todo: no list file to open");
+            return;
+        };
+        let path = dir.join(crate::todo::FILE_NAME);
+        let Some(editor) = std::env::var("EDITOR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        else {
+            self.set_chyron_error("todo: $EDITOR is not set");
+            return;
+        };
+        let Some(session) = crate::tmux::pane_session_name(&self.tmux_pane) else {
+            self.set_chyron_error("could not resolve tmux session");
+            return;
+        };
+        // The latch arms only when the dispatch actually happened (no
+        // channel → no result → nothing to clear it), like the resume
+        // latch.
+        if self.start_background_op(move || {
+            PopupOpResult::EditorOpen(open_editor_window(&session, &path, &editor))
+        }) {
+            self.todos.editor_in_flight = true;
+        }
+    }
+
     /// `p` on the selected item: open the spawn modal (`n`) with the
     /// item's text pre-filled as the task name. Confirming spawns the
     /// agent as usual and — because the modal was seeded — types the
@@ -2342,6 +2398,37 @@ impl AppState {
         self.global.toggle_todo_hide_completed();
         self.todos.clamp_selection(self.global.todo_hide_completed);
     }
+}
+
+/// The editor command typed into the new window: `$EDITOR` (trusted —
+/// it comes from the user's own environment, arguments and all)
+/// followed by the path, shell-single-quoted so spaces survive the
+/// pane's shell.
+pub(crate) fn editor_command(path: &std::path::Path, editor: &str) -> String {
+    let quoted = path.display().to_string().replace('\'', "'\\''");
+    format!("{editor} '{quoted}'")
+}
+
+/// The `e` tail for list mode, on the popup-op worker: open a new
+/// foreground tmux window in the list file's directory and type the
+/// editor command into it (literal send-keys, then Enter — the same
+/// two-call pattern the resume launch uses). Returns the chyron text
+/// on success. The sidebar keeps running either way; when the editor
+/// saves, the refresh tick reloads the file.
+pub(crate) fn open_editor_window(
+    session: &str,
+    path: &std::path::Path,
+    editor: &str,
+) -> Result<String, String> {
+    let cwd = path
+        .parent()
+        .ok_or_else(|| "todo: list file has no directory".to_string())?;
+    let (pane_id, _window_id) =
+        crate::tmux::new_window(session, &cwd.display().to_string(), "todos")
+            .map_err(|e| format!("tmux: {e}"))?;
+    crate::tmux::send_command(&pane_id, &editor_command(path, editor))
+        .map_err(|e| format!("tmux: {e}"))?;
+    Ok(format!("editing {} in {editor}", path.display()))
 }
 
 #[cfg(test)]
@@ -3747,6 +3834,19 @@ mod tests {
             message.pane_id.is_empty(),
             "no pane sits behind a todo message"
         );
+    }
+
+    #[test]
+    fn editor_command_quotes_the_path_for_the_shell() {
+        let cmd = editor_command(
+            std::path::Path::new("/home/greg/My Lists/todos.txt"),
+            "code -w",
+        );
+        assert_eq!(cmd, "code -w '/home/greg/My Lists/todos.txt'");
+
+        // The path's own single quotes close, escape, and reopen.
+        let cmd = editor_command(std::path::Path::new("/tmp/o'brien/todos.txt"), "vim");
+        assert_eq!(cmd, "vim '/tmp/o'\\''brien/todos.txt'");
     }
 
     #[test]

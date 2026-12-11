@@ -391,11 +391,12 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
     // List mode (docs/hotkey-mnemonics.md scheme C): the transient
-    // keyboard-owning state for list operations, entered with `L`. It
+    // keyboard-owning state for list operations, entered with `l`. It
     // claims the keyboard like a popup — everything below is handled
     // here, unbound keys are swallowed — and hands off to the name line
     // (`c` / `r`) or the move picker (`m`), which clear the mode on
-    // open. Esc leaves; `d` deletes the active list and stays.
+    // open. Esc leaves; `d` deletes the active list and stays; `e`
+    // opens the file itself in $EDITOR and ends the mode.
     if state.todos.list_mode {
         match key.code {
             KeyCode::Esc => state.exit_todo_list_mode(),
@@ -417,6 +418,12 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
                 }
             }
             KeyCode::Char('d') if !ctrl => state.delete_todo_list(),
+            // The raw-file escape hatch: the editor takes a window of
+            // its own, so the mode ends on the hand-off like `c`/`r`/`m`.
+            KeyCode::Char('e') if !ctrl => {
+                state.exit_todo_list_mode();
+                state.open_todo_file_in_editor();
+            }
             // Cycling inside the mode: the mode's j/k/arrows/Tab all
             // walk lists (Ctrl-j/Ctrl-k stay reorder keys outside it).
             KeyCode::Char('j') if !ctrl => {
@@ -579,10 +586,13 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
         KeyCode::Char('a') => state.begin_todo_add(),
         // List mode (docs/hotkey-mnemonics.md scheme C): one leader
         // into the transient list-operations mode — `c` / `r` / `m` /
-        // `d` inside, Esc back. The direct `l` / `R` / `m` bindings are
-        // retired: a capital stops doubling as a collision escape
-        // hatch, and the rare list ops share one named home.
-        KeyCode::Char('L') => state.enter_todo_list_mode(),
+        // `d` inside, Esc back. The leader is `l`, free under Todos
+        // focus since the direct new-list binding was retired (the
+        // agent list's vim-right `l` stays under Panes focus); the
+        // direct `R` / `m` bindings are retired with it: a capital
+        // stops doubling as a collision escape hatch, and the rare
+        // list ops share one named home.
+        KeyCode::Char('l') => state.enter_todo_list_mode(),
         // Yank: the selected item's text (checkbox stripped) to the
         // clipboard; a sink taking it lights the row's text in the
         // accent for a beat — no banner, which used to cover the
@@ -1999,7 +2009,7 @@ mod tests {
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         assert_eq!(state.focus_state.focus, Focus::Todos);
 
-        handle_key_event(key(KeyCode::Char('L')), &mut state);
+        handle_key_event(key(KeyCode::Char('l')), &mut state);
         assert!(state.todos.list_mode);
         handle_key_event(key(KeyCode::Char('c')), &mut state);
         assert!(!state.todos.list_mode, "the name line takes the mode");
@@ -2022,7 +2032,7 @@ mod tests {
         // `c` again while the name line is open types into the buffer
         // instead of restarting it.
         handle_key_event(key(KeyCode::Esc), &mut state);
-        handle_key_event(key(KeyCode::Char('L')), &mut state);
+        handle_key_event(key(KeyCode::Char('l')), &mut state);
         handle_key_event(key(KeyCode::Char('c')), &mut state);
         handle_key_event(key(KeyCode::Char('x')), &mut state);
         assert_eq!(
@@ -2043,7 +2053,7 @@ mod tests {
         handle_key_event(key(KeyCode::Tab), &mut state);
         assert_eq!(state.todos.active_name(), "Work");
 
-        handle_key_event(key(KeyCode::Char('L')), &mut state);
+        handle_key_event(key(KeyCode::Char('l')), &mut state);
         handle_key_event(key(KeyCode::Char('r')), &mut state);
         let input = state.todos.adding_list.as_ref().expect("the line opened");
         assert!(input.rename, "r opens the rename flavor");
@@ -2120,7 +2130,7 @@ mod tests {
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         assert_eq!(state.focus_state.focus, Focus::Todos);
 
-        handle_key_event(key(KeyCode::Char('L')), &mut state);
+        handle_key_event(key(KeyCode::Char('l')), &mut state);
         handle_key_event(key(KeyCode::Char('m')), &mut state);
         assert!(state.is_todo_move_popup_open());
         assert!(!state.todos.list_mode, "the picker takes the mode");
@@ -2148,7 +2158,7 @@ mod tests {
             items: Vec::new(),
         });
         handle_key_event(key(KeyCode::Char('t')), &mut state);
-        handle_key_event(key(KeyCode::Char('L')), &mut state);
+        handle_key_event(key(KeyCode::Char('l')), &mut state);
         handle_key_event(key(KeyCode::Char('m')), &mut state);
         handle_key_event(key(KeyCode::Esc), &mut state);
 
@@ -2183,17 +2193,17 @@ mod tests {
     }
 
     #[test]
-    fn capital_l_enters_list_mode_and_esc_leaves_it() {
+    fn l_enters_list_mode_and_esc_leaves_it() {
         let mut state = todo_fixture();
         handle_key_event(key(KeyCode::Char('t')), &mut state);
         assert!(!state.todos.list_mode);
 
-        handle_key_event(key(KeyCode::Char('L')), &mut state);
+        handle_key_event(key(KeyCode::Char('l')), &mut state);
         assert!(state.todos.list_mode);
 
         // Re-entering while the mode is open is a no-op — like every
         // popup opener here, the opener key does not toggle.
-        handle_key_event(key(KeyCode::Char('L')), &mut state);
+        handle_key_event(key(KeyCode::Char('l')), &mut state);
         assert!(state.todos.list_mode);
 
         handle_key_event(key(KeyCode::Esc), &mut state);
@@ -2209,7 +2219,7 @@ mod tests {
     fn list_mode_swallows_the_panel_keys_it_replaces() {
         let mut state = todo_fixture();
         handle_key_event(key(KeyCode::Char('t')), &mut state);
-        handle_key_event(key(KeyCode::Char('L')), &mut state);
+        handle_key_event(key(KeyCode::Char('l')), &mut state);
 
         // `x` deletes the selected item outside the mode; inside it the
         // key is unbound and swallowed.
@@ -2225,13 +2235,15 @@ mod tests {
     }
 
     #[test]
-    fn retired_l_r_m_keys_do_nothing_outside_the_mode() {
-        // The cleanup retires the direct bindings: `l`, `R`, and `m`
-        // are unbound under Todos focus once list mode owns them.
+    fn retired_r_m_keys_do_nothing_outside_the_mode() {
+        // The cleanup retires the direct rename/move bindings: `R` and
+        // `m` are unbound under Todos focus once list mode owns them.
+        // (`l` is the mode's leader — its vim-right mirror of Right
+        // stays under Panes focus.)
         let mut state = todo_fixture();
         handle_key_event(key(KeyCode::Char('t')), &mut state);
 
-        for code in [KeyCode::Char('l'), KeyCode::Char('R'), KeyCode::Char('m')] {
+        for code in [KeyCode::Char('R'), KeyCode::Char('m')] {
             assert!(
                 !handle_key_event(key(code), &mut state),
                 "{code:?} is unbound outside list mode"
@@ -2251,7 +2263,7 @@ mod tests {
             items: todo_items(&["w"]),
         });
         handle_key_event(key(KeyCode::Char('t')), &mut state);
-        handle_key_event(key(KeyCode::Char('L')), &mut state);
+        handle_key_event(key(KeyCode::Char('l')), &mut state);
 
         handle_key_event(key(KeyCode::Char('j')), &mut state);
         assert_eq!(state.todos.active_name(), "Work");
@@ -2277,7 +2289,7 @@ mod tests {
         handle_key_event(key(KeyCode::Tab), &mut state);
         assert_eq!(state.todos.active_name(), "Work");
 
-        handle_key_event(key(KeyCode::Char('L')), &mut state);
+        handle_key_event(key(KeyCode::Char('l')), &mut state);
         handle_key_event(key(KeyCode::Char('d')), &mut state);
 
         assert_eq!(state.todos.lists.len(), 1, "the section is gone");
@@ -2291,13 +2303,28 @@ mod tests {
     }
 
     #[test]
+    fn list_mode_e_opens_the_editor_and_ends_the_mode() {
+        // Test builds keep the lists in memory (no backing file), so
+        // the launch refuses with a chyron — but the hand-off shape is
+        // what matters: the mode ends on `e` either way.
+        let mut state = todo_fixture();
+        handle_key_event(key(KeyCode::Char('t')), &mut state);
+        handle_key_event(key(KeyCode::Char('l')), &mut state);
+        handle_key_event(key(KeyCode::Char('e')), &mut state);
+
+        assert!(!state.todos.list_mode, "the hand-off ends the mode");
+        let message = state.chyron.current.as_ref().expect("the refusal shows");
+        assert_eq!(message.label, "todo: no list file to open");
+    }
+
+    #[test]
     fn list_mode_m_stays_open_when_the_picker_refuses() {
         // A single list leaves nowhere to move: the picker refuses with
         // a chyron instead of opening, so the mode — the only keyboard
         // the user has — stays put.
         let mut state = todo_fixture();
         handle_key_event(key(KeyCode::Char('t')), &mut state);
-        handle_key_event(key(KeyCode::Char('L')), &mut state);
+        handle_key_event(key(KeyCode::Char('l')), &mut state);
         handle_key_event(key(KeyCode::Char('m')), &mut state);
 
         assert!(!state.is_todo_move_popup_open());
@@ -2313,7 +2340,7 @@ mod tests {
         handle_key_event(key(KeyCode::Char('x')), &mut state);
         assert_eq!(state.todos.items().len(), 1, "the item was deleted");
 
-        handle_key_event(key(KeyCode::Char('L')), &mut state);
+        handle_key_event(key(KeyCode::Char('l')), &mut state);
         // The mode owns the keyboard: `u` is swallowed, not the undo arm.
         assert!(!handle_key_event(key(KeyCode::Char('u')), &mut state));
         assert_eq!(state.todos.items().len(), 1, "nothing was restored");
@@ -2324,11 +2351,16 @@ mod tests {
     }
 
     #[test]
-    fn capital_l_is_unbound_under_panes_focus() {
+    fn l_under_panes_focus_stays_jump_into_pane() {
         // The leader lives strictly under Todos focus; the agent list
-        // keeps its key set untouched.
+        // keeps its vim-right `l` (the mirror of Right).
         let mut state = state_with_three_panes();
-        assert!(!handle_key_event(key(KeyCode::Char('L')), &mut state));
+        handle_key_event(key(KeyCode::Char('l')), &mut state);
+        assert_eq!(
+            state.focus_state.focused_pane_id,
+            Some("%1".into()),
+            "the jump still happens"
+        );
         assert!(!state.todos.list_mode);
     }
 

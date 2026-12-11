@@ -208,6 +208,10 @@ pub enum PopupOpResult {
     /// A resume launch (`r` on a resume-shaped todo) finished: the
     /// flash banner text on success, the failure text on error.
     Resume(Result<String, String>),
+    /// The list-mode `e` editor launch finished: the chyron text on
+    /// success, the failure text on error. Same one-sink shape as
+    /// [`Self::Resume`].
+    EditorOpen(Result<String, String>),
     /// The remove-confirm dialog's pre-flight git warnings finished:
     /// replaces the checking placeholder on the matching dialog. The
     /// two `git status --porcelain` / `rev-list` probes used to run
@@ -1105,6 +1109,7 @@ impl AppState {
                 }
             }
             PopupOpResult::Resume(result) => self.flash_resume_result(result),
+            PopupOpResult::EditorOpen(result) => self.flash_editor_result(result),
         }
     }
 
