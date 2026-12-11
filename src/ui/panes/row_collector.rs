@@ -361,7 +361,12 @@ pub(super) fn collect(state: &AppState, width: u16) -> CollectedRows {
                     let ports = pane_state.map(|s| s.ports.as_slice());
                     let task_progress = pane_state.and_then(|s| s.task_progress.as_ref());
                     let status_line_idx = collected.lines.len();
-                    let compact = state.global.compact;
+                    // Density: the shared compact flag on the desktop,
+                    // compact-on by default in popup mode (M-01
+                    // 2026-12-08). The remove-marker branch below keys
+                    // off the same local so marker placement follows the
+                    // rendered rows.
+                    let compact = state.effective_compact();
                     let pane_lines = if compact {
                         row::compact_row(
                             pane,

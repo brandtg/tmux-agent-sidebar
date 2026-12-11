@@ -689,7 +689,7 @@ impl AppState {
             self.scrolls.todos.scroll(delta);
             return;
         }
-        let lines = if self.global.compact {
+        let lines = if self.effective_compact() {
             delta.signum()
         } else {
             delta
