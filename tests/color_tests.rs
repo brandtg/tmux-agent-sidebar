@@ -145,7 +145,7 @@ fn test_permission_mode_bypass_all_renders_danger_color() {
     // Styled snapshot locks in the BypassAll `!` badge rendered with
     // badge_danger (fg:167).
     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 26), @"
-    ☰[fg:252]                        ⓘ[fg:221] ▾[fg:252]
+    ☰[fg:252]                      ?[fg:252] ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
     ┃[fg:153] ●[fg:82] [fg:173]c[fg:173]l[fg:173]a[fg:173]u[fg:173]d[fg:173]e[fg:173] [fg:167]![fg:167]
     ");
@@ -173,7 +173,7 @@ fn test_permission_mode_full_auto_renders_no_badge() {
     // Styled snapshot locks in the auto-accept steady state: no badge
     // after the agent name (only `!` and `plan` badge).
     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 26), @"
-    ☰[fg:252]                        ⓘ[fg:221] ▾[fg:252]
+    ☰[fg:252]                      ?[fg:252] ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
     ┃[fg:153] ●[fg:82] [fg:173]c[fg:173]l[fg:173]a[fg:173]u[fg:173]d[fg:173]e[fg:173]
     ");
@@ -200,7 +200,7 @@ fn test_permission_mode_normal_no_badge() {
 
     // Snapshot locks in that the agent row shows no badge in Normal mode.
     insta::assert_snapshot!(render_to_string(&mut state, 28, 25), @"
-    ☰                        ⓘ ▾
+    ☰                      ? ⓘ ▾
     ▾ project
     ┃ ● claude
     ");
@@ -240,7 +240,7 @@ fn test_task_progress_line_uses_task_progress_color() {
     // Styled snapshot locks in both the task_progress color (fg:223) and
     // the progress glyphs (✔/◼/◻) with the "1/3" count.
     insta::assert_snapshot!(render_to_styled_string(&mut state, 40, 40), @"
-    ☰[fg:252]                                    ⓘ[fg:221] ▾[fg:252]
+    ☰[fg:252]                                  ?[fg:252] ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
     ┃[fg:153] ●[fg:82] [fg:173]c[fg:173]l[fg:173]a[fg:173]u[fg:173]d[fg:173]e[fg:173]
        [fg:223] [fg:223]✔[fg:223]◼[fg:223]◻[fg:223] [fg:223]1[fg:223]/[fg:223]3[fg:223]
@@ -269,7 +269,7 @@ fn test_subagent_line_uses_subagent_color() {
     // Styled snapshot locks in the subagent line color (fg:73) plus the
     // rendered "Explore #1" label.
     insta::assert_snapshot!(render_to_styled_string(&mut state, 40, 27), @"
-    ☰[fg:252]                                    ⓘ[fg:221] ▾[fg:252]
+    ☰[fg:252]                                  ?[fg:252] ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
     ┃[fg:153] ●[fg:82] [fg:173]c[fg:173]l[fg:173]a[fg:173]u[fg:173]d[fg:173]e[fg:173]
        [fg:252] [fg:252]└[fg:252] [fg:252]E[fg:73]x[fg:73]p[fg:73]l[fg:73]o[fg:73]r[fg:73]e[fg:73] [fg:73]#[fg:73]1[fg:73]
@@ -302,7 +302,7 @@ fn test_response_renders_plain_gray() {
     //     accent; whether the text needs attention rides the status
     //     circle's done pulse, not a marker on the text row
     insta::assert_snapshot!(render_to_styled_string(&mut state, 40, 27), @"
-    ☰[fg:252]                                    ⓘ[fg:221] ▾[fg:252]
+    ☰[fg:252]                                  ?[fg:252] ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
     ┃[fg:153] ○[fg:110] [fg:173]c[fg:173]l[fg:173]a[fg:173]u[fg:173]d[fg:173]e[fg:173]
        [fg:244] [fg:244]T[fg:244]a[fg:244]s[fg:244]k[fg:244] [fg:244]c[fg:244]o[fg:244]m[fg:244]p[fg:244]l[fg:244]e[fg:244]t[fg:244]e[fg:244]d[fg:244] [fg:244]s[fg:244]u[fg:244]c[fg:244]c[fg:244]e[fg:244]s[fg:244]s[fg:244]f[fg:244]u[fg:244]l[fg:244]l[fg:244]y[fg:244]
@@ -379,7 +379,7 @@ fn test_branch_color_in_agent_panel() {
     // Styled snapshot locks in the branch name rendered with branch color
     // (fg:109).
     insta::assert_snapshot!(render_to_styled_string(&mut state, 40, 26), @"
-    ☰[fg:252]                                    ⓘ[fg:221] ▾[fg:252]
+    ☰[fg:252]                                  ?[fg:252] ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]                              +[fg:153]
     ┃[fg:153] ●[fg:82] [fg:173]c[fg:173]l[fg:173]a[fg:173]u[fg:173]d[fg:173]e[fg:173]
     ┃[fg:153]  [fg:109] [fg:109]f[fg:109]e[fg:109]a[fg:109]t[fg:109]u[fg:109]r[fg:109]e[fg:109]/[fg:109]c[fg:109]o[fg:109]o[fg:109]l[fg:109]-[fg:109]f[fg:109]e[fg:109]a[fg:109]t[fg:109]u[fg:109]r[fg:109]e[fg:109]
@@ -409,7 +409,7 @@ fn test_selection_bg_color_applied() {
     // Styled snapshot locks in the selected agent row's selection
     // background (bg:239).
     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 25), @"
-    ☰[fg:252]                        ⓘ[fg:221] ▾[fg:252]
+    ☰[fg:252]                      ?[fg:252] ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
     ┃[fg:153,bg:239] [bg:239]○[fg:110,bg:239] [fg:173,bg:239]c[fg:173,bg:239]l[fg:173,bg:239]a[fg:173,bg:239]u[fg:173,bg:239]d[fg:173,bg:239]e[fg:173,bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239]
        [fg:244] [fg:244]W[fg:244]a[fg:244]i[fg:244]t[fg:244]i[fg:244]n[fg:244]g[fg:244] [fg:244]f[fg:244]o[fg:244]r[fg:244] [fg:244]p[fg:244]r[fg:244]o[fg:244]m[fg:244]p[fg:244]t[fg:244]…[fg:244]
@@ -454,7 +454,7 @@ fn test_accent_vs_border_inactive_colors() {
     //   • focused group header rendered with accent (fg:153)
     //   • unfocused group header rendered with border_inactive (fg:240)
     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 30), @"
-    ☰[fg:252]                        ⓘ[fg:221] ▾[fg:252]
+    ☰[fg:252]                      ?[fg:252] ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]f[fg:153]o[fg:153]c[fg:153]u[fg:153]s[fg:153]e[fg:153]d[fg:153]-[fg:153]r[fg:153]e[fg:153]p[fg:153]o[fg:153]
     ┃[fg:153,bg:239] [bg:239]●[fg:82,bg:239] [fg:173,bg:239]c[fg:173,bg:239]l[fg:173,bg:239]a[fg:173,bg:239]u[fg:173,bg:239]d[fg:173,bg:239]e[fg:173,bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239]
 
@@ -530,7 +530,7 @@ fn test_session_mode_header_accent_with_focused_process_pane() {
     //     accent (fg:153)
     //   • the other session's header rendered with text_active (fg:255)
     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 30), @"
-    ☰[fg:252]                        ⓘ[fg:221] ▾[fg:252]
+    ☰[fg:252]                      ?[fg:252] ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]m[fg:153]a[fg:153]i[fg:153]n[fg:153]
       ○[fg:110] [fg:173]c[fg:173]l[fg:173]a[fg:173]u[fg:173]d[fg:173]e[fg:173]
        [fg:244] [fg:244]W[fg:244]a[fg:244]i[fg:244]t[fg:244]i[fg:244]n[fg:244]g[fg:244] [fg:244]f[fg:244]o[fg:244]r[fg:244] [fg:244]p[fg:244]r[fg:244]o[fg:244]m[fg:244]p[fg:244]t[fg:244]…[fg:244]
@@ -595,7 +595,7 @@ fn test_session_mode_window_level_headers() {
     // white) against the session title's full accent. The focused
     // agent's active bar (┃, accent) is unchanged by the extra level.
     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 30), @"
-    ☰[fg:252]                        ⓘ[fg:221] ▾[fg:252]
+    ☰[fg:252]                      ?[fg:252] ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]m[fg:153]a[fg:153]i[fg:153]n[fg:153]
      [fg:189]0[fg:189]:[fg:189]a[fg:189]p[fg:189]i[fg:189]
     ┃[fg:153,bg:239] [bg:239]○[fg:110,bg:239] [fg:173,bg:239]c[fg:173,bg:239]l[fg:173,bg:239]a[fg:173,bg:239]u[fg:173,bg:239]d[fg:173,bg:239]e[fg:173,bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239]
@@ -658,7 +658,7 @@ fn test_repo_mode_window_level_headers() {
     // (fg:189). The group's panes carry no repo_root git info, so the
     // title stays a plain label without the `[+]` spawn button.
     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 30), @"
-    ☰[fg:252]                        ⓘ[fg:221] ▾[fg:252]
+    ☰[fg:252]                      ?[fg:252] ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
      [fg:189]0[fg:189]:[fg:189]a[fg:189]p[fg:189]i[fg:189]
     ┃[fg:153,bg:239] [bg:239]○[fg:110,bg:239] [fg:173,bg:239]c[fg:173,bg:239]l[fg:173,bg:239]a[fg:173,bg:239]u[fg:173,bg:239]d[fg:173,bg:239]e[fg:173,bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239]
@@ -691,7 +691,7 @@ fn test_running_status_color_in_output() {
     // Styled snapshot locks in the running spinner using SPINNER_PULSE[0]
     // color (fg:82).
     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 25), @"
-    ☰[fg:252]                        ⓘ[fg:221] ▾[fg:252]
+    ☰[fg:252]                      ?[fg:252] ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
     ┃[fg:153] ●[fg:82] [fg:173]c[fg:173]l[fg:173]a[fg:173]u[fg:173]d[fg:173]e[fg:173]
     ");
@@ -717,7 +717,7 @@ fn test_waiting_status_color_in_output() {
     // Styled snapshot locks in the waiting status using status_waiting
     // color (fg:221).
     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 25), @"
-    ☰[fg:252]                        ⓘ[fg:221] ▾[fg:252]
+    ☰[fg:252]                      ?[fg:252] ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
     ┃[fg:153] ◐[fg:221] [fg:173]c[fg:173]l[fg:173]a[fg:173]u[fg:173]d[fg:173]e[fg:173]
     ");
@@ -743,7 +743,7 @@ fn test_error_status_color_in_output() {
     // Styled snapshot locks in the error status using status_error
     // color (fg:167).
     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 25), @"
-    ☰[fg:252]                        ⓘ[fg:221] ▾[fg:252]
+    ☰[fg:252]                      ?[fg:252] ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
     ┃[fg:153] ✕[fg:167] [fg:173]c[fg:173]l[fg:173]a[fg:173]u[fg:173]d[fg:173]e[fg:173]
     ");
@@ -769,7 +769,7 @@ fn test_idle_status_color_in_output() {
     // Styled snapshot locks in the idle status using status_idle
     // color (fg:110).
     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 25), @"
-    ☰[fg:252]                        ⓘ[fg:221] ▾[fg:252]
+    ☰[fg:252]                      ?[fg:252] ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
     ┃[fg:153] ○[fg:110] [fg:173]c[fg:173]l[fg:173]a[fg:173]u[fg:173]d[fg:173]e[fg:173]
        [fg:244] [fg:244]W[fg:244]a[fg:244]i[fg:244]t[fg:244]i[fg:244]n[fg:244]g[fg:244] [fg:244]f[fg:244]o[fg:244]r[fg:244] [fg:244]p[fg:244]r[fg:244]o[fg:244]m[fg:244]p[fg:244]t[fg:244]…[fg:244]

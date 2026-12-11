@@ -1,4 +1,4 @@
-use super::{AppState, Focus, RepoFilter};
+use super::{AppState, Focus, RemoveConfirmChoice, RepoFilter, SpawnField, SpawnModalAction};
 use crate::tmux::PaneAttention;
 // Shared with the render side so the animation gate and the `[copied]`
 // render window can never drift apart.
@@ -11,6 +11,19 @@ use crate::ui::notices::COPIED_FEEDBACK_DURATION;
 /// banner). See [`AppState::spawn_overview_popup`].
 pub const OVERVIEW_BUTTON_WIDTH: u16 = 3;
 
+/// Columns reserved for the `?` help button in the toolbar row: the
+/// glyph plus one trailing space, sitting immediately left of the menu
+/// button (M-03 2026-12-08: on a phone keyboard `?` — Shift+/ — is
+/// unreachable, so the help overlay needs a tappable affordance).
+/// Rendered only in the toolbar's resting state, never over a chyron
+/// banner, and hidden below [`HELP_BUTTON_MIN_WIDTH`] where the
+/// fresh-install 15% split needs every column for the filter bar.
+pub const HELP_BUTTON_WIDTH: u16 = 2;
+
+/// Minimum total toolbar width for the `?` help button to render.
+/// Below this the toolbar keeps its original two buttons.
+pub const HELP_BUTTON_MIN_WIDTH: u16 = 20;
+
 #[derive(Debug, Clone)]
 pub struct RowTarget {
     pub pane_id: String,
@@ -18,6 +31,24 @@ pub struct RowTarget {
     /// pane. `pane_id` is the window's active pane either way. Used by
     /// activation to jump without summoning a sidebar into the window.
     pub is_window: bool,
+}
+
+/// One tappable option row inside the remove-confirm dialog (M-03
+/// 2026-12-08): the row's screen rect and the choice a tap fires, with
+/// key parity (`y` / `c` / `n`).
+#[derive(Debug, Clone)]
+pub struct RemoveConfirmTarget {
+    pub rect: ratatui::layout::Rect,
+    pub choice: RemoveConfirmChoice,
+}
+
+/// One tappable region inside the spawn modal (M-03 2026-12-08): an
+/// action-row button, or a field row (tap = focus, and on
+/// REPO/MODE/AGENT also cycle forward).
+#[derive(Debug, Clone)]
+pub struct SpawnModalTarget {
+    pub rect: ratatui::layout::Rect,
+    pub action: SpawnModalAction,
 }
 
 /// One visible group header in the rendered list: the group's name and
@@ -112,6 +143,22 @@ pub struct FrameLayout {
     /// X column of the merged menu button in the header row. `None`
     /// before the first render. Used for click hit-testing.
     pub menu_button_col: Option<u16>,
+    /// X column of the `?` help button in the toolbar row (immediately
+    /// left of the menu button). `None` before the first render, on
+    /// chyron-banner frames (the button does not render over a banner),
+    /// and below [`HELP_BUTTON_MIN_WIDTH`] where the button is hidden.
+    /// Used for click hit-testing.
+    pub help_button_col: Option<u16>,
+    /// Tappable option rows inside the remove-confirm dialog (M-03
+    /// 2026-12-08), one per rendered `[y]`/`[c]`/`[n]` row. Rewritten
+    /// every frame the dialog renders; routing is gated on
+    /// `is_remove_confirm_open`, so stale entries after a close are
+    /// unreachable.
+    pub remove_confirm_targets: Vec<RemoveConfirmTarget>,
+    /// Tappable regions inside the spawn modal (M-03 2026-12-08): the
+    /// `[ Spawn ]` / `[ Cancel ]` action buttons plus one target per
+    /// field row. Same per-frame contract as `remove_confirm_targets`.
+    pub spawn_modal_targets: Vec<SpawnModalTarget>,
     /// Screen row of the single header row (toolbar, or the chyron
     /// while it overlays the toolbar). Defaults to 0 for callers that
     /// have not rendered a frame yet.
@@ -855,6 +902,36 @@ impl AppState {
             if let Some(area) = self.spawn_input_popup_area()
                 && point_in_rect(row, col, area)
             {
+                // Inside the modal only the recorded targets act — the
+                // action-row buttons and the field rows (M-03
+                // 2026-12-08); everything else stays inert. While the
+                // spawn runs on its worker thread the taps stand down,
+                // same contract as the keyboard path (only Esc passes).
+                if self.is_spawn_input_working() {
+                    return;
+                }
+                if let Some(action) = self
+                    .layout
+                    .spawn_modal_targets
+                    .iter()
+                    .find(|t| point_in_rect(row, col, t.rect))
+                    .map(|t| t.action)
+                {
+                    match action {
+                        SpawnModalAction::Confirm => self.confirm_spawn_input(),
+                        SpawnModalAction::Cancel => self.close_spawn_input(),
+                        SpawnModalAction::Field(field) => {
+                            self.spawn_input_select_field(field);
+                            if field != SpawnField::Name {
+                                // One tap = one `→`: focus the field and
+                                // advance its value. NAME is a text
+                                // input — the tap only moves the cursor
+                                // there.
+                                self.spawn_input_cycle(1);
+                            }
+                        }
+                    }
+                }
                 return;
             }
             self.close_spawn_input();
@@ -864,6 +941,30 @@ impl AppState {
             if let Some(area) = self.remove_confirm_popup_area()
                 && point_in_rect(row, col, area)
             {
+                // The option rows are tappable with key parity (M-03
+                // 2026-12-08); the rest of the dialog stays inert. While
+                // the removal runs the taps stand down, same contract as
+                // the keyboard path (only Esc passes).
+                if self.is_remove_confirm_working() {
+                    return;
+                }
+                if let Some(choice) = self
+                    .layout
+                    .remove_confirm_targets
+                    .iter()
+                    .find(|t| point_in_rect(row, col, t.rect))
+                    .map(|t| t.choice)
+                {
+                    match choice {
+                        RemoveConfirmChoice::WindowAndWorktree => {
+                            self.confirm_remove(crate::worktree::RemoveMode::WindowAndWorktree)
+                        }
+                        RemoveConfirmChoice::WindowOnly => {
+                            self.confirm_remove(crate::worktree::RemoveMode::WindowOnly)
+                        }
+                        RemoveConfirmChoice::Cancel => self.close_remove_confirm(),
+                    }
+                }
                 return;
             }
             self.close_remove_confirm();
@@ -899,8 +1000,18 @@ impl AppState {
                 .layout
                 .menu_button_col
                 .is_some_and(|menu_button_col| col >= menu_button_col);
+            // The `?` help button renders only on resting toolbar frames,
+            // so a click where it used to be must not toggle help while a
+            // chyron banner covers the row (the column check alone would
+            // fire on stale layout state).
+            let over_help = !self.chyron.is_showing(self)
+                && self.layout.help_button_col.is_some_and(|help_button_col| {
+                    col >= help_button_col && col < help_button_col + HELP_BUTTON_WIDTH
+                });
             if col < OVERVIEW_BUTTON_WIDTH {
                 self.spawn_overview_popup();
+            } else if over_help {
+                self.toggle_help_popup();
             } else if self.chyron.is_showing(self) && !over_button {
                 self.handle_chyron_click();
             } else {

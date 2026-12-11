@@ -1307,3 +1307,299 @@ fn handle_mouse_click_routes_spawn_remove_targets_to_open_remove_confirm() {
         flash.text
     );
 }
+
+// ─── Modal tap targets (M-03 2026-12-08) ────────────────────────────
+
+fn click_target_center(target: &ratatui::layout::Rect) -> (u16, u16) {
+    (target.y, target.x + target.width / 2)
+}
+
+#[test]
+fn spawn_modal_cancel_button_tap_closes_the_modal() {
+    use tmux_agent_sidebar::state::SpawnModalAction;
+    let mut state = make_state(vec![]);
+    state.open_spawn_input_for_repo(
+        "project".into(),
+        "/home/u/project".into(),
+        "sess".into(),
+        None,
+        String::new(),
+        false,
+    );
+    render_to_string(&mut state, 40, 25);
+
+    let cancel = state
+        .layout
+        .spawn_modal_targets
+        .iter()
+        .find(|t| t.action == SpawnModalAction::Cancel)
+        .expect("the rendered modal must record a Cancel target");
+    let (row, col) = click_target_center(&cancel.rect);
+    state.handle_mouse_click(row, col);
+
+    assert!(!state.is_spawn_input_open(), "the tap must close the modal");
+}
+
+#[test]
+fn spawn_modal_confirm_button_tap_starts_the_spawn() {
+    use tmux_agent_sidebar::state::SpawnModalAction;
+    let mut state = make_state(vec![]);
+    // The op channel is wired by the event loop in production; tests
+    // wire it by hand so start_popup_op parks the modal in its working
+    // state instead of no-oping (same pattern as the dispatch tests in
+    // src/state/popup.rs).
+    let (tx, _rx) = std::sync::mpsc::channel();
+    state.popup_op_tx = Some(tx);
+    state.open_spawn_input_for_repo(
+        "project".into(),
+        "/home/u/project".into(),
+        "sess".into(),
+        None,
+        String::new(),
+        false,
+    );
+    render_to_string(&mut state, 40, 25);
+
+    let confirm = state
+        .layout
+        .spawn_modal_targets
+        .iter()
+        .find(|t| t.action == SpawnModalAction::Confirm)
+        .expect("the rendered modal must record a Confirm target");
+    let (row, col) = click_target_center(&confirm.rect);
+    state.handle_mouse_click(row, col);
+
+    assert!(
+        state.is_spawn_input_open() && state.is_spawn_input_working(),
+        "the tap must start the spawn like Enter does"
+    );
+}
+
+#[test]
+fn spawn_modal_field_row_tap_focuses_and_cycles_the_field() {
+    use tmux_agent_sidebar::state::{SpawnField, SpawnModalAction};
+    let mut state = make_state(vec![]);
+    state.open_spawn_input_for_repo(
+        "project".into(),
+        "/home/u/project".into(),
+        "sess".into(),
+        None,
+        String::new(),
+        false,
+    );
+    render_to_string(&mut state, 40, 25);
+
+    // Tap the AGENT value row: focuses the field and cycles its value
+    // forward one step (one tap = one `→`).
+    let agent_row = state
+        .layout
+        .spawn_modal_targets
+        .iter()
+        .find(|t| t.action == SpawnModalAction::Field(SpawnField::Agent))
+        .expect("the rendered modal must record an AGENT field target");
+    let (row, col) = click_target_center(&agent_row.rect);
+    state.handle_mouse_click(row, col);
+
+    assert!(state.is_spawn_input_open());
+    if let PopupState::SpawnInput {
+        field, agent_idx, ..
+    } = &state.popup
+    {
+        assert_eq!(*field, SpawnField::Agent, "the tap focuses the field");
+        assert_eq!(*agent_idx, 1, "the tap cycles the value forward");
+    } else {
+        panic!("expected SpawnInput popup");
+    }
+}
+
+#[test]
+fn spawn_modal_name_row_tap_focuses_name_without_cycling() {
+    use tmux_agent_sidebar::state::{SpawnField, SpawnModalAction};
+    let mut state = make_state(vec![]);
+    state.open_spawn_input_for_repo(
+        "project".into(),
+        "/home/u/project".into(),
+        "sess".into(),
+        None,
+        String::new(),
+        false,
+    );
+    if let PopupState::SpawnInput { kind_idx, .. } = &mut state.popup {
+        *kind_idx = 1; // worktree kind: the NAME row renders
+    }
+    render_to_string(&mut state, 40, 25);
+
+    let name_row = state
+        .layout
+        .spawn_modal_targets
+        .iter()
+        .find(|t| t.action == SpawnModalAction::Field(SpawnField::Name))
+        .expect("the worktree modal must record a NAME field target");
+    let (row, col) = click_target_center(&name_row.rect);
+    state.handle_mouse_click(row, col);
+
+    if let PopupState::SpawnInput { field, input, .. } = &state.popup {
+        assert_eq!(*field, SpawnField::Name);
+        assert!(input.is_empty(), "NAME is a text input — no cycling");
+    } else {
+        panic!("expected SpawnInput popup");
+    }
+}
+
+#[test]
+fn click_inside_the_spawn_modal_but_off_the_targets_is_inert() {
+    let mut state = make_state(vec![]);
+    state.open_spawn_input_for_repo(
+        "project".into(),
+        "/home/u/project".into(),
+        "sess".into(),
+        None,
+        String::new(),
+        false,
+    );
+    render_to_string(&mut state, 40, 25);
+    let area = state.spawn_input_popup_area().expect("popup area");
+
+    // The top border row is modal chrome, not a target.
+    state.handle_mouse_click(area.y, area.x + 5);
+    assert!(
+        state.is_spawn_input_open() && !state.is_spawn_input_working(),
+        "chrome clicks must stay inert"
+    );
+}
+
+#[test]
+fn remove_confirm_option_taps_fire_with_key_parity() {
+    use tmux_agent_sidebar::state::RemoveConfirmChoice;
+    let mut state = make_state(vec![]);
+    // The op channel is wired by the event loop in production; tests
+    // wire it by hand so start_popup_op parks the dialog in its working
+    // state instead of no-oping (same pattern as the dispatch tests in
+    // src/state/popup.rs).
+    let (tx, _rx) = std::sync::mpsc::channel();
+    state.popup_op_tx = Some(tx);
+    state.popup = PopupState::RemoveConfirm {
+        pane_id: "%1".into(),
+        label: "add-login-form".into(),
+        has_worktree: true,
+        warning: vec![],
+        error: None,
+        working: None,
+        area: None,
+    };
+    render_to_string(&mut state, 40, 25);
+
+    // `[c]` row: same as the c key — close window only.
+    let close_only = state
+        .layout
+        .remove_confirm_targets
+        .iter()
+        .find(|t| t.choice == RemoveConfirmChoice::WindowOnly)
+        .expect("the rendered dialog must record a [c] target");
+    let (row, col) = click_target_center(&close_only.rect);
+    state.handle_mouse_click(row, col);
+    if let PopupState::RemoveConfirm { working, .. } = &state.popup {
+        assert_eq!(
+            working.map(str::to_string).as_deref(),
+            Some("closing window…"),
+            "the [c] tap must dispatch WindowOnly"
+        );
+    } else {
+        panic!("expected RemoveConfirm popup");
+    }
+
+    // Reset with a fresh dialog and tap `[y]`: remove worktree + window.
+    state.popup = PopupState::RemoveConfirm {
+        pane_id: "%1".into(),
+        label: "add-login-form".into(),
+        has_worktree: true,
+        warning: vec![],
+        error: None,
+        working: None,
+        area: None,
+    };
+    render_to_string(&mut state, 40, 25);
+    let remove = state
+        .layout
+        .remove_confirm_targets
+        .iter()
+        .find(|t| t.choice == RemoveConfirmChoice::WindowAndWorktree)
+        .expect("the rendered dialog must record a [y] target");
+    let (row, col) = click_target_center(&remove.rect);
+    state.handle_mouse_click(row, col);
+    if let PopupState::RemoveConfirm { working, .. } = &state.popup {
+        assert_eq!(
+            working.map(str::to_string).as_deref(),
+            Some("removing worktree…"),
+            "the [y] tap must dispatch WindowAndWorktree"
+        );
+    } else {
+        panic!("expected RemoveConfirm popup");
+    }
+}
+
+#[test]
+fn remove_confirm_cancel_tap_closes_the_dialog() {
+    use tmux_agent_sidebar::state::RemoveConfirmChoice;
+    let mut state = make_state(vec![]);
+    state.popup = PopupState::RemoveConfirm {
+        pane_id: "%1".into(),
+        label: "project".into(),
+        has_worktree: false,
+        warning: vec![],
+        error: None,
+        working: None,
+        area: None,
+    };
+    render_to_string(&mut state, 40, 25);
+
+    let cancel = state
+        .layout
+        .remove_confirm_targets
+        .iter()
+        .find(|t| t.choice == RemoveConfirmChoice::Cancel)
+        .expect("the rendered dialog must record an [n] target");
+    let (row, col) = click_target_center(&cancel.rect);
+    state.handle_mouse_click(row, col);
+
+    assert!(
+        !state.is_remove_confirm_open(),
+        "the [n] tap must close the dialog"
+    );
+}
+
+#[test]
+fn remove_confirm_taps_stand_down_while_working() {
+    use tmux_agent_sidebar::state::RemoveConfirmChoice;
+    let mut state = make_state(vec![]);
+    state.popup = PopupState::RemoveConfirm {
+        pane_id: "%1".into(),
+        label: "add-login-form".into(),
+        has_worktree: true,
+        warning: vec![],
+        error: None,
+        working: Some("removing worktree…"),
+        area: None,
+    };
+    render_to_string(&mut state, 40, 25);
+
+    let remove = state
+        .layout
+        .remove_confirm_targets
+        .iter()
+        .find(|t| t.choice == RemoveConfirmChoice::WindowAndWorktree)
+        .expect("the rendered dialog must record a [y] target");
+    let (row, col) = click_target_center(&remove.rect);
+    state.handle_mouse_click(row, col);
+
+    if let PopupState::RemoveConfirm { working, error, .. } = &state.popup {
+        assert_eq!(
+            working.map(str::to_string).as_deref(),
+            Some("removing worktree…"),
+            "the tap must not re-dispatch while the removal runs"
+        );
+        assert!(error.is_none());
+    } else {
+        panic!("expected RemoveConfirm popup");
+    }
+}

@@ -79,6 +79,35 @@ impl SpawnField {
     }
 }
 
+/// A tappable action inside the spawn modal (M-03 2026-12-08): the
+/// action row's buttons, or a tap on a field row. Click routing maps a
+/// hit [`crate::state::SpawnModalTarget`] to one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnModalAction {
+    /// `[ Spawn ]` — same as Enter.
+    Confirm,
+    /// `[ Cancel ]` — same as Esc.
+    Cancel,
+    /// Tap on a field row: focuses the field, and on REPO/MODE/AGENT
+    /// also cycles its value forward (one tap = one `→`).
+    Field(SpawnField),
+}
+
+/// A tappable choice in the remove-confirm dialog (M-03 2026-12-08):
+/// tap = key parity with the bracketed letters the rows already spell
+/// out. Click routing maps a hit
+/// [`crate::state::RemoveConfirmTarget`] to one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveConfirmChoice {
+    /// `[y]` — remove the worktree and close the window (folder spawns:
+    /// close the window).
+    WindowAndWorktree,
+    /// `[c]` — close the sidebar window only, keep the worktree.
+    WindowOnly,
+    /// `[n]` — cancel.
+    Cancel,
+}
+
 /// At-most-one popup state for the sidebar. The enum variant encodes
 /// both which popup is open and its per-popup data, so the "only one
 /// popup open at a time" invariant is checked by the type system.
@@ -740,6 +769,21 @@ impl AppState {
         let has_name = self.spawn_input_has_name();
         if let PopupState::SpawnInput { field, error, .. } = &mut self.popup {
             *field = field.prev(has_name);
+            *error = None;
+        }
+    }
+
+    /// Focus a specific field directly — a tap on a field row (M-03
+    /// 2026-12-08). Same error-clearing contract as the Tab/BackTab
+    /// moves.
+    pub fn spawn_input_select_field(&mut self, field: SpawnField) {
+        if let PopupState::SpawnInput {
+            field: current,
+            error,
+            ..
+        } = &mut self.popup
+        {
+            *current = field;
             *error = None;
         }
     }

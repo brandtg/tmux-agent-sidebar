@@ -28,7 +28,8 @@ pub use filter::RepoFilter;
 pub use focus::{Focus, FocusState};
 pub use global::{GlobalState, GroupBy, TodoScope};
 pub use layout::{
-    FrameLayout, GroupHeaderTarget, GroupStart, OVERVIEW_BUTTON_WIDTH, RepoSpawnTarget, RowTarget,
+    FrameLayout, GroupHeaderTarget, GroupStart, HELP_BUTTON_MIN_WIDTH, HELP_BUTTON_WIDTH,
+    OVERVIEW_BUTTON_WIDTH, RemoveConfirmTarget, RepoSpawnTarget, RowTarget, SpawnModalTarget,
     SpawnRemoveTarget, TodoRowTarget, WindowHeaderTarget,
 };
 pub(crate) use notices::debug_forced_display;
@@ -36,7 +37,7 @@ pub(crate) use notices::parse_enabled_agents;
 pub use notices::{ClaudePluginNotice, NoticesCopyTarget, NoticesMissingHookGroup, NoticesState};
 pub use pane_runtime::{PaneRuntimeMap, PaneRuntimeState, WindowFinished};
 pub(crate) use popup::HelpCachedLine;
-pub use popup::{PopupOpResult, PopupState, SpawnField};
+pub use popup::{PopupOpResult, PopupState, RemoveConfirmChoice, SpawnField, SpawnModalAction};
 pub use project_todo::ProjectTodoState;
 #[cfg(test)]
 pub(crate) use refresh::{TaskProgressDecision, classify_task_progress};
@@ -1486,6 +1487,60 @@ mod tests {
 
         state.handle_mouse_click(0, 5);
         assert_eq!(state.global.selected_pane_row, 0, "no event, no selection");
+    }
+
+    #[test]
+    fn mouse_click_on_help_button_toggles_the_help_overlay() {
+        // M-03 2026-12-08: on a phone keyboard `?` (Shift+/) is
+        // unreachable — the toolbar's `?` button is the tappable path to
+        // the help overlay.
+        let mut state = AppState::new("%99".into());
+        state.layout.toolbar_row = 0;
+        state.layout.menu_button_col = Some(37);
+        state.layout.help_button_col = Some(35);
+
+        state.handle_mouse_click(0, 35);
+        assert!(state.is_help_open(), "first tap opens help");
+
+        state.handle_mouse_click(0, 35);
+        assert!(!state.is_help_open(), "second tap closes help");
+    }
+
+    #[test]
+    fn help_button_column_is_inert_while_a_chyron_banner_shows() {
+        // The `?` does not render over a banner; its layout column is
+        // stale then, so the click must fall through to the chyron
+        // handler instead of toggling help.
+        let mut state = AppState::new("%99".into());
+        let mut event_pane = test_pane("%1");
+        event_pane.attention = PaneAttention::Done;
+        state.repo_groups = vec![RepoGroup {
+            name: "app".into(),
+            has_focus: true,
+            panes: vec![(event_pane, PaneGitInfo::default())],
+        }];
+        state.layout.pane_row_targets = vec![RowTarget {
+            pane_id: "%1".into(),
+            is_window: false,
+        }];
+        state.layout.line_to_row = vec![None, Some(0)];
+        state.layout.toolbar_row = 0;
+        state.layout.menu_button_col = Some(37);
+        state.layout.help_button_col = Some(35);
+        state.chyron.current = Some(crate::state::ChyronEvent {
+            pane_id: "%1".into(),
+            kind: crate::state::ChyronKind::Done,
+            label: "claude".into(),
+            shown_at: std::time::Instant::now(),
+        });
+        state.global.selected_pane_row = 0;
+
+        state.handle_mouse_click(0, 35);
+        assert!(!state.is_help_open(), "stale help column must not fire");
+        assert_eq!(
+            state.global.selected_pane_row, 0,
+            "the click selected the event's pane instead"
+        );
     }
 
     #[test]
