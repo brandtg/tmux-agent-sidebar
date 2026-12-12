@@ -694,6 +694,32 @@ fn deliver_to_pane(
     DeliveryOutcome::Delivered
 }
 
+// ─── Courier drain ───────────────────────────────────────────────────
+
+/// Deliver every queued message for `to`, oldest first. Stops at the
+/// first message the ladder will not deliver now — a `Held` outcome, or
+/// a `Staged` one (text already sits unsubmitted in the composer; the
+/// next paste would land on top of it and one Enter would submit both).
+/// Returns the delivered count. The delivered message flips the
+/// recipient to `running`, so a remaining queue naturally waits for the
+/// next idle window.
+pub(crate) fn drain_due(dir: &Path, to: &str, tmux: &dyn MsgTmux) -> usize {
+    let queued: Vec<MsgLine> = crate::paths::with_pane_lock("msg", to, || {
+        read_mailbox_locked(dir, to)
+            .into_iter()
+            .filter(|m| m.state == MsgState::Queued)
+            .collect()
+    });
+    let mut delivered = 0;
+    for msg in queued {
+        match deliver_in(dir, to, &msg, tmux) {
+            DeliveryOutcome::Delivered => delivered += 1,
+            DeliveryOutcome::Staged | DeliveryOutcome::Held(_) => break,
+        }
+    }
+    delivered
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1274,5 +1300,103 @@ mod executor_tests {
         let msgs = read_mailbox_in(&dir, "%9");
         assert_eq!(msgs[0].state, MsgState::Staged);
         assert_eq!(msgs[0].hold, "");
+    }
+
+    #[test]
+    fn drain_delivers_until_the_first_stall() {
+        // Three queued messages: the first delivers, the second holds
+        // (shell appears), the drain stops — the third stays queued for
+        // the next idle window.
+        let mut tmux = FakeTmux::ready("codex");
+        tmux.captures = vec![
+            "input box".into(), // msg 1 poll 1: not-ready (no prev)
+            "input box".into(), // msg 1 poll 2: stable → deliver
+            "input box".into(), // msg 2 poll 1: not-ready
+        ];
+        let dir = scratch("drain");
+        append_mailbox_in(&dir, "%9", &test_msg("q1"));
+        append_mailbox_in(&dir, "%9", &test_msg("q2"));
+        append_mailbox_in(&dir, "%9", &test_msg("q3"));
+        // The shell gate is consulted per poll iteration; flip it on
+        // after the first delivery by making current_command a shell
+        // from the start would hold msg 1 too. Instead: give the fake a
+        // foreground that turns into a shell after msg 1 delivered —
+        // simplest is two fakes… but drain_due takes one. Use a shell
+        // foreground only for msg 2 by counting pastes.
+        struct FlipFlop<'a>(&'a FakeTmux);
+        impl MsgTmux for FlipFlop<'_> {
+            fn pane_exists(&self, p: &str) -> bool {
+                self.0.pane_exists(p)
+            }
+            fn current_command(&self, p: &str) -> String {
+                // After one paste (msg 1 delivered), the foreground is a
+                // shell: msg 2 holds.
+                if !self.0.pasted.borrow().is_empty() {
+                    "zsh".into()
+                } else {
+                    self.0.current_command(p)
+                }
+            }
+            fn pane_options(&self, p: &str) -> (String, String, String) {
+                self.0.pane_options(p)
+            }
+            fn capture(&self, p: &str) -> String {
+                self.0.capture(p)
+            }
+            fn paste(&self, p: &str, t: &str) -> Result<(), String> {
+                self.0.paste(p, t)
+            }
+            fn enter(&self, p: &str) -> Result<(), String> {
+                self.0.enter(p)
+            }
+            fn session_title(&self, p: &str) -> String {
+                self.0.session_title(p)
+            }
+            fn set_msg_options(&self, p: &str, id: &str, q: bool) {
+                self.0.set_msg_options(p, id, q)
+            }
+            fn set_queued(&self, p: &str, q: bool) {
+                self.0.set_queued(p, q)
+            }
+        }
+        let delivered = drain_due(&dir, "%9", &FlipFlop(&tmux));
+        assert_eq!(delivered, 1);
+        let msgs = read_mailbox_in(&dir, "%9");
+        assert_eq!(msgs[0].state, MsgState::Delivered);
+        assert_eq!(msgs[1].state, MsgState::Queued, "held at the shell gate");
+        assert_eq!(msgs[1].hold, HOLD_SHELL);
+        assert_eq!(msgs[2].state, MsgState::Queued, "never attempted");
+        // One Enter per delivered message only.
+        assert_eq!(
+            tmux.calls.borrow().iter().filter(|c| *c == "enter").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn drain_stops_on_a_staged_message() {
+        // A staged message leaves text unsubmitted in the composer; the
+        // drain must not paste the next message on top of it.
+        let mut tmux = FakeTmux::ready("claude");
+        tmux.captures = vec![
+            "❯ ".into(),                                         // q1 poll: ready
+            "Do you trust the contents of this project?".into(), // q1 post-paste: stage
+        ];
+        let dir = scratch("drain_staged");
+        append_mailbox_in(&dir, "%9", &test_msg("s1"));
+        append_mailbox_in(&dir, "%9", &test_msg("s2"));
+        let delivered = drain_due(&dir, "%9", &tmux);
+        assert_eq!(delivered, 0);
+        let msgs = read_mailbox_in(&dir, "%9");
+        assert_eq!(msgs[0].state, MsgState::Staged);
+        assert_eq!(msgs[1].state, MsgState::Queued, "never attempted");
+    }
+
+    #[test]
+    fn drain_with_nothing_queued_is_a_noop() {
+        let tmux = FakeTmux::ready("codex");
+        let dir = scratch("drain_empty");
+        assert_eq!(drain_due(&dir, "%9", &tmux), 0);
+        assert!(tmux.calls.borrow().is_empty());
     }
 }

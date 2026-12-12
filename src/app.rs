@@ -119,6 +119,8 @@ pub fn run(
         port_scan_rx,
         approval_tx,
         approval_in_flight,
+        courier_tx,
+        courier_in_flight,
     } = workers;
 
     let mut last_refresh = std::time::Instant::now();
@@ -458,6 +460,17 @@ pub fn run(
                 && approval_tx.send(pane_ids).is_err()
             {
                 approval_in_flight.store(false, Ordering::Release);
+            }
+            // Hand the queued courier drain (if due) to its worker, which
+            // runs the delivery ladder and updates the mailboxes + pane
+            // options directly. Same coalescing shape as the approval
+            // scan: a ladder can poll for up to 8s, so at most one batch
+            // in flight.
+            if let Some(pane_ids) = state.take_pending_courier_drain()
+                && !courier_in_flight.swap(true, Ordering::AcqRel)
+                && courier_tx.send(pane_ids).is_err()
+            {
+                courier_in_flight.store(false, Ordering::Release);
             }
             // Keep the git-info resolver fed with the current grouping
             // anchors (launch cwd when captured, else live cwd — the same

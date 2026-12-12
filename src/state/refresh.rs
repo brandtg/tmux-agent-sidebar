@@ -746,6 +746,7 @@ impl AppState {
         self.sweep_dead_bg_shells_if_due(&mut sessions, &mut process_snapshot);
         self.queue_port_scan_if_due(&sessions, &other_panes);
         self.queue_approval_scan_if_due(&sessions);
+        self.queue_courier_drain_if_due(&sessions);
         // Chyron diff: capture the pre-refresh pane conditions and
         // compare them against the fresh parse before either side is
         // consumed — `repo_groups` (the old state) is replaced inside
@@ -914,6 +915,43 @@ impl AppState {
 
     pub(crate) fn take_pending_approval_scan(&mut self) -> Option<Vec<(String, bool)>> {
         self.pending_approval_scan.take()
+    }
+
+    /// Queue the courier worker's drain targets: every pane whose
+    /// snapshot shows `@pane_msg_queued` (the msg CLI left held messages)
+    /// and an idle status — an idle pane is the delivery window the
+    /// ladder wants. Timer-gated at the approval scan's cadence so a pane
+    /// that keeps holding (shell in the foreground, dialog up) does not
+    /// re-arm a ladder poll every tick.
+    pub(crate) fn queue_courier_drain_if_due(&mut self, sessions: &[SessionInfo]) {
+        const COURIER_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+        if self.timers.courier_scan_initialized
+            && self.timers.last_courier_scan.elapsed() < COURIER_REFRESH_INTERVAL
+        {
+            return;
+        }
+        self.timers.courier_scan_initialized = true;
+        self.timers.last_courier_scan = std::time::Instant::now();
+        let targets: Vec<String> = sessions
+            .iter()
+            .flat_map(|session| session.windows.iter())
+            .flat_map(|window| window.panes.iter())
+            .filter(|pane| pane.msg_queued)
+            .filter(|pane| pane.status == crate::tmux::PaneStatus::Idle)
+            .map(|pane| pane.pane_id.clone())
+            .collect();
+        if targets.is_empty() {
+            return; // keep the debug trace free of per-tick noise
+        }
+        crate::debug::log(&format!(
+            "courier: queued {} idle pane(s) with queued messages",
+            targets.len()
+        ));
+        self.pending_courier_drain = Some(targets);
+    }
+
+    pub(crate) fn take_pending_courier_drain(&mut self) -> Option<Vec<String>> {
+        self.pending_courier_drain.take()
     }
 
     /// Apply a completed worker scan: refresh per-pane ports/commands for
@@ -2631,6 +2669,53 @@ mod tests {
                 ("%AGY_RUNNING".to_string(), false),
             ]),
         );
+    }
+
+    // ─── queue_courier_drain_if_due ─────────────────────────────────
+
+    #[test]
+    fn queue_courier_drain_takes_idle_panes_with_queued_messages() {
+        let _guard = tmux::test_mock::install();
+        let mut state = AppState::new("%99".into());
+        let mut idle_queued = test_pane("%IDLE_QUEUED");
+        idle_queued.msg_queued = true;
+        idle_queued.status = PaneStatus::Idle;
+        let mut running_queued = test_pane("%RUNNING_QUEUED");
+        running_queued.msg_queued = true;
+        running_queued.status = PaneStatus::Running;
+        let idle_clean = test_pane("%IDLE_CLEAN");
+
+        state.queue_courier_drain_if_due(&test_session(vec![
+            idle_queued,
+            running_queued,
+            idle_clean,
+        ]));
+
+        // Only the idle pane drains: a running recipient queues mid-turn
+        // (spike P2) and the delivered message would flip it running
+        // anyway — the next idle window drains the rest.
+        assert_eq!(
+            state.take_pending_courier_drain(),
+            Some(vec!["%IDLE_QUEUED".to_string()]),
+        );
+        assert_eq!(state.take_pending_courier_drain(), None, "take clears");
+    }
+
+    #[test]
+    fn queue_courier_drain_is_timer_gated() {
+        let _guard = tmux::test_mock::install();
+        let mut state = AppState::new("%99".into());
+        let mut pane = test_pane("%IDLE_QUEUED");
+        pane.msg_queued = true;
+        pane.status = PaneStatus::Idle;
+
+        state.queue_courier_drain_if_due(&test_session(vec![pane.clone()]));
+        assert!(state.take_pending_courier_drain().is_some());
+
+        // A second call inside the interval re-queues nothing (the
+        // timer, not the pane set, gates it).
+        state.queue_courier_drain_if_due(&test_session(vec![pane]));
+        assert_eq!(state.take_pending_courier_drain(), None);
     }
 
     // ─── refresh_session_names ──────────────────────────────────────

@@ -68,6 +68,14 @@ pub(super) struct Workers {
     /// owns a batch so slow `capture-pane` calls cannot pile up an
     /// unbounded backlog on the channel (M-agy-4).
     pub approval_in_flight: Arc<AtomicBool>,
+    /// Requests the courier worker: the pane ids with queued inter-agent
+    /// messages whose status is idle. Fire-and-forget — the worker runs
+    /// the delivery ladder and writes the mailbox + pane options itself.
+    pub courier_tx: mpsc::Sender<Vec<String>>,
+    /// Coalescing flag paired with `courier_tx`: `true` while the worker
+    /// owns a batch so a slow ladder (its poll loop runs up to 8s per
+    /// message) cannot pile up stale drain requests.
+    pub courier_in_flight: Arc<AtomicBool>,
 }
 
 /// One snapshot refresh request. `include_globals` asks the worker to also
@@ -129,6 +137,9 @@ pub(super) fn spawn(_state: &crate::state::AppState) -> Workers {
     let (approval_tx, approval_req_rx) = mpsc::channel::<Vec<(String, bool)>>();
     let approval_in_flight = Arc::new(AtomicBool::new(false));
     let approval_in_flight_worker = Arc::clone(&approval_in_flight);
+    let (courier_tx, courier_req_rx) = mpsc::channel::<Vec<String>>();
+    let courier_in_flight = Arc::new(AtomicBool::new(false));
+    let courier_in_flight_worker = Arc::clone(&courier_in_flight);
     std::thread::spawn(move || {
         snapshot_poll_loop(&snapshot_req_rx, &snapshot_res_tx);
     });
@@ -149,6 +160,9 @@ pub(super) fn spawn(_state: &crate::state::AppState) -> Workers {
     std::thread::spawn(move || {
         approval_scan_loop(&approval_req_rx, &approval_in_flight_worker);
     });
+    std::thread::spawn(move || {
+        courier_drain_loop(&courier_req_rx, &courier_in_flight_worker);
+    });
 
     Workers {
         snapshot_tx,
@@ -161,6 +175,8 @@ pub(super) fn spawn(_state: &crate::state::AppState) -> Workers {
         port_scan_rx,
         approval_tx,
         approval_in_flight,
+        courier_tx,
+        courier_in_flight,
     }
 }
 
@@ -325,6 +341,33 @@ pub(super) fn approval_scan_loop(rx: &mpsc::Receiver<Vec<(String, bool)>>, in_fl
             // lazy resolve in `process_approval_batch`).
             desktop_notification::DesktopNotificationSettings::from_tmux,
         );
+        in_flight.store(false, Ordering::Release);
+    }
+}
+
+/// Courier worker. Drains the inter-agent mailboxes the `msg` CLI queued:
+/// each batch is the pane ids whose snapshot showed `@pane_msg_queued` and
+/// an idle status. Pacing falls out of the delivery ladder itself — a
+/// delivered message flips the recipient to `running`, so the next queued
+/// message's ladder holds (`not-ready` / shell / whatever the pane now
+/// is) and the drain stops; the pane is re-queued on a later tick when the
+/// snapshot shows idle again. Nothing here needs the render thread: the
+/// ladder reads tmux and the mailbox directly.
+pub(super) fn courier_drain_loop(rx: &mpsc::Receiver<Vec<String>>, in_flight: &AtomicBool) {
+    while let Ok(mut panes) = rx.recv() {
+        // Coalesce queued batches: a pane held mid-drain is re-queued by
+        // the next snapshot apply anyway, so draining stale ids twice
+        // only pays ladder polls.
+        while let Ok(newer) = rx.try_recv() {
+            panes = newer;
+        }
+        for pane in panes {
+            crate::msg::drain_due(
+                &crate::paths::runtime_dir(),
+                &pane,
+                &crate::msg::RealMsgTmux,
+            );
+        }
         in_flight.store(false, Ordering::Release);
     }
 }

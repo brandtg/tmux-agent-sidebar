@@ -106,6 +106,10 @@ pub struct AppState {
     /// each with its snapshot-time status (`true` = was waiting — the
     /// worker heals only these, audit 2026-11-25 M-state-4).
     pub pending_approval_scan: Option<Vec<(String, bool)>>,
+    /// Pane ids with queued inter-agent messages (`@pane_msg_queued`) and
+    /// an idle status, queued for the courier worker. See
+    /// [`AppState::queue_courier_drain_if_due`].
+    pub pending_courier_drain: Option<Vec<String>>,
     pub pane_states: PaneRuntimeMap,
     /// Periodic-refresh clocks (port scan, session-name scan, filter
     /// debounce, port-scan first-run flag).
@@ -247,6 +251,7 @@ impl AppState {
             git_info_cache: HashMap::new(),
             pending_port_scan: None,
             pending_approval_scan: None,
+            pending_courier_drain: None,
             pane_states: PaneRuntimeMap::new(),
             timers: RefreshTimers::default(),
             popup: PopupState::None,

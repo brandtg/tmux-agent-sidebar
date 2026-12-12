@@ -22,6 +22,11 @@ pub struct RefreshTimers {
     /// Whether the first approval scan has been queued; the first scan
     /// must always run regardless of the elapsed-time gate.
     pub approval_scan_initialized: bool,
+    /// Timestamp of the last inter-agent courier drain.
+    pub last_courier_scan: Instant,
+    /// Whether the first courier drain has been queued; the first must
+    /// always run regardless of the elapsed-time gate.
+    pub courier_scan_initialized: bool,
 }
 
 impl Default for RefreshTimers {
@@ -33,6 +38,8 @@ impl Default for RefreshTimers {
             last_bg_shell_sweep: None,
             last_approval_scan: now,
             approval_scan_initialized: false,
+            last_courier_scan: now,
+            courier_scan_initialized: false,
         }
     }
 }
