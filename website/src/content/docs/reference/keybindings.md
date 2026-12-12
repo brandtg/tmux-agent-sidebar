@@ -151,6 +151,39 @@ plugin setup need attention). Notice lines are click-to-copy.
 | ----- | --------------- |
 | `Esc` | Close the popup |
 
+## Connections
+
+The repo filter popup also lists every client attached to this tmux server —
+the "Connections" section, between the notices and the repo list. Each row
+shows the client's tty, session, and terminal dimensions; phone-width
+clients (narrower than `@sidebar_popup_max_width`, the same threshold the
+popup layout uses) are tagged `mobile`.
+
+While a mobile client is attached, the sidebar header shows a `⚠` warning
+next to the menu button (desktop sidebars only — a popup sidebar is itself
+the mobile client). Clicking the warning opens a confirmation dialog —
+"Disconnect N mobile clients?" — and nothing detaches until you confirm, so
+a stray tap can't drop a client. Inside the popup, `[detach mobile]` detaches
+every mobile client at once, and each row's `[detach]` button detaches just
+that client. Detached clients disappear from the listing on the next refresh.
+
+| Click target        | Action                          |
+| ------------------- | ------------------------------- |
+| Header `⚠`          | Open the detach confirmation    |
+| `[detach mobile]`   | Detach every mobile client      |
+| Row `[detach]`      | Detach that one client          |
+
+## Detach confirmation dialog
+
+Opened by clicking the header's `⚠`. Names the mobile clients the warning
+pinned and asks before acting; the detach only runs on confirm. A detached
+client's tmux session keeps running.
+
+| Key             | Action                  |
+| --------------- | ----------------------- |
+| `y` / `Enter`   | Detach every mobile client |
+| `n` / `Esc`     | Cancel                  |
+
 ## Help popup
 
 Opened with `?`; a keyboard reference for the shortcuts above.

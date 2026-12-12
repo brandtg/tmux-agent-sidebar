@@ -1,4 +1,7 @@
-use super::{AppState, Focus, RemoveConfirmChoice, RepoFilter, SpawnField, SpawnModalAction};
+use super::{
+    AppState, DetachConfirmChoice, Focus, RemoveConfirmChoice, RepoFilter, SpawnField,
+    SpawnModalAction,
+};
 use crate::tmux::PaneAttention;
 // Shared with the render side so the animation gate and the `[copied]`
 // render window can never drift apart.
@@ -43,6 +46,33 @@ pub struct RemoveConfirmTarget {
 pub struct SpawnModalTarget {
     pub rect: ratatui::layout::Rect,
     pub action: SpawnModalAction,
+}
+
+/// One tappable choice row inside the mobile-client detach confirm
+/// dialog (the header's `⚠` warning): the row's screen rect and the
+/// choice a tap fires, with key parity (`y` / `n`). Same per-frame
+/// contract as `remove_confirm_targets`.
+#[derive(Debug, Clone)]
+pub struct ClientDetachTarget {
+    pub rect: ratatui::layout::Rect,
+    pub choice: DetachConfirmChoice,
+}
+
+/// Click target for a detach action in the header menu's Connections
+/// section. `tty` names the client the row detaches; `None` marks the
+/// section's detach-all-mobile action row. Same per-frame contract as
+/// the notices section's copy targets: rewritten while the menu renders,
+/// unreachable once it closes.
+#[derive(Debug, Clone)]
+pub struct ConnectionClickTarget {
+    pub area: ratatui::layout::Rect,
+    pub tty: Option<String>,
+}
+
+impl ConnectionClickTarget {
+    pub fn contains(&self, row: u16, col: u16) -> bool {
+        point_in_rect(row, col, self.area)
+    }
 }
 
 /// One visible group header in the rendered list: the group's name and
@@ -143,17 +173,27 @@ pub struct FrameLayout {
     /// `is_remove_confirm_open`, so stale entries after a close are
     /// unreachable.
     pub remove_confirm_targets: Vec<RemoveConfirmTarget>,
+    /// Tappable choice rows inside the mobile-client detach confirm
+    /// dialog (the header's `⚠` warning), one per rendered `[y]`/`[n]`
+    /// row. Same per-frame contract as `remove_confirm_targets`.
+    pub client_detach_targets: Vec<ClientDetachTarget>,
     /// Tappable regions inside the spawn modal (M-03 2026-12-08): the
     /// `[ Spawn ]` / `[ Cancel ]` action buttons plus one target per
     /// field row. Same per-frame contract as `remove_confirm_targets`.
     pub spawn_modal_targets: Vec<SpawnModalTarget>,
+    /// Click regions for the detach actions in the header menu's
+    /// Connections section: one per rendered `[detach]` row plus the
+    /// section's detach-all-mobile row. Rewritten while the menu
+    /// renders; cleared when the section is absent or the menu closes.
+    pub connection_targets: Vec<ConnectionClickTarget>,
     /// Screen row of the single header row (toolbar, or the chyron
     /// while it overlays the toolbar). Defaults to 0 for callers that
     /// have not rendered a frame yet.
     pub toolbar_row: u16,
     /// Width the chyron banner may occupy as of the last render: the
-    /// header row minus the overview button's and the menu button's
-    /// columns. The chyron's ticker math (display window, scroll
+    /// header row minus the overview button's columns and the right
+    /// corner's (the menu button, plus the mobile-client warning glyph
+    /// when it shows). The chyron's ticker math (display window, scroll
     /// target) must use exactly the width the renderer scrolls the
     /// banner against — measuring against the full row closed the
     /// display window before an overflowing banner finished scrolling
@@ -805,10 +845,21 @@ impl AppState {
             {
                 // Skip clicks on the popup chrome (top border). Rows in
                 // the notices section are click-to-copy via the copy
-                // targets; rows in the repo list select + confirm; the
-                // footer's Help row opens the help overlay (M-03
-                // 2026-12-08: the menu is help's tappable path now that
-                // the toolbar carries no `?`).
+                // targets; rows in the Connections section are
+                // click-to-detach via the connection targets (matched
+                // first: the section header's detach-all-mobile row, or
+                // a single client's row — the tty clones out before the
+                // mutable detach call); rows in the repo list select +
+                // confirm; the footer's Help row opens the help overlay
+                // (M-03 2026-12-08: the menu is help's tappable path
+                // now that the toolbar carries no `?`).
+                if let Some(action) = self.connection_action_at(row, col) {
+                    match action {
+                        Some(tty) => self.detach_client(&tty),
+                        None => self.detach_mobile_clients(),
+                    }
+                    return;
+                }
                 if let Some(agent) = self.notices_copy_target_at(row, col).map(str::to_string) {
                     self.copy_notices_prompt(&agent);
                     return;
@@ -974,6 +1025,30 @@ impl AppState {
             self.close_remove_confirm();
             return;
         }
+        if self.is_client_detach_confirm_open() {
+            if let Some(area) = self.client_detach_confirm_popup_area()
+                && point_in_rect(row, col, area)
+            {
+                // Same contract as the remove-confirm dialog: the
+                // option rows are tappable with key parity, the rest of
+                // the dialog stays inert.
+                if let Some(choice) = self
+                    .layout
+                    .client_detach_targets
+                    .iter()
+                    .find(|t| point_in_rect(row, col, t.rect))
+                    .map(|t| t.choice)
+                {
+                    match choice {
+                        DetachConfirmChoice::Detach => self.confirm_client_detach(),
+                        DetachConfirmChoice::Cancel => self.close_client_detach_confirm(),
+                    }
+                }
+                return;
+            }
+            self.close_client_detach_confirm();
+            return;
+        }
 
         // The flash banner Clear-paints over the panel's bottom row for
         // its ~4s lifetime; the targets under it must not fire. Clicking
@@ -1006,6 +1081,18 @@ impl AppState {
                 .is_some_and(|menu_button_col| col >= menu_button_col);
             if col < OVERVIEW_BUTTON_WIDTH {
                 self.spawn_overview_popup();
+            } else if !over_button
+                && self
+                    .warning_button_col()
+                    .is_some_and(|warning_col| col >= warning_col)
+            {
+                // The mobile-client warning pair (glyph + trailing
+                // space): the click opens the detach confirmation
+                // dialog — the detach itself only runs on confirm, so a
+                // stray tap never drops a client. Like the menu button,
+                // it stays clickable while the chyron shows over the
+                // row.
+                self.open_client_detach_confirm();
             } else if self.chyron.is_showing(self) && !over_button {
                 self.handle_chyron_click();
             } else {
@@ -2287,5 +2374,178 @@ mod tests {
         assert!(state.is_repo_popup_open(), "the divider closes nothing");
         assert!(!state.is_help_open());
         assert_eq!(state.global.repo_filter, crate::state::RepoFilter::All);
+    }
+
+    // ─── Mobile-client warning + Connections detach clicks ───────────
+
+    fn state_with_mobile_client() -> AppState {
+        let mut state = AppState::new("%99".into());
+        state.clients.push(crate::tmux::ClientInfo {
+            tty: "/dev/pts/35".into(),
+            width: 60,
+            height: 20,
+            session: "work".into(),
+            termname: "xterm-256color".into(),
+            control_mode: false,
+        });
+        state.layout.menu_button_col = Some(20);
+        state
+    }
+
+    #[test]
+    fn clicking_the_warning_glyph_opens_the_detach_confirm() {
+        let mut state = state_with_mobile_client();
+
+        // Col 19 sits inside the warning pair's zone ([18, 20)); the
+        // menu button itself owns col 20.
+        state.handle_mouse_click(0, 19);
+
+        // The click asks first: the dialog pins the mobile clients and
+        // nothing detaches yet — the glyph alone never said what it
+        // would do, so a stray tap must not drop a client.
+        assert!(state.is_client_detach_confirm_open());
+        match &state.popup {
+            PopupState::ClientDetachConfirm { ttys, .. } => {
+                assert_eq!(ttys, &vec!["/dev/pts/35".to_string()])
+            }
+            _ => panic!("expected the detach confirm dialog"),
+        }
+        assert!(state.flash.is_none(), "no detach fired");
+    }
+
+    #[test]
+    fn confirming_the_detach_confirm_dialog_detaches_the_pinned_clients() {
+        let mut state = state_with_mobile_client();
+        state.popup = PopupState::ClientDetachConfirm {
+            ttys: vec!["/dev/pts/35".into()],
+            area: Some(Rect::new(0, 5, 40, 6)),
+        };
+        state
+            .layout
+            .client_detach_targets
+            .push(crate::state::ClientDetachTarget {
+                rect: Rect::new(10, 6, 5, 1),
+                choice: crate::state::DetachConfirmChoice::Detach,
+            });
+
+        state.handle_mouse_click(6, 12);
+
+        // Under `cargo test` the tmux IPC gate is closed, so the detach
+        // fails — the flash proves the tap routed to the detach action,
+        // the client stays listed, and the dialog closed either way.
+        let flash = state.flash.as_ref().expect("detach flash");
+        assert!(flash.text.starts_with("Failed to detach mobile clients"));
+        assert_eq!(state.clients.len(), 1);
+        assert!(!state.is_client_detach_confirm_open());
+    }
+
+    #[test]
+    fn canceling_or_clicking_outside_closes_the_detach_confirm() {
+        // The `[n]` row cancels…
+        let mut state = state_with_mobile_client();
+        state.popup = PopupState::ClientDetachConfirm {
+            ttys: vec!["/dev/pts/35".into()],
+            area: Some(Rect::new(0, 5, 40, 6)),
+        };
+        state
+            .layout
+            .client_detach_targets
+            .push(crate::state::ClientDetachTarget {
+                rect: Rect::new(10, 7, 5, 1),
+                choice: crate::state::DetachConfirmChoice::Cancel,
+            });
+        state.handle_mouse_click(7, 12);
+        assert!(!state.is_client_detach_confirm_open());
+        assert!(state.flash.is_none(), "no detach fired");
+
+        // …as does a click anywhere outside the dialog.
+        let mut state = state_with_mobile_client();
+        state.popup = PopupState::ClientDetachConfirm {
+            ttys: vec!["/dev/pts/35".into()],
+            area: Some(Rect::new(0, 5, 40, 6)),
+        };
+        state.handle_mouse_click(0, 5);
+        assert!(!state.is_client_detach_confirm_open());
+    }
+
+    #[test]
+    fn clicking_the_menu_button_still_opens_the_menu_with_a_warning() {
+        // The warning glyph widens the header corner; the menu button
+        // keeps its own column and its own action.
+        let mut state = state_with_mobile_client();
+
+        state.handle_mouse_click(0, 20);
+
+        assert!(state.is_repo_popup_open());
+        assert!(state.flash.is_none(), "no detach fired");
+    }
+
+    #[test]
+    fn clicking_a_connection_detach_target_detaches_that_client() {
+        let mut state = state_with_mobile_client();
+        state.popup = PopupState::Repo {
+            scroll: 0,
+            selected: 0,
+            area: Some(Rect::new(0, 1, 30, 10)),
+            repo_start: 0,
+        };
+        state
+            .layout
+            .connection_targets
+            .push(crate::state::ConnectionClickTarget {
+                area: Rect::new(16, 5, 14, 1),
+                tty: Some("/dev/pts/35".into()),
+            });
+
+        state.handle_mouse_click(5, 20);
+
+        let flash = state.flash.as_ref().expect("detach flash");
+        assert!(flash.text.contains("/dev/pts/35"));
+        assert_eq!(state.clients.len(), 1);
+        assert!(state.is_repo_popup_open(), "the menu stays open");
+    }
+
+    #[test]
+    fn clicking_the_detach_mobile_row_detaches_all_mobile_clients() {
+        let mut state = state_with_mobile_client();
+        state.popup = PopupState::Repo {
+            scroll: 0,
+            selected: 0,
+            area: Some(Rect::new(0, 1, 30, 10)),
+            repo_start: 0,
+        };
+        // The section header's action row carries no tty.
+        state
+            .layout
+            .connection_targets
+            .push(crate::state::ConnectionClickTarget {
+                area: Rect::new(16, 3, 14, 1),
+                tty: None,
+            });
+
+        state.handle_mouse_click(3, 20);
+
+        let flash = state.flash.as_ref().expect("detach flash");
+        assert!(flash.text.contains("mobile clients"));
+        assert_eq!(state.clients.len(), 1);
+    }
+
+    #[test]
+    fn connection_click_targets_do_not_route_outside_the_popup() {
+        // Stale targets after a close are unreachable — the routing is
+        // gated on the popup being open (same contract as the notices
+        // copy targets).
+        let mut state = state_with_mobile_client();
+        state
+            .layout
+            .connection_targets
+            .push(crate::state::ConnectionClickTarget {
+                area: Rect::new(16, 5, 14, 1),
+                tty: Some("/dev/pts/35".into()),
+            });
+
+        state.handle_mouse_click(5, 20);
+
+        assert!(state.flash.is_none(), "no detach fired");
     }
 }

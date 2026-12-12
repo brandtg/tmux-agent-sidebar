@@ -157,6 +157,34 @@ pub(super) fn menu_button_spans<'a>(state: &AppState) -> Vec<Span<'a>> {
     ]
 }
 
+/// The mobile-client warning as its two columns: the `⚠` glyph and a
+/// trailing space (the same glyph+space convention the `☰` overview
+/// button follows), shown left of the merged menu button while a mobile
+/// (phone-width) client is attached (see [`AppState::shows_client_warning`]).
+/// One click anywhere on the pair opens the detach confirmation dialog —
+/// the detach itself only runs on confirm. Same advisory amber as the
+/// `ⓘ` badge.
+pub(super) fn client_warning_spans<'a>(state: &AppState) -> Vec<Span<'a>> {
+    if state.shows_client_warning() {
+        vec![Span::styled(
+            "⚠ ",
+            Style::default().fg(state.theme.status_waiting),
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Width of the header row's right corner: the merged menu button, plus
+/// the mobile-client warning glyph (glyph + trailing space) when it
+/// shows. Both branches of the header render (toolbar and chyron)
+/// reserve exactly this much room, so the banner never overwrites the
+/// glyph and the click columns stay put.
+pub(super) fn header_corner_width(state: &AppState, width: u16) -> u16 {
+    let warning = if state.shows_client_warning() { 2 } else { 0 };
+    (BUTTON_WIDTH as u16 + warning).min(width)
+}
+
 /// Render the toolbar row: the `/` search input flush left, and the
 /// merged menu button right-aligned. This is the header's resting
 /// state — the chyron overlays the row only while an event is alive
@@ -164,8 +192,9 @@ pub(super) fn menu_button_spans<'a>(state: &AppState) -> Vec<Span<'a>> {
 ///
 /// Returns the line plus the click column of the merged menu button.
 pub(super) fn render_secondary_header<'a>(state: &AppState, width: u16) -> (Line<'a>, Option<u16>) {
+    let corner_w = header_corner_width(state, width);
     let gap = (width as usize)
-        .saturating_sub(BUTTON_WIDTH)
+        .saturating_sub(corner_w as usize)
         .saturating_sub(crate::state::OVERVIEW_BUTTON_WIDTH as usize);
     let mut spans: Vec<Span<'a>> = Vec::new();
 
@@ -202,6 +231,7 @@ pub(super) fn render_secondary_header<'a>(state: &AppState, width: u16) -> (Line
         spans.push(Span::raw(" ".repeat(gap)));
     }
 
+    spans.extend(client_warning_spans(state));
     spans.extend(menu_button_spans(state));
 
     let button_col = (width as usize).saturating_sub(BUTTON_WIDTH) as u16;
@@ -506,6 +536,65 @@ mod tests {
         let label_span = &line.spans[line.spans.len() - 3];
         assert_eq!(label_span.content.as_ref(), "ⓘ");
         assert_eq!(label_span.style.fg, Some(state.theme.status_waiting));
+    }
+
+    fn mobile_client_state() -> AppState {
+        let mut state = AppState::new(String::new());
+        state.clients.push(crate::tmux::ClientInfo {
+            tty: "/dev/pts/35".into(),
+            width: 60,
+            height: 20,
+            session: "work".into(),
+            termname: "xterm-256color".into(),
+            control_mode: false,
+        });
+        state
+    }
+
+    #[test]
+    fn toolbar_shows_the_client_warning_when_a_mobile_client_attaches() {
+        let mut state = mobile_client_state();
+        let (line, col) = render_secondary_header(&state, 30);
+        let text = line_text(&line);
+        insta::assert_snapshot!(text, @"☰                       ⚠ — ▾");
+        // The warning pair (glyph + trailing space) owns the two columns
+        // left of the menu button; the button's click column does not
+        // move.
+        assert_eq!(col, Some(27));
+        state.layout.menu_button_col = col;
+        assert_eq!(state.warning_button_col(), Some(25));
+        let warning_span = &line.spans[line.spans.len() - 4];
+        assert_eq!(warning_span.content.as_ref(), "⚠ ");
+        assert_eq!(warning_span.style.fg, Some(state.theme.status_waiting));
+    }
+
+    #[test]
+    fn toolbar_hides_the_client_warning_in_popup_mode() {
+        // The popup sidebar's own client is the narrow one — warning on
+        // itself would be noise, and its one-click detach would drop
+        // the user's own popup.
+        let mut state = mobile_client_state();
+        state.popup_mode = true;
+        let (line, col) = render_secondary_header(&state, 30);
+        insta::assert_snapshot!(line_text(&line), @"☰                         — ▾");
+        assert_eq!(col, Some(27));
+        assert_eq!(state.warning_button_col(), None);
+    }
+
+    #[test]
+    fn toolbar_hides_the_client_warning_for_wide_clients() {
+        let mut state = AppState::new(String::new());
+        state.clients.push(crate::tmux::ClientInfo {
+            tty: "/dev/pts/1".into(),
+            width: 318,
+            height: 89,
+            session: "work".into(),
+            termname: "foot-extra".into(),
+            control_mode: false,
+        });
+        let (line, _) = render_secondary_header(&state, 30);
+        insta::assert_snapshot!(line_text(&line), @"☰                         — ▾");
+        assert_eq!(state.warning_button_col(), None);
     }
 
     #[test]

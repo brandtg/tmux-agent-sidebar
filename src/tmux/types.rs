@@ -205,6 +205,22 @@ pub struct SessionInfo {
     pub windows: Vec<WindowInfo>,
 }
 
+/// One attached tmux client, as reported by `list-clients`. The sidebar
+/// enumerates these to surface mobile (phone-width) clients and to let
+/// the user detach them from the desktop sidebar. `width` / `height` are
+/// the client terminal's dimensions; a zero width means tmux could not
+/// measure them (control-mode clients, races) and never counts as a
+/// mobile client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientInfo {
+    pub tty: String,
+    pub width: u32,
+    pub height: u32,
+    pub session: String,
+    pub termname: String,
+    pub control_mode: bool,
+}
+
 /// A non-agent, non-sidebar pane. Retained by the tmux parse so the
 /// sidebar can show the "other windows" sharing a repo with the agents.
 #[derive(Debug, Clone)]

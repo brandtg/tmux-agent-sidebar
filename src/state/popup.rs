@@ -108,6 +108,18 @@ pub enum RemoveConfirmChoice {
     Cancel,
 }
 
+/// A tappable choice in the mobile-client detach confirm dialog (the
+/// header's `⚠` warning): tap = key parity with the bracketed letters
+/// the rows spell out. Click routing maps a hit
+/// [`crate::state::ClientDetachTarget`] to one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetachConfirmChoice {
+    /// `[y]` — detach every mobile client the dialog pinned.
+    Detach,
+    /// `[n]` — close without detaching.
+    Cancel,
+}
+
 /// At-most-one popup state for the sidebar. The enum variant encodes
 /// both which popup is open and its per-popup data, so the "only one
 /// popup open at a time" invariant is checked by the type system.
@@ -218,6 +230,16 @@ pub enum PopupState {
         working: Option<&'static str>,
         area: Option<ratatui::layout::Rect>,
     },
+    /// Confirmation prompt shown when the user clicks the header's `⚠`
+    /// mobile-client warning: the warning alone does not say what a
+    /// click would do, so the detach only runs on confirm. `ttys` pins
+    /// the mobile clients the question is about when the dialog opens —
+    /// confirming detaches exactly those, so a client that joins or
+    /// leaves while the dialog sits open never changes what was asked.
+    ClientDetachConfirm {
+        ttys: Vec<String>,
+        area: Option<ratatui::layout::Rect>,
+    },
 }
 
 /// Result of a popup-driven worktree operation, produced on a
@@ -289,6 +311,12 @@ impl PopupState {
 
     pub fn set_remove_confirm_area(&mut self, rect: Option<ratatui::layout::Rect>) {
         if let Self::RemoveConfirm { area, .. } = self {
+            *area = rect;
+        }
+    }
+
+    pub fn set_client_detach_confirm_area(&mut self, rect: Option<ratatui::layout::Rect>) {
+        if let Self::ClientDetachConfirm { area, .. } = self {
             *area = rect;
         }
     }

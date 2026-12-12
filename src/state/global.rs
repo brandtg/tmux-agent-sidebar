@@ -17,6 +17,12 @@ pub const MAX_PREVIEW_LINES: usize = 10;
 /// at all, which no config ever wants.
 pub const MIN_PREVIEW_LINES: usize = 1;
 
+/// Default mobile-client width threshold, matching the
+/// `@sidebar_popup_max_width` seed in agent-sidebar.conf and the
+/// fallback inside `popup_max_width_from_setting`. Used until the first
+/// option sync adopts the live value.
+pub const DEFAULT_POPUP_MAX_WIDTH: u32 = 100;
+
 /// How the agents panel buckets panes into groups. Set via the
 /// `@sidebar_group_by` tmux global; configurable in tmux.conf and
 /// toggleable at runtime with `s`, which writes the shared option and
@@ -171,6 +177,14 @@ pub struct GlobalState {
     /// Clamped to [`MIN_PREVIEW_LINES`]..=[`MAX_PREVIEW_LINES`] so a
     /// fat-fingered config cannot erase the preview or flood the panel.
     pub preview_lines: usize,
+    /// Mobile-client width threshold, read from
+    /// `@sidebar_popup_max_width` on every sync. A client narrower than
+    /// this counts as a mobile (phone-style) client — the same threshold
+    /// the popup-vs-split and auto-hide decisions apply, so the header
+    /// warning and the Connections section agree with the rest of the
+    /// mobile plumbing. `0` disables the classification (same semantics
+    /// as disabling popup mode).
+    pub popup_max_width: u32,
     /// Pane id of the sidebar instance owning this state. Used to skip
     /// self-signaling when broadcasting shared-option changes.
     owner_pane: String,
@@ -251,6 +265,11 @@ impl GlobalState {
             worktree_windows: false,
             worktree_titles: false,
             preview_lines: DEFAULT_PREVIEW_LINES,
+            // Matches the `@sidebar_popup_max_width` seed in
+            // agent-sidebar.conf and the fallback inside
+            // `popup_max_width_from_setting`; the first option sync
+            // adopts the live value.
+            popup_max_width: DEFAULT_POPUP_MAX_WIDTH,
             owner_pane,
             globals_written_at: None,
             last_saved_cursor: 0,
@@ -974,6 +993,12 @@ impl GlobalState {
             && let Some(n) = parse_preview_lines(preview_str)
         {
             self.preview_lines = n;
+        }
+        if let Some(popup_width_str) = opts.get(tmux::SIDEBAR_POPUP_MAX_WIDTH) {
+            // Same parse as the CLI's popup/auto-hide decisions, so the
+            // mobile-client threshold can never disagree with them.
+            self.popup_max_width =
+                crate::cli::toggle::popup_max_width_from_setting(popup_width_str);
         }
         if let Some(collapsed_str) = opts.get(tmux::SIDEBAR_COLLAPSED_GROUPS)
             && let Ok(names) =

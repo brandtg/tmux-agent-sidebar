@@ -1,5 +1,6 @@
 mod chyron;
 mod click_targets;
+mod connections;
 mod popups;
 mod project_todo;
 mod row;
@@ -15,8 +16,8 @@ use ratatui::{
 };
 
 use crate::state::{
-    AppState, Focus, PopupState, RemoveConfirmChoice, RemoveConfirmTarget, RepoFilter, SpawnField,
-    SpawnModalAction, SpawnModalTarget,
+    AppState, ClientDetachTarget, DetachConfirmChoice, Focus, PopupState, RemoveConfirmChoice,
+    RemoveConfirmTarget, RepoFilter, SpawnField, SpawnModalAction, SpawnModalTarget,
 };
 use crate::ui::paint_background;
 
@@ -662,6 +663,104 @@ pub(super) fn render_remove_confirm_popup(frame: &mut Frame, state: &mut AppStat
     }
 }
 
+/// The mobile-client detach confirmation the header's `⚠` warning click
+/// opens. The glyph alone does not say what a click would do, so the
+/// dialog asks first: the question names the pinned mobile clients, the
+/// option rows carry the y/n parity, and the trailing line spells out
+/// the reassurance that makes the action safe to confirm — a detached
+/// client's session keeps running. Amber throughout: the same advisory
+/// hue as the `⚠` glyph and the `ⓘ` badge. It hangs right-aligned below
+/// the header row, next to the glyph that opened it — the same anchoring
+/// the repo menu follows.
+pub(super) fn render_client_detach_confirm_popup(
+    frame: &mut Frame,
+    state: &mut AppState,
+    area: Rect,
+) {
+    let ttys = match &state.popup {
+        PopupState::ClientDetachConfirm { ttys, .. } => ttys.clone(),
+        _ => return,
+    };
+    let theme = &state.theme;
+
+    let count = ttys.len();
+    let question = format!(
+        "Disconnect {count} mobile client{}?",
+        if count == 1 { "" } else { "s" }
+    );
+    // Anchored next to the trigger, same as the repo menu: right-aligned
+    // below the header row the `⚠` glyph lives on. A centered dialog
+    // reads as an unrelated modal and makes the user hunt for it.
+    let popup_width = area.width.min(32);
+    let popup_height: u16 = 6.min(area.height.saturating_sub(1));
+    let popup_x = area.x + area.width.saturating_sub(popup_width);
+    let popup_y = area.y + 1;
+    let popup_rect = Rect::new(popup_x, popup_y, popup_width, popup_height);
+    state.popup.set_client_detach_confirm_area(Some(popup_rect));
+    frame.render_widget(Clear, popup_rect);
+    paint_background(frame, theme, popup_rect);
+    let title = truncate_to_width(
+        " other clients ",
+        popup_rect.width.saturating_sub(2) as usize,
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.status_waiting))
+        .title(Span::styled(
+            title,
+            Style::default().fg(theme.status_waiting),
+        ));
+    let inner = block.inner(popup_rect);
+    frame.render_widget(block, popup_rect);
+
+    let render_row = |frame: &mut Frame, y_offset: u16, text: &str, style: Style| {
+        if y_offset < inner.height {
+            let row = Rect::new(inner.x, inner.y + y_offset, inner.width, 1);
+            let truncated = truncate_to_width(text, row.width as usize);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(truncated, style))),
+                row,
+            );
+        }
+    };
+
+    // Same per-frame contract as the remove-confirm targets: rewritten
+    // every frame the dialog renders; stale entries after a close are
+    // unreachable (routing is gated on `is_client_detach_confirm_open`).
+    state.layout.client_detach_targets.clear();
+    let mut record_row = |y_offset: u16, choice: DetachConfirmChoice| {
+        if y_offset < inner.height {
+            state.layout.client_detach_targets.push(ClientDetachTarget {
+                rect: Rect::new(inner.x, inner.y + y_offset, inner.width, 1),
+                choice,
+            });
+        }
+    };
+
+    render_row(frame, 0, &question, Style::default().fg(theme.text_active));
+    render_row(
+        frame,
+        1,
+        "[y] detach",
+        Style::default().fg(theme.status_waiting),
+    );
+    record_row(1, DetachConfirmChoice::Detach);
+    render_row(
+        frame,
+        2,
+        "[n] cancel",
+        Style::default().fg(theme.text_muted),
+    );
+    record_row(2, DetachConfirmChoice::Cancel);
+    render_row(
+        frame,
+        3,
+        "Sessions keep running.",
+        Style::default().fg(theme.text_muted),
+    );
+}
+
 pub(super) fn render_repo_popup(frame: &mut Frame, state: &mut AppState, area: Rect) {
     // Copy the palette out first: the copy-target write-back below
     // needs `&mut state` while the styles still reference the theme.
@@ -671,6 +770,7 @@ pub(super) fn render_repo_popup(frame: &mut Frame, state: &mut AppState, area: R
     // defensive only.
     if repos.is_empty() {
         state.notices.copy_targets.clear();
+        state.layout.connection_targets.clear();
         return;
     }
 
@@ -694,24 +794,41 @@ pub(super) fn render_repo_popup(frame: &mut Frame, state: &mut AppState, area: R
     } else {
         (0, 0)
     };
+    // The Connections section: every client attached to this tmux
+    // server, with per-row detach actions and a detach-all-mobile row
+    // while phone-width clients are attached. Shown whenever the
+    // listing is non-empty — it always is while attached (a failed
+    // fetch holds the last-known-good list).
+    let show_connections = !state.clients.is_empty();
+    let (connections_widest, connections_count) = if show_connections {
+        connections::metrics(state, max_inner)
+    } else {
+        (0, 0)
+    };
     let content_widest = max_name_len
         .max(if repo_header {
             display_width("Repos")
         } else {
             0
         })
-        .max(notices_widest);
+        .max(notices_widest)
+        .max(connections_widest);
     let popup_width = (content_widest + 4).max(12).min(area.width as usize) as u16;
 
     // Height: section lines + a blank separator + optional "Repos"
     // header + one row per repo + the footer (divider + Help entry,
     // M-03 2026-12-08) + borders(2), anchored below the single header
-    // row and clamped to the space that remains.
-    let repo_start_row = if show_notices {
-        notices_count + 1 + 1
-    } else {
-        0
-    };
+    // row and clamped to the space that remains. The pre-list rows are
+    // the notices block (lines + blank), the Connections block (lines +
+    // blank), and the "Repos" header — which rides with the notices
+    // block, as before.
+    let repo_start_row = (if show_notices { notices_count + 1 } else { 0 })
+        + (if show_connections {
+            connections_count + 1
+        } else {
+            0
+        })
+        + (if repo_header { 1 } else { 0 });
     let inner_rows = repo_start_row + repos.len() + crate::state::REPO_MENU_FOOTER_ROWS;
     let height_budget = area.height.saturating_sub(1);
     let popup_height = ((inner_rows as u16) + 2).min(height_budget);
@@ -725,6 +842,7 @@ pub(super) fn render_repo_popup(frame: &mut Frame, state: &mut AppState, area: R
         // the sidebar has the rows for it.
         state.close_repo_popup();
         state.notices.copy_targets.clear();
+        state.layout.connection_targets.clear();
         return;
     }
 
@@ -766,6 +884,29 @@ pub(super) fn render_repo_popup(frame: &mut Frame, state: &mut AppState, area: R
         }
     } else {
         state.notices.copy_targets.clear();
+    }
+
+    // Connections section: the attached-client listing with detach
+    // actions, materialized at the menu's absolute coords like the
+    // notices copy targets. Clipped rows keep no live targets.
+    let connections_first_row = row;
+    if show_connections {
+        let (connection_lines, connection_slots) = connections::lines(state, inner_width);
+        for line in &connection_lines {
+            if row >= inner.height as usize {
+                break;
+            }
+            let line_rect = Rect::new(inner.x, inner.y + row as u16, inner.width, 1);
+            frame.render_widget(Paragraph::new(vec![line.clone()]), line_rect);
+            row += 1;
+        }
+        connections::materialize_targets(state, &connection_slots, inner, connections_first_row);
+        // Blank separator between the sections.
+        if row < inner.height as usize {
+            row += 1;
+        }
+    } else {
+        state.layout.connection_targets.clear();
     }
 
     if repo_header && row < inner.height as usize {
@@ -1085,15 +1226,17 @@ fn render_header_into(frame: &mut Frame, state: &mut AppState, area: Rect) {
     // full row width closed the window before an overflowing banner
     // finished scrolling (audit 2026-11-25 H-UI-1).
     let button_w = (chyron::BUTTON_WIDTH as u16).min(area.width);
+    let corner_w = chyron::header_corner_width(state, area.width);
     let overview_w = crate::state::OVERVIEW_BUTTON_WIDTH.min(area.width);
     let banner_w = area
         .width
-        .saturating_sub(button_w)
+        .saturating_sub(corner_w)
         .saturating_sub(overview_w);
     state.layout.banner_width = Some(banner_w);
     if let Some((banner_text, banner_kind, banner_frame)) = state.chyron.visible_banner_at(state) {
         // The banner leaves the overview button's left columns and the
-        // menu button's corner free, so both stay visible — and
+        // right corner (menu button, plus the mobile-client warning
+        // glyph when it shows) free, so they all stay visible — and
         // clickable — over it.
         if banner_w > 0
             && let Some(line) =
@@ -1105,13 +1248,15 @@ fn render_header_into(frame: &mut Frame, state: &mut AppState, area: Rect) {
         let overview_area = Rect::new(area.x, area.y, overview_w, area.height);
         let overview_line = Line::from(chyron::overview_button_spans(state));
         frame.render_widget(Paragraph::new(vec![overview_line]), overview_area);
-        let button_x = area.x + area.width.saturating_sub(button_w);
-        let button_area = Rect::new(button_x, area.y, button_w, area.height);
-        let button_line = Line::from(chyron::menu_button_spans(state));
-        frame.render_widget(Paragraph::new(vec![button_line]), button_area);
+        let mut corner_spans = chyron::client_warning_spans(state);
+        corner_spans.extend(chyron::menu_button_spans(state));
+        let corner_x = area.x + area.width.saturating_sub(corner_w);
+        let corner_area = Rect::new(corner_x, area.y, corner_w, area.height);
+        frame.render_widget(Paragraph::new(vec![Line::from(corner_spans)]), corner_area);
         // Same contract as the toolbar branch: the click column is
-        // width - button width. Written on chyron frames too so a
-        // first-frame banner still leaves the button clickable.
+        // width - button width (the warning glyph, when shown, owns the
+        // column left of it). Written on chyron frames too so a
+        // first-frame banner still leaves both clickable.
         state.layout.menu_button_col = Some(area.width.saturating_sub(button_w));
     } else {
         let (line, menu_btn_col) = chyron::render_secondary_header(state, area.width);
