@@ -9,10 +9,21 @@
 //! rides the refresh tick with one `stat`, like the manual panel.
 
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::{AppState, Focus};
 use crate::project_todo::ProjectTodoItem;
+
+/// Minimum gap between checklist-discovery scans of a project that has no
+/// checklist yet. Discovery is a `read_dir` of the project root plus a
+/// `stat` per candidate — fine on a local checkout, but the event loop
+/// runs it on the render thread every tick, and a focused pane sitting in
+/// a slow network mount (the 2026-12-12 CIFS freeze report: a 500GB
+/// weights dir with no TODO.md to find) turned every tick into a mount
+/// round-trip. The "TODO.md appears later" behavior survives; it just
+/// converges on this interval instead of the tick. A project change (focus
+/// moving) re-discovers immediately — see [`ProjectTodoState::refresh_at`].
+const REDISCOVERY_INTERVAL: Duration = Duration::from_secs(15);
 
 /// One item's memoized flow-wrap (see [`ProjectTodoState::wrap_cache`]).
 /// Entries are keyed by the file line and re-wrapped when the text or
@@ -42,6 +53,13 @@ pub struct ProjectTodoState {
     pub project_dir: Option<PathBuf>,
     /// Stamp of the file as of the last load, for the per-tick poll.
     pub file_stamp: Option<(SystemTime, u64)>,
+    /// When the last no-checklist discovery scan ran. While the project
+    /// has no checklist, discovery repeats only every
+    /// [`REDISCOVERY_INTERVAL`] — the every-tick scan was a render-thread
+    /// `read_dir` against a slow mount (the 2026-12-12 CIFS freeze
+    /// report). `None` = never scanned, or the project just changed: the
+    /// next refresh discovers immediately.
+    last_discovery: Option<Instant>,
     /// Non-fatal read/write error, surfaced in the panel.
     pub error: Option<String>,
     /// Memoized flow-wrap keyed by (line, text): items rarely change,
@@ -84,25 +102,45 @@ impl ProjectTodoState {
     }
 
     /// Poll for the current tick: re-discover when the focused project
-    /// changed (and every tick while nothing is discovered, so a file
-    /// created later — a branch switch landing `TODO.md` — appears on
-    /// its own), otherwise reload when the file's stamp moved. Cheap
-    /// enough for once per refresh tick (one `stat`, or one `read_dir`
-    /// while the project has no checklist).
+    /// changed (and repeat a checklist-less discovery at most every
+    /// [`REDISCOVERY_INTERVAL`], so a slow mount is not read every tick),
+    /// otherwise reload when the file's stamp moved. Cheap enough for once
+    /// per refresh tick (one `stat`, or one throttled `read_dir` while the
+    /// project has no checklist).
     pub fn refresh(&mut self, project_dir: Option<PathBuf>, hide_completed: bool) {
+        self.refresh_at(project_dir, hide_completed, Instant::now());
+    }
+
+    /// The testable core of [`Self::refresh`]: `now` is injected so the
+    /// discovery throttle is exercisable without wall-clock waits.
+    pub(crate) fn refresh_at(
+        &mut self,
+        project_dir: Option<PathBuf>,
+        hide_completed: bool,
+        now: Instant,
+    ) {
         if project_dir != self.project_dir {
             self.project_dir = project_dir;
             self.path = None;
             self.clear_view();
+            // A new project gets an immediate discovery — the throttle
+            // must not delay the section on a focus change.
+            self.last_discovery = None;
         }
         if self.path.is_none() {
-            let discovered = self
-                .project_dir
-                .as_deref()
-                .and_then(crate::project_todo::find_todo_file);
-            if discovered.is_some() {
-                self.path = discovered;
-                self.reload(hide_completed);
+            let due = self
+                .last_discovery
+                .is_none_or(|last| now.duration_since(last) >= REDISCOVERY_INTERVAL);
+            if due {
+                self.last_discovery = Some(now);
+                let discovered = self
+                    .project_dir
+                    .as_deref()
+                    .and_then(crate::project_todo::find_todo_file);
+                if discovered.is_some() {
+                    self.path = discovered;
+                    self.reload(hide_completed);
+                }
             }
             return;
         }
@@ -319,6 +357,14 @@ impl AppState {
     /// walk, so a just-moved cwd resolves even before the background
     /// git worker has seen it. Last resort: the anchor itself, then
     /// the live path (non-git project dirs still get their file).
+    ///
+    /// The marker walk only runs for paths the git worker has NOT seen
+    /// yet — a cache entry is the worker's authoritative answer (its
+    /// `rev-parse` walked further than eight ancestors), so re-walking a
+    /// known path was eight stat round-trips against a slow mount on
+    /// every render-thread tick (the 2026-12-12 CIFS freeze report). A
+    /// cached entry without a root means "not a repo" — the fallback
+    /// below serves the raw path, exactly like a failed walk would.
     fn project_dir_for_paths(&self, live: &str, anchor: &str) -> Option<PathBuf> {
         for base in [live, anchor] {
             if base.is_empty() {
@@ -328,6 +374,11 @@ impl AppState {
                 && let Some(root) = git.worktree_root.as_deref().or(git.repo_root.as_deref())
             {
                 return Some(PathBuf::from(root));
+            }
+            if self.git_info_cache.contains_key(base) {
+                // The worker answered for this path and found no root:
+                // skip the walk, fall through to the anchor/live fallback.
+                continue;
             }
             if let Some(root) = crate::project_todo::git_root_from(Path::new(base)) {
                 return Some(root);
@@ -935,6 +986,119 @@ mod tests {
         assert_eq!(state.total_count(), 0);
         assert!(state.path.is_none());
         assert_eq!(state.error, None);
+    }
+
+    #[test]
+    fn undiscovered_checklist_re_discovery_is_throttled() {
+        // The 2026-12-12 CIFS freeze report: a focused pane in a non-repo
+        // network dir re-ran find_todo_file (a full read_dir of the
+        // project root) on every render-thread tick, forever. Discovery
+        // now repeats on a fixed interval — the late-appearing TODO.md
+        // still lands, just not within the tick.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let mut state = ProjectTodoState::default();
+        let base = Instant::now();
+
+        // First tick against a checklist-less dir: discovery runs and
+        // finds nothing.
+        state.refresh_at(Some(dir.clone()), false, base);
+        assert!(state.path.is_none());
+        assert!(state.last_discovery.is_some());
+
+        // A TODO.md appears between ticks: a tick inside the throttle
+        // window must not pick it up (the read_dir did not run again)...
+        std::fs::write(dir.join("TODO.md"), "- [ ] thing\n").unwrap();
+        state.refresh_at(Some(dir.clone()), false, base + Duration::from_secs(5));
+        assert!(
+            state.path.is_none(),
+            "throttled tick must not re-scan the directory"
+        );
+
+        // ...once the interval lapses, discovery converges.
+        state.refresh_at(
+            Some(dir.clone()),
+            false,
+            base + Duration::from_secs(REDISCOVERY_INTERVAL.as_secs()),
+        );
+        assert!(
+            state.path.is_some(),
+            "discovery resumes after the throttle window"
+        );
+        assert_eq!(state.total_count(), 1);
+    }
+
+    #[test]
+    fn project_change_resets_the_discovery_throttle() {
+        // Focus moving to another repo must not inherit the previous
+        // project's throttle window — the section updates on the first
+        // tick.
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tmp_b = tempfile::tempdir().unwrap();
+        std::fs::write(tmp_b.path().join("TODO.md"), "- [ ] thing\n").unwrap();
+
+        let mut state = ProjectTodoState::default();
+        let base = Instant::now();
+        // Scan A (no checklist) — stamps the throttle at base...
+        state.refresh_at(Some(tmp_a.path().to_path_buf()), false, base);
+        assert!(state.path.is_none());
+        // ...and switching to B discovers immediately, same instant.
+        state.refresh_at(Some(tmp_b.path().to_path_buf()), false, base);
+        assert!(
+            state.path.is_some(),
+            "a project change re-discovers without waiting"
+        );
+    }
+
+    #[test]
+    fn project_dir_paths_skip_the_git_walk_for_cached_non_repo_paths() {
+        // The 2026-12-12 CIFS freeze report: re-walking the ancestors of a
+        // path the git worker already answered for cost eight stat
+        // round-trips against the mount on every render-thread tick. A
+        // cache entry without a root is the worker's "not a repo" answer —
+        // the raw path serves as the project dir, and the walk stays
+        // reserved for paths the worker has not seen.
+        use crate::group::PaneGitInfo;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("parent");
+        let child = parent.join("child");
+        fs_create(&parent);
+        fs_create(&child);
+        // An ancestor carries a .git marker: the walk WOULD resolve to it.
+        fs_create(&parent.join(".git"));
+
+        let mut state = AppState::new("%99".into());
+        let child_str = child.to_str().unwrap();
+
+        // Worker has not seen the path: the walk runs and finds the marker.
+        assert_eq!(
+            state.project_dir_for_paths(child_str, child_str),
+            Some(parent.clone())
+        );
+
+        // The worker answered: no root (not a repo). The walk must not run
+        // again — the fallback serves the raw path.
+        state
+            .git_info_cache
+            .insert(child_str.to_string(), PaneGitInfo::default());
+        assert_eq!(
+            state.project_dir_for_paths(child_str, child_str),
+            Some(child.clone())
+        );
+
+        // A cached root still wins outright.
+        state.git_info_cache.insert(
+            child_str.to_string(),
+            PaneGitInfo {
+                repo_root: Some("/elsewhere".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            state.project_dir_for_paths(child_str, child_str),
+            Some(PathBuf::from("/elsewhere"))
+        );
     }
 
     fn fs_create(path: &std::path::Path) {

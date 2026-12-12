@@ -9,7 +9,7 @@ use crate::tmux::{OtherPane, PaneInfo, WindowStatus};
 const WORKTREE_MARK: &str = "⎇ ";
 
 /// Per-pane git metadata resolved from the pane's working directory.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PaneGitInfo {
     pub repo_root: Option<String>,
     pub branch: Option<String>,
@@ -199,12 +199,23 @@ pub fn group_other_windows_by_session(
 
 /// Resolve git info for a single pane path.
 pub fn resolve_pane_git_info(path: &str) -> PaneGitInfo {
+    resolve_pane_git_info_with(path, run_git)
+}
+
+/// Injectable core of [`resolve_pane_git_info`]: `git` receives the same
+/// `(&path, &args)` calls [`run_git`] makes, so tests can count (or fake)
+/// the probes without spawning real git — the seam shape
+/// `port_scan_loop_with` uses in `app/workers.rs`.
+pub(crate) fn resolve_pane_git_info_with<G>(path: &str, mut git: G) -> PaneGitInfo
+where
+    G: FnMut(&str, &[&str]) -> Option<String>,
+{
     if path.is_empty() {
         return PaneGitInfo::default();
     }
 
     // Single git call for all four values (one line per arg)
-    let combined = run_git(
+    let combined = git(
         path,
         &[
             "rev-parse",
@@ -215,6 +226,7 @@ pub fn resolve_pane_git_info(path: &str) -> PaneGitInfo {
             "--show-toplevel",
         ],
     );
+    let combined_answered = combined.is_some();
     let (branch, git_common_dir, git_dir, toplevel) = match combined {
         Some(output) => {
             let mut lines = output.lines();
@@ -226,6 +238,25 @@ pub fn resolve_pane_git_info(path: &str) -> PaneGitInfo {
         }
         None => (None, None, None, None),
     };
+
+    // The toplevel fallback, resolved once and reused below: an empty repo
+    // (`--abbrev-ref HEAD` fails, `--show-toplevel` answers) must not pay
+    // the spawn twice.
+    let toplevel = match toplevel {
+        Some(t) => Some(t),
+        None => git(path, &["rev-parse", "--show-toplevel"]),
+    };
+
+    // Not a repo — or a filesystem too sick to answer one: every probe
+    // below would fail the same way, so stop here. Before the 2026-12-12
+    // CIFS freeze fix this resolver ran the health probes unconditionally,
+    // so a pane sitting in a non-repo network mount cost four doomed git
+    // spawns per TTL cycle — including the `git status --porcelain`
+    // observed against a 500GB weights dir, forever. With the early
+    // return the non-repo path costs exactly two rev-parse probes.
+    if !combined_answered && toplevel.is_none() {
+        return PaneGitInfo::default();
+    }
 
     let is_worktree = match (&git_common_dir, &git_dir) {
         (Some(common), Some(dir)) => {
@@ -244,7 +275,7 @@ pub fn resolve_pane_git_info(path: &str) -> PaneGitInfo {
             let abs = resolve_git_path(path, common);
             abs.parent().map(|p| p.to_string_lossy().to_string())
         })
-        .or_else(|| run_git(path, &["rev-parse", "--show-toplevel"]));
+        .or_else(|| toplevel.clone());
 
     // The pane's own checkout root, only meaningful for linked worktrees:
     // a main checkout leaves it None so "is_worktree" and "has a
@@ -255,7 +286,7 @@ pub fn resolve_pane_git_info(path: &str) -> PaneGitInfo {
     // queries are local git (no network) and bounded by the shared
     // subprocess timeout; they run on the resolver worker thread,
     // TTL-gated like the branch probe.
-    let dirty_count = run_git(path, &["status", "--porcelain"])
+    let dirty_count = git(path, &["status", "--porcelain"])
         .map(|output| {
             output
                 .lines()
@@ -263,7 +294,7 @@ pub fn resolve_pane_git_info(path: &str) -> PaneGitInfo {
                 .count()
         })
         .unwrap_or(0);
-    let ahead_behind = run_git(
+    let ahead_behind = git(
         path,
         &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
     )
@@ -672,6 +703,111 @@ mod tests {
         let info = resolve_pane_git_info(env!("CARGO_MANIFEST_DIR"));
         assert!(info.repo_root.is_some(), "should detect git repo");
         assert!(info.branch.is_some(), "should detect branch");
+    }
+
+    #[test]
+    fn resolve_git_info_non_repo_skips_the_health_probes() {
+        // Regression for the 2026-12-12 CIFS freeze report: a pane sitting
+        // in a non-repo directory (a CIFS model-weights mount) cost four
+        // git spawns per TTL cycle — the combined rev-parse, the toplevel
+        // fallback, `git status --porcelain`, and `git rev-list` — because
+        // the health probes ran unconditionally even after rev-parse had
+        // already proved the path is not a repo. The doomed `git status`
+        // against the weights dir was the visible symptom.
+        let calls: std::cell::RefCell<Vec<Vec<String>>> = std::cell::RefCell::new(Vec::new());
+        let info = resolve_pane_git_info_with("/mnt/nas/cache/models", |_, args| {
+            calls
+                .borrow_mut()
+                .push(args.iter().map(|a| a.to_string()).collect());
+            // Nothing answers: not a repo (or an unreachable filesystem).
+            None
+        });
+        assert_eq!(
+            info,
+            PaneGitInfo::default(),
+            "an unanswerable path carries no git info"
+        );
+        assert_eq!(
+            calls.borrow().len(),
+            2,
+            "a non-repo path costs exactly two probes (the combined \
+             rev-parse plus the --show-toplevel discriminator), got {calls:?}"
+        );
+        assert!(
+            calls
+                .borrow()
+                .iter()
+                .all(|call| call.first().map(String::as_str) == Some("rev-parse")),
+            "no status/rev-list probe may run against a non-repo: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_git_info_real_repo_still_probes_health() {
+        // The early return must not starve real repos: with the combined
+        // rev-parse answering, the dirty-count and ahead/behind probes
+        // still run and populate the entry.
+        let calls: std::cell::RefCell<Vec<Vec<String>>> = std::cell::RefCell::new(Vec::new());
+        let info = resolve_pane_git_info_with("/repo", |_, args| {
+            calls
+                .borrow_mut()
+                .push(args.iter().map(|a| a.to_string()).collect());
+            match args.first().copied().unwrap_or("") {
+                // branch, common-dir, git-dir, toplevel
+                "rev-parse" => Some("main\n.git\n.git\n/repo\n".into()),
+                "status" => Some(" M file.rs\n?? other\n".into()),
+                "rev-list" => Some("2 1\n".into()),
+                _ => None,
+            }
+        });
+        assert_eq!(info.branch.as_deref(), Some("main"));
+        assert_eq!(info.repo_root.as_deref(), Some("/repo"));
+        assert!(!info.is_worktree);
+        assert_eq!(info.dirty_count, 2);
+        assert_eq!(info.ahead_behind, Some((2, 1)));
+        let calls_seen = calls.borrow();
+        let probes: Vec<&str> = calls_seen.iter().map(|c| c[0].as_str()).collect();
+        assert!(
+            probes.contains(&"status"),
+            "status must still run: {probes:?}"
+        );
+        assert!(
+            probes.contains(&"rev-list"),
+            "rev-list must still run: {probes:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_git_info_empty_repo_still_probes_health() {
+        // A repo with no commits: `--abbrev-ref HEAD` fails, so the
+        // combined rev-parse exits non-zero — but the toplevel
+        // discriminator answers, so the path IS a repo and the health
+        // probes must still run. The early return is for confirmed
+        // non-repos only.
+        let calls: std::cell::RefCell<Vec<Vec<String>>> = std::cell::RefCell::new(Vec::new());
+        let info = resolve_pane_git_info_with("/empty-repo", |_, args| {
+            calls
+                .borrow_mut()
+                .push(args.iter().map(|a| a.to_string()).collect());
+            match args.first().copied().unwrap_or("") {
+                // The 6-arg combined form fails; the 2-arg discriminator answers.
+                // (No trailing newline: run_git trims it — the mock mirrors.)
+                "rev-parse" if args.len() > 2 => None,
+                "rev-parse" => Some("/empty-repo".into()),
+                // status empty, rev-list: no HEAD — both fail like git.
+                _ => None,
+            }
+        });
+        assert_eq!(info.repo_root.as_deref(), Some("/empty-repo"));
+        assert_eq!(info.branch, None);
+        assert_eq!(info.dirty_count, 0);
+        let calls_seen = calls.borrow();
+        let probes: Vec<&str> = calls_seen.iter().map(|c| c[0].as_str()).collect();
+        assert_eq!(
+            probes.len(),
+            4,
+            "the full probe set runs for an empty repo: {probes:?}"
+        );
     }
 
     #[test]

@@ -224,6 +224,14 @@ pub struct AppState {
     /// sidebar pane invisible to the window's auto-name. `None` until the
     /// first snapshot with a real pane resolves one.
     pub own_pane_cwd: Option<String>,
+    /// The cwd the process was last successfully chdir'd to. The apply is
+    /// a no-op while it equals the target — re-chdir'ing into the same
+    /// directory every tick was a full path resolution against the mount
+    /// on a slow CIFS/NFS pane cwd (the 2026-12-12 freeze report), and the
+    /// steady state must cost zero syscalls. Never stamped on a failed
+    /// chdir, so a vanished target is retried (and a reverted target is
+    /// not mistaken for the current cwd).
+    own_pane_cwd_applied: Option<String>,
     /// Set when the user presses `q` anywhere in the TUI. The event loop
     /// checks this after draining input and exits; `display-popup -E`
     /// tears the popup down when the process exits, and the pane-mode
@@ -277,6 +285,7 @@ impl AppState {
             popup_compact_override: None,
             window_has_no_other_panes: false,
             own_pane_cwd: None,
+            own_pane_cwd_applied: None,
             quit_requested: false,
             snapshot_now: false,
         }

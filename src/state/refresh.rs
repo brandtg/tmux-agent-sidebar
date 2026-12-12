@@ -263,19 +263,36 @@ impl AppState {
     /// mirror. Kept out of the snapshot apply so tests can exercise the
     /// resolution logic without mutating the process-wide working
     /// directory; called by the app layer after each applied snapshot.
-    /// Re-applying the same target every tick is a no-op syscall and
-    /// keeps the mirror idempotent. The TUI spawns every child with
-    /// explicit absolute paths, so nothing else depends on this cwd.
-    pub(crate) fn apply_own_pane_cwd(&self) {
-        if let Some(target) = self.own_pane_cwd.as_deref()
-            && std::env::set_current_dir(target).is_err()
-        {
+    /// Re-applying the same target is skipped entirely (see
+    /// [`Self::own_pane_cwd_chdir_target`]) — re-chdir'ing every tick was
+    /// a full path resolution against a slow CIFS/NFS mount on every
+    /// snapshot apply (the 2026-12-12 freeze report), and the steady
+    /// state must cost zero syscalls.
+    pub(crate) fn apply_own_pane_cwd(&mut self) {
+        let Some(target) = self.own_pane_cwd_chdir_target().map(str::to_string) else {
+            return;
+        };
+        if std::env::set_current_dir(&target).is_err() {
             // Directory vanished (worktree removed, unmounted): the
             // process keeps its previous cwd and the failure is logged;
             // the target is retried on the next tick, and a pane sitting
-            // in a recreated directory self-heals.
+            // in a recreated directory self-heals. The applied stamp is
+            // NOT updated, so the failed target keeps retrying and a
+            // reverted target is never mistaken for the current cwd.
             crate::debug::log(&format!("own-pane cwd sync to {target} failed"));
+        } else {
+            self.own_pane_cwd_applied = Some(target);
         }
+    }
+
+    /// Pure target selection for [`Self::apply_own_pane_cwd`]: `Some` when
+    /// the process must chdir this tick (the tracked target differs from
+    /// the last applied one), `None` in the steady state. Split out so the
+    /// skip logic is testable without mutating the process-wide working
+    /// directory.
+    fn own_pane_cwd_chdir_target(&self) -> Option<&str> {
+        let target = self.own_pane_cwd.as_deref()?;
+        (self.own_pane_cwd_applied.as_deref() != Some(target)).then_some(target)
     }
 
     /// Same "seen" contract as [`Self::mark_focused_pane_seen`], extended
@@ -3324,6 +3341,28 @@ mod tests {
             std::time::Instant::now(),
         );
         assert!(state.own_pane_cwd.is_none());
+    }
+
+    #[test]
+    fn own_pane_cwd_chdir_fires_once_per_change() {
+        // Regression for the 2026-12-12 CIFS freeze report: the apply used
+        // to re-chdir into the active pane's cwd on every snapshot apply —
+        // a full path resolution against the mount each time, with the
+        // active pane sitting in a slow weights dir. The steady state (the
+        // applied stamp equals the target) must skip the chdir entirely.
+        let mut state = AppState::new("%99".into());
+        // Nothing applied yet: the first apply fires.
+        state.own_pane_cwd = Some("/repo".into());
+        assert_eq!(state.own_pane_cwd_chdir_target(), Some("/repo"));
+        // The apply succeeded: the steady state costs nothing.
+        state.own_pane_cwd_applied = Some("/repo".into());
+        assert_eq!(state.own_pane_cwd_chdir_target(), None);
+        // The pane moves: the new target fires.
+        state.own_pane_cwd = Some("/work".into());
+        assert_eq!(state.own_pane_cwd_chdir_target(), Some("/work"));
+        // A vanished target never stamps: it keeps retrying.
+        state.own_pane_cwd_applied = None;
+        assert_eq!(state.own_pane_cwd_chdir_target(), Some("/work"));
     }
 
     // ─── stale snapshot vs. optimistic focus writes ──────────────────
