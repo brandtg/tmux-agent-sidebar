@@ -1,7 +1,7 @@
 # Inter-agent messaging: exploration
 
 - Date: 2026-12-11
-- Status: exploratory — no code, no decisions. Input for deciding whether to spike.
+- Status: exploratory — no code, no decisions. Spike 1 executed 2026-12-12: GO. See docs/agent-messaging-spike.md.
 - Ground truth: d222678 (main, v1.8.1)
 
 ## Goal
@@ -273,32 +273,18 @@ model; state it plainly in the eventual help text rather than pretending.
   router's natural home; the CLI subcommands keep it usable without the
   TUI open.
 
-## Open questions (spike answers these)
+## Open questions (answered 2026-12-12 by docs/agent-messaging-spike.md)
 
-1. Mid-turn stdin: does each harness reliably queue pasted input while
-   Running, and does queued input survive to the next turn? (Claude queues
-   typed messages; Codex/OpenCode/hermes/agy unknown.)
-2. Paste-while-waiting: confirm the permission-prompt hold actually blocks
-   everything (the Antigravity approval-scan shows the sidebar can detect
-   prompt states on screen when hooks are silent).
-3. Readiness detection reuse: does the `RealEnv::send_prompt` glyph/stable-
-   frame detection generalize to all five harnesses' composers, or does it
-   need per-agent patterns?
-4. Hermes: does an injected message behave as human input (it should —
-   that is its input model), and does the gateway daemon's pane routing
-   interfere?
-5. Does the injected provenance header confuse resume/replay (the message
-   becomes part of the transcript the next session inherits)?
-6. Visibility of `CLAUDE_CODE_MESSAGING_SOCKET` for opportunistic native
-   delivery to Claude panes (faster, transcript-clean) — worth a fast path
-   behind the same envelope, or does the inbox unify everything anyway?
+1. Mid-turn stdin: queues reliably on all four installed harnesses (claude, opencode, hermes, agy). Hold-until-idle is policy, not correctness. Codex untested (not installed).
+2. Paste-while-waiting: proven dangerous — on agy, the courier's Enter approves the pending permission dialog (text is swallowed; the Enter is the harm). Hold rule mandatory; detection signals exist for every harness.
+3. Readiness detection: glyph fast path generalizes (claude/hermes `❯ `, agy `> `); opencode needs stable-frame + box signature. `prompt_refused` should gain agy's trust-dialog pattern.
+4. Hermes: input behaves as human input (composer-accepted); gateway routing uninvolved for direct pane delivery. Untested: approval-prompt timing under manual-approval configs.
+5. Unresolved — needs a Step 2 decision: how the injected provenance header interacts with resume/replay (the message becomes part of the inherited transcript).
+6. Native fast paths (e.g. Claude's messaging socket): deferred until the inbox exists; the paste path is uniform and proven, so there is no forcing function yet.
 
 ## A possible phasing (spike-sized, not a plan)
 
-- Spike 1 — receipts: scoped tmux server, two panes (any two harnesses),
-  deliver one message idle→idle via paste_to_pane, then probe mid-turn
-  queue behavior and paste-vs-permission-prompt for all five. Output: a
-  filled-in table replacing open questions 1-3. Go/no-go.
+- Spike 1 — receipts: DONE 2026-12-12 (docs/agent-messaging-spike.md). GO.
 - Step 2 — courier: `msg send` CLI + mailbox files + the delivery ladder
   with the shell and permission gates. Deliverable: two agents can
   exchange one round trip under human supervision.
