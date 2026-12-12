@@ -588,11 +588,16 @@ pub(crate) fn deliver_in_until(
     }
     let outcome = deliver_to_pane(dir, to, msg, tmux, max_wait);
     if let DeliveryOutcome::Held(reason) = outcome {
-        // The line stays queued; mark the pane so the sidebar's courier
-        // worker drains it at the next idle window. Pane-gone cannot
-        // take options (the dead-pane sweep clears them anyway).
+        // The line stays queued; persist the hold reason into it and
+        // mark the pane so the sidebar's courier worker drains it at
+        // the next idle window. Pane-gone cannot take options (the
+        // dead-pane sweep clears them anyway) and must not touch the
+        // mailbox.
         if reason != HOLD_PANE_GONE {
-            tmux.set_queued(to, true);
+            crate::paths::with_pane_lock("msg", to, || {
+                rewrite_msg_locked(dir, to, &msg.id, MsgState::Queued, reason);
+                tmux.set_queued(to, true);
+            });
         }
     }
     outcome
@@ -1082,6 +1087,7 @@ mod executor_tests {
         let mut tmux = FakeTmux::ready("codex");
         tmux.foreground = "zsh".into();
         let dir = scratch("hold_shell");
+        append_mailbox_in(&dir, "%9", &test_msg("h1"));
         let outcome = deliver_in_until(
             &dir,
             "%9",
@@ -1092,6 +1098,10 @@ mod executor_tests {
         assert_eq!(outcome, DeliveryOutcome::Held(HOLD_SHELL));
         assert!(!tmux.calls.borrow().iter().any(|c| c == "paste"));
         assert_eq!(tmux.queued_marks.borrow().last(), Some(&true));
+        // The hold reason is persisted into the mailbox line — the
+        // inbox and `msg list` read it from there, not from stdout.
+        let mailbox = std::fs::read_to_string(mailbox_path_in(&dir, "%9")).unwrap();
+        assert!(mailbox.contains("|queued|shell|"), "mailbox: {mailbox:?}");
 
         // Permission-class waiting: same shape.
         let mut tmux = FakeTmux::ready("codex");
