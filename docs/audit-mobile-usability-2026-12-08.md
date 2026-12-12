@@ -21,6 +21,19 @@ The "janky" feeling comes from five things, in order of impact:
 
 ---
 
+## Status (updated 2026-12-11, branch `audit/mobile-usability`)
+
+Four findings were implemented on this branch; the audit body below is left as written for future readers.
+
+- **M-01 — done.** Popup mode now renders compact one-line rows by default. The density is a popup-local override (`AppState::popup_compact_override` / `effective_compact`), deliberately never touching the shared `@sidebar_compact` option, so a phone toggle neither broadcasts to desktop sidebars nor gets reverted by the option sync. Wheel-scroll granularity and remove-marker placement follow the same effective flag. Locked by a 54x18 phone-geometry snapshot (`snapshot_popup_mode_defaults_to_compact_rows`).
+- **M-02 — done.** In popup mode the first tap on an agent row only selects it; tapping the already-selected row (or Enter) jumps. Desktop keeps the documented single-click jump.
+- **M-03 — done.** The spawn modal gained a tappable `[ Spawn ]` / `[ Cancel ]` action row plus tappable field rows (tap = focus; on REPO/MODE/AGENT one tap also cycles the value forward); the remove-confirm option rows are tappable with exact `y`/`c`/`n` key parity; taps stand down while an operation is in flight. For the help affordance, the first pass put a `?` button on the toolbar; that was superseded by moving help into the repo-menu dropdown as an always-visible footer row with keyboard parity (`j`/`k` + Enter) and click-anywhere-to-close on the overlay ("move help to a repo-menu footer with mouse close"). M-04's letter aliases and a first-run hint strip remain open.
+- **M-07 — done.** `tests/toggle_pipeline_tests.rs` drives a real scoped server through split open → phone-width `maintain-width` (hide + pre-sidebar layout replay + `@sidebar_auto_hidden` marker) → desktop-width restore (reopen + marker clear), and the popup frame is snapshot-locked at 54x18.
+
+Everything else (M-04, M-05, M-06, M-08–M-12) remains open, per the Recommended Order below.
+
+---
+
 ## Methodology
 
 - **Code sweeps:** one pass over narrow-width layout behavior (`toggle.rs` popup/auto-hide, `ui/panes/row*` truncation budgets, `overview.rs` grid math, `switch.rs`, `layouts.rs` replay, resize handling), one pass over the input model (`app/input.rs` and every modal handler), glyph inventory (`icons.rs` + all hardcoded Unicode), color theme (`colors.rs`), and tmux options the plugin sets.
