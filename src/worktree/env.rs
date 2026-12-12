@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use super::config::{BRANCH_PREFIX_OPTION, SPAWN_LAYOUT_OPTION, WORKTREE_DIR_OPTION};
+use crate::composer::{PROMPT_MAX_WAIT, PROMPT_POLL, prompt_ready, prompt_refused};
 use crate::{git, tmux};
 
 /// All side effects `spawn_with` / `remove_with` depend on, extracted
@@ -56,52 +57,6 @@ pub(crate) trait SpawnEnv {
     /// record and return at once.
     fn send_prompt(&self, target: &str, text: &str, agent: &str) -> Result<(), String>;
     fn display_message(&self, pane_id: &str, template: &str) -> String;
-}
-
-/// How often the prompt-delivery poll re-checks the agent pane.
-const PROMPT_POLL: std::time::Duration = std::time::Duration::from_millis(150);
-
-/// Upper bound on the prompt-delivery poll. Cold starts past this get
-/// the paste anyway (best effort — same risk the old fixed sleep had),
-/// a pane that never leaves the shell aborts instead.
-const PROMPT_MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(8000);
-
-/// Per-agent readiness markers: strings that appear on screen only
-/// once the agent's TUI has drawn its input line — the moment input
-/// init (tcsetattr, bracketed-paste enable) has run and bytes written
-/// into the pty survive. Agents not listed fall back to frame
-/// stability (two identical consecutive captures).
-const READY_GLYPHS: &[(&str, &str)] = &[("claude", "❯")];
-
-fn ready_glyph(agent: &str) -> Option<&'static str> {
-    READY_GLYPHS
-        .iter()
-        .find(|(a, _)| *a == agent)
-        .map(|(_, glyph)| *glyph)
-}
-
-/// Screen substrings that mean a first-run dialog is up and will eat
-/// whatever we type (the trust prompt's own list marks its selection
-/// with the same `❯` glyph the input line uses, so the refusal must be
-/// checked before the readiness glyph).
-const PROMPT_REFUSALS: &[&str] = &["one you trust"];
-
-/// Whether the captured pane content says a first-run dialog is up.
-fn prompt_refused(content: &str) -> bool {
-    PROMPT_REFUSALS
-        .iter()
-        .any(|marker| content.contains(marker))
-}
-
-/// Whether the captured content says the agent's input line is ready
-/// for text. Glyph agents (see [`READY_GLYPHS`]) are ready the moment
-/// the glyph is on screen; every other agent is ready when the frame
-/// has been stable across two consecutive polls.
-fn prompt_ready(agent: &str, content: &str, prev_content: Option<&str>) -> bool {
-    match ready_glyph(agent) {
-        Some(glyph) => content.contains(glyph),
-        None => matches!(prev_content, Some(prev) if prev == content),
-    }
 }
 
 pub(super) struct RealEnv;
@@ -217,40 +172,5 @@ impl SpawnEnv for RealEnv {
     }
     fn display_message(&self, pane_id: &str, template: &str) -> String {
         tmux::display_message(pane_id, template)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn glyph_agents_are_ready_the_moment_the_input_line_draws() {
-        assert!(prompt_ready("claude", "❯ ", None));
-        assert!(!prompt_ready("claude", "Welcome banner", None));
-        // The glyph must be the agent's own: unknown agents never take
-        // the glyph fast path.
-        assert!(!prompt_ready("codex", "❯ ", None));
-    }
-
-    #[test]
-    fn other_agents_wait_for_a_stable_frame() {
-        // First capture: nothing to compare against, not ready.
-        assert!(!prompt_ready("codex", "input box", None));
-        // Same frame twice in a row: the TUI has drawn and settled.
-        assert!(prompt_ready("codex", "input box", Some("input box")));
-        assert!(!prompt_ready("codex", "input box 2", Some("input box")));
-    }
-
-    #[test]
-    fn the_trust_dialog_refuses_delivery() {
-        assert!(prompt_refused(
-            "Quick safety check: Is this a project you created or one you trust?"
-        ));
-        assert!(!prompt_refused("❯ Fix the login bug"));
-        // Refusal wins over readiness: the dialog marks its selection
-        // with the same glyph the input line uses.
-        let dialog = "❯ No, exit\nIs this a project you created or one you trust?";
-        assert!(prompt_refused(dialog));
     }
 }
