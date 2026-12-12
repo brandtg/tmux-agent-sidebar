@@ -598,10 +598,40 @@ impl AppState {
         let Some(pane) = self.pane_by_id(&pane_id) else {
             return;
         };
-        if pane.attention == PaneAttention::None {
+        let pane_unread = pane.msg_unread;
+        let pane_attention = pane.attention;
+        // Unread inter-agent messages clear on the same focus event as
+        // the attention flag — the user is looking at the pane, which is
+        // the read receipt. Independent of the attention early-return
+        // below: a delivered message leaves the pane Idle with attention
+        // None, and the badge must still clear.
+        if pane_unread > 0 {
+            tmux::apply_pane_options(
+                &pane_id,
+                &[tmux::PaneOptionWrite::Unset {
+                    key: tmux::PANE_MSG_UNREAD,
+                }],
+            );
+            if let Some(pane) = self
+                .repo_groups
+                .iter_mut()
+                .flat_map(|g| g.panes.iter_mut())
+                .map(|(pane, _)| pane)
+                .find(|pane| pane.pane_id == pane_id)
+            {
+                pane.msg_unread = 0;
+            }
+            // Benign race: a courier delivery landing in the same
+            // instant re-bumps @pane_msg_unread, and this unset clobbers
+            // the increment — the badge undercounts by one until the
+            // next delivery. Acceptable by design: the user is focused
+            // on the pane, which is exactly the "seen" condition the
+            // count exists to measure.
+        }
+        if pane_attention == PaneAttention::None {
             return;
         }
-        if pane.attention == PaneAttention::Done {
+        if pane_attention == PaneAttention::Done {
             let now = self.now;
             let stamped = self
                 .pane_states
@@ -2940,6 +2970,56 @@ mod tests {
         let mut p = test_pane(id);
         p.attention = attention;
         p
+    }
+
+    #[test]
+    fn mark_focused_pane_seen_clears_msg_unread() {
+        // The read receipt: focusing the pane clears @pane_msg_unread
+        // even when the attention flag is None — a delivered message
+        // leaves the pane Idle with nothing flagged, and the badge must
+        // still drop.
+        let _guard = tmux::test_mock::install();
+        let pane_id = "%FOCUSED_MSG";
+        tmux::test_mock::set(pane_id, tmux::PANE_MSG_UNREAD, "2");
+        let mut pane = pane_with_attention(pane_id, PaneAttention::None);
+        pane.msg_unread = 2;
+        let mut state = state_with_panes(vec![pane]);
+        state.focus_state.sidebar_focused = false;
+        state.focus_state.focused_pane_id = Some(pane_id.into());
+
+        state.mark_focused_pane_seen(true, true);
+
+        assert!(
+            !tmux::test_mock::contains(pane_id, tmux::PANE_MSG_UNREAD),
+            "focusing the pane must clear the unread count in tmux"
+        );
+        assert_eq!(
+            state.repo_groups[0].panes[0].0.msg_unread, 0,
+            "in-memory count must clear so the badge drops this tick"
+        );
+    }
+
+    #[test]
+    fn mark_focused_pane_seen_leaves_other_panes_msg_unread() {
+        let _guard = tmux::test_mock::install();
+        let focused = "%FOCUSED_MSG";
+        let other = "%OTHER_MSG";
+        let mut focused_pane = pane_with_attention(focused, PaneAttention::None);
+        focused_pane.msg_unread = 1;
+        let mut other_pane = pane_with_attention(other, PaneAttention::None);
+        other_pane.msg_unread = 5;
+        tmux::test_mock::set(focused, tmux::PANE_MSG_UNREAD, "1");
+        tmux::test_mock::set(other, tmux::PANE_MSG_UNREAD, "5");
+        let mut state = state_with_panes(vec![focused_pane, other_pane]);
+        state.focus_state.sidebar_focused = false;
+        state.focus_state.focused_pane_id = Some(focused.into());
+
+        state.mark_focused_pane_seen(true, true);
+
+        assert!(
+            tmux::test_mock::contains(other, tmux::PANE_MSG_UNREAD),
+            "only the focused pane's unread count clears"
+        );
     }
 
     #[test]
