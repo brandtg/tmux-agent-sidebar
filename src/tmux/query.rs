@@ -5,8 +5,9 @@ use crate::process::{ProcessSnapshot, command_basename, process_matches_agent, s
 
 use super::commands::run_tmux;
 use super::options::{
-    PANE_AGENT, PANE_ATTENTION, PANE_BG_CMD, PANE_BG_PID, PANE_CWD, PANE_FLAGGED, PANE_LAST_CMD,
-    PANE_LAST_EXIT, PANE_LAUNCH_CWD, PANE_NAME, PANE_PENDING_SESSION_END,
+    PANE_ACCEPT_MSGS, PANE_AGENT, PANE_ATTENTION, PANE_BG_CMD, PANE_BG_PID, PANE_CWD, PANE_FLAGGED,
+    PANE_LAST_CMD, PANE_LAST_EXIT, PANE_LAUNCH_CWD, PANE_MSG_LAST, PANE_MSG_QUEUED,
+    PANE_MSG_UNREAD, PANE_NAME, PANE_PAIR_THREAD, PANE_PAIR_WITH, PANE_PENDING_SESSION_END,
     PANE_PENDING_WORKTREE_REMOVE, PANE_PERMISSION_MODE, PANE_PROMPT, PANE_PROMPT_SOURCE, PANE_ROLE,
     PANE_SESSION_ID, PANE_SESSION_TITLE, PANE_STARTED_AT, PANE_STATUS, PANE_STOP_PENDING,
     PANE_SUBAGENT_ROUTES, PANE_SUBAGENT_SESSIONS, PANE_SUBAGENTS, PANE_WAIT_REASON,
@@ -758,6 +759,46 @@ fn detect_shimmed_agent(
     snapshot.tree_has_agent(&[pid], &agent).then_some(agent)
 }
 
+/// Keys `clear_agent_pane_state` unsets when an agent drops back to
+/// the shell. Hoisted to module level (it was a function-local const)
+/// so the `agent_pane_meta_keys_are_all_cleared_on_shell_drop` parity
+/// test can pin it: a key added to `AGENT_PANE_META_KEYS` must land
+/// here too or the test fails, turning the "keep the sweeps in sync"
+/// duty from a comment into a gate. Deliberately absent: the four
+/// notification keys (`PANE_NOTIFICATION_RUN_ID` +
+/// `PANE_OS_NOTIFY_*`) — see the `AGENT_PANE_META_KEYS` doc for the
+/// sweep split.
+pub(crate) const CLEAR_AGENT_PANE_KEYS: &[&str] = &[
+    PANE_AGENT,
+    PANE_PROMPT,
+    PANE_PROMPT_SOURCE,
+    PANE_BG_CMD,
+    PANE_BG_PID,
+    PANE_SUBAGENTS,
+    PANE_SUBAGENT_ROUTES,
+    PANE_SUBAGENT_SESSIONS,
+    PANE_STOP_PENDING,
+    PANE_CWD,
+    PANE_LAUNCH_CWD,
+    PANE_PERMISSION_MODE,
+    PANE_WORKTREE_NAME,
+    PANE_WORKTREE_BRANCH,
+    PANE_SESSION_ID,
+    PANE_SESSION_TITLE,
+    PANE_PENDING_SESSION_END,
+    PANE_PENDING_WORKTREE_REMOVE,
+    PANE_STARTED_AT,
+    PANE_WAIT_REASON,
+    PANE_ATTENTION,
+    PANE_STATUS,
+    PANE_MSG_UNREAD,
+    PANE_MSG_QUEUED,
+    PANE_MSG_LAST,
+    PANE_PAIR_WITH,
+    PANE_PAIR_THREAD,
+    PANE_ACCEPT_MSGS,
+];
+
 /// Wipe all agent-tracked tmux pane options and the activity log file for
 /// `pane_id`. Triggered by `parse_pane_fields` when it detects a Codex,
 /// OpenCode, or Hermes pane that has dropped back to the user's shell,
@@ -768,37 +809,13 @@ fn detect_shimmed_agent(
 /// `src/cli/hook/context.rs`; keep them in sync when a new `@pane_*` key
 /// is added.
 fn clear_agent_pane_state(pane_id: &str) {
-    const KEYS: &[&str] = &[
-        PANE_AGENT,
-        PANE_PROMPT,
-        PANE_PROMPT_SOURCE,
-        PANE_BG_CMD,
-        PANE_BG_PID,
-        PANE_SUBAGENTS,
-        PANE_SUBAGENT_ROUTES,
-        PANE_SUBAGENT_SESSIONS,
-        PANE_STOP_PENDING,
-        PANE_CWD,
-        PANE_LAUNCH_CWD,
-        PANE_PERMISSION_MODE,
-        PANE_WORKTREE_NAME,
-        PANE_WORKTREE_BRANCH,
-        PANE_SESSION_ID,
-        PANE_SESSION_TITLE,
-        PANE_PENDING_SESSION_END,
-        PANE_PENDING_WORKTREE_REMOVE,
-        PANE_STARTED_AT,
-        PANE_WAIT_REASON,
-        PANE_ATTENTION,
-        PANE_STATUS,
-    ];
     // One tmux client process for the whole teardown (audit 2026-11-16
     // J4): the unsets fire from `parse_pane_fields` on the render thread
     // while a confirmed-dead pane is parsed, and nineteen sequential
     // spawns each paid their own round trip there — 19 × per-spawn
     // latency on the UI thread, with a wedged tmux pushing the ceiling
     // toward a minute.
-    let writes: Vec<PaneOptionWrite> = KEYS
+    let writes: Vec<PaneOptionWrite> = CLEAR_AGENT_PANE_KEYS
         .iter()
         .map(|key| PaneOptionWrite::Unset { key })
         .collect();
@@ -1143,6 +1160,31 @@ fn split_tmux_fields(line: &str, delimiter: char) -> Vec<String> {
 mod tests {
     use super::super::options::test_mock;
     use super::*;
+
+    #[test]
+    fn agent_pane_meta_keys_are_all_cleared_on_shell_drop() {
+        // Every key the dead-pane sweep can leave behind must also be
+        // cleared when an agent drops back to the shell — except the
+        // four notification keys, which `clear_agent_pane_state`
+        // deliberately omits (see the AGENT_PANE_META_KEYS doc). A new
+        // meta key fails here until it lands in CLEAR_AGENT_PANE_KEYS
+        // or is consciously exempted.
+        let exempt = [
+            crate::tmux::options::PANE_NOTIFICATION_RUN_ID,
+            crate::tmux::options::PANE_OS_NOTIFY_PERMISSION_REQUIRED,
+            crate::tmux::options::PANE_OS_NOTIFY_TASK_COMPLETED,
+            crate::tmux::options::PANE_OS_NOTIFY_TASK_FAILED,
+        ];
+        for key in crate::tmux::options::AGENT_PANE_META_KEYS {
+            if exempt.contains(key) {
+                continue;
+            }
+            assert!(
+                CLEAR_AGENT_PANE_KEYS.contains(key),
+                "{key} is in AGENT_PANE_META_KEYS but clear_agent_pane_state never clears it"
+            );
+        }
+    }
 
     #[test]
     fn detect_codex_permission_mode_variants() {

@@ -141,6 +141,29 @@ pub const PANE_LAST_CMD: &str = "@pane_last_cmd";
 /// (`precmd` / `PROMPT_COMMAND`). Read by `collect_other_panes` so a
 /// finished non-agent task can be marked failed on a non-zero code.
 pub const PANE_LAST_EXIT: &str = "@pane_last_exit";
+/// Count of delivered-but-unseen inter-agent messages in the pane's
+/// mailbox (`src/msg.rs`). Bumped by the delivery path under the
+/// mailbox lock; cleared when the user focuses the pane.
+pub const PANE_MSG_UNREAD: &str = "@pane_msg_unread";
+/// `"1"` while the pane's mailbox holds queued (held) messages — the
+/// courier worker's drain trigger, read straight off the snapshot.
+pub const PANE_MSG_QUEUED: &str = "@pane_msg_queued";
+/// Message id of the most recently delivered message. The chyron
+/// diffs this to flash "msg from …" on delivery.
+pub const PANE_MSG_LAST: &str = "@pane_msg_last";
+/// Pane id of the paired agent (`msg pair`), empty/unset when
+/// unpaired. Pairing is pane-id metadata, not a connection: a
+/// resume/re-park mints a new pane id and silently breaks the pair.
+/// When a paired pane dies the sweep clears its own keys, but the
+/// survivor's pointer here can go stale until it is unpaired.
+pub const PANE_PAIR_WITH: &str = "@pane_pair_with";
+/// Thread id of the active pairing (the first message's id, or the
+/// `--thread` given to `msg pair`).
+pub const PANE_PAIR_THREAD: &str = "@pane_pair_thread";
+/// `"1"` = the pane's human consented to agent-initiated message
+/// delivery (set via `msg pair` / global `@sidebar_msg_accept`).
+/// Without it, a send originating from an agent pane is refused.
+pub const PANE_ACCEPT_MSGS: &str = "@pane_accept_msgs";
 
 /// The canonical teardown set: every `@pane_*` option an agent's hook
 /// flow can leave on a pane. Sidebar-side teardown paths (dead-pane
@@ -164,7 +187,10 @@ pub const PANE_LAST_EXIT: &str = "@pane_last_exit";
 /// list is the canonical full teardown (dead-pane reaping in
 /// `state/refresh.rs`), which is also what reaps the notification
 /// keys for a pane's next occupant. When adding a key: add it here,
-/// then check whether either sweep needs it too.
+/// then check whether either sweep needs it too — the
+/// `agent_pane_meta_keys_are_all_cleared_on_shell_drop` test in
+/// `tmux/query.rs` enforces the `clear_agent_pane_state` half (with
+/// the four notification keys as the documented exception).
 pub const AGENT_PANE_META_KEYS: &[&str] = &[
     PANE_AGENT,
     PANE_STATUS,
@@ -192,6 +218,12 @@ pub const AGENT_PANE_META_KEYS: &[&str] = &[
     PANE_OS_NOTIFY_PERMISSION_REQUIRED,
     PANE_OS_NOTIFY_TASK_COMPLETED,
     PANE_OS_NOTIFY_TASK_FAILED,
+    PANE_MSG_UNREAD,
+    PANE_MSG_QUEUED,
+    PANE_MSG_LAST,
+    PANE_PAIR_WITH,
+    PANE_PAIR_THREAD,
+    PANE_ACCEPT_MSGS,
 ];
 
 // ─── Sidebar global option keys ─────────────────────────────────────
