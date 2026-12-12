@@ -1,8 +1,33 @@
 # Inter-agent messaging: implementation plan
 
 - Date: 2026-12-12
-- Status: planned — not started. Steps are broken down fine-grained for implementation (each step ends green and commits). Phasing per docs/agent-messaging-exploration.md; spike receipts in docs/agent-messaging-spike.md.
-- Ground truth: 7b9b143 (docs/agent-messaging). Line refs against main d222678 unless noted.
+- Status: in progress — Phase 1 complete (1.1-1.9), Phase 2 steps 2.1-2.6 complete. Remaining: 2.7 (seen/replied stamps), 2.8 (phase 2 docs), 2.9 (phase 2 gates). Branch feat/agent-messaging-courier (all pushed, tree clean). Ground truth for the implementation: bba46fc.
+- Planning ground truth: 7b9b143 (docs/agent-messaging). Line refs against main d222678 unless noted.
+
+## Progress ledger (2026-12-12, end of session)
+
+Every step below is committed green (fmt, clippy -D warnings, full suite ~2437 tests) on feat/agent-messaging-courier, in order:
+
+- 1.1 done — src/composer.rs holds the readiness leaf (PROMPT_POLL, PROMPT_MAX_WAIT, READY_GLYPHS, PROMPT_REFUSALS, ready_glyph, prompt_refused, prompt_ready, all pub(crate)); env.rs imports them; the three covering tests moved with them. Drift: the module list lives in src/lib.rs, not src/main.rs.
+- 1.2 done — READY_GLYPHS gains ("hermes", "❯"), ("agy", ">"); PROMPT_REFUSALS gains agy's trust dialog and "Requesting permission for:" (already proven verbatim by the agy capture-scan patterns in app/workers.rs PERMISSION_PROMPT_PATTERNS — the spike doc quotes the dialog tail instead of the header).
+- 1.3 done — six @pane_* constants registered; CLEAR_AGENT_PANE_KEYS hoisted to pub(crate) module level with the six msg keys; parity test agent_pane_meta_keys_are_all_cleared_on_shell_drop pins AGENT_PANE_META_KEYS ⊆ CLEAR_AGENT_PANE_KEYS. Drift: the four notification keys are deliberately absent from the shell-drop sweep (documented in AGENT_PANE_META_KEYS' doc) — the test exempts exactly those four.
+- 1.4 done — src/msg.rs: MsgState/MsgLine, pipe-record with escaped body + decoded-length truncation detection, mailbox under with_pane_lock("msg"), 200/210 read-trim, msg_id, provenance_header. Storage fns take an injected directory (_in variants, cmd_todo_in pattern) so tests never touch the real runtime dir.
+- 1.5 done — pure decide(LadderInput) -> Decision with the gate order from the plan; hold-reason constants are contract strings. Drift: reaching is_permission_wait_reason from crate::msg also needed two module gates opened (cli/hook.rs mod handlers, handlers.rs mod status_priority — both pub(crate)); the plan's "one visibility change" undercounted.
+- 1.6 done — deliver() executor behind a MsgTmux trait + RealMsgTmux; poll loop, paste, frame re-verify before Enter, staged-on-dialog, locked rewrite+option writes. Trait deviations, each forced by the plan's own semantics: pane_options returns (status, wait_reason, agent) — the readiness glyph path needs the recipient's agent; session_title feeds the provenance header; set_queued marks/clears @pane_msg_queued. Enter-failure stages (empty hold) rather than requeues — requeueing would make the courier re-paste over text already in the composer.
+- 1.7 done — cli/msg.rs: send/list/pair/unpair/id; consent gate (@pane_accept_msgs or the new global @sidebar_msg_accept), 4096-byte cap, ambiguity = exit 2 with candidates; dispatch + usage in cli/mod.rs pinned by a new msg_is_dispatched_by_the_binary test in tests/conf_wiring.rs. Drift: the runtime-dir wrapper fns (deliver, read_mailbox, append_mailbox, mailbox_path, rewrite_msg) had no callers once the CLI went through the injected-dir seams — deleted; rewrite_msg_in was re-added in 2.6 when the inbox gave it a consumer.
+- 1.8 done — tests/msg_courier_tests.rs: eight ScopedServer cases driving the real binary (idle-to-idle + list round trip, shell hold, waiting hold, consent refusal with no mailbox created, human-skips-consent, pair/unpair, body cap, ambiguous target). Subprocesses get XDG_RUNTIME_DIR pointed inside the fixture dir. Drift: the tests carry #[ignore = "requires local tmux…"] per house convention — run via make test-ignored or cargo test --test msg_courier_tests -- --ignored --test-threads=1. The suite exposed a real gap the plan's ladder text glossed: a held delivery never persisted its hold reason into the mailbox line — the executor's Held branch now rewrites queued+reason under the mailbox lock alongside the courier flag (holds read the same from any caller).
+- 1.9 done — AGENTS.md (CLI list + Key Modules entries) and README ("Agent messaging" section).
+- 2.1 done — four fields join the list-panes format after @sidebar_flagged (absolute 36-39); session MIN_FIELDS 32 → 36; PaneInfo gains msg_unread/msg_queued/msg_last/pair_with with the tail-optional parse; every synthetic PaneInfo literal and raw pane-line fixture updated; parse tests pin the 40-field line, the 36-field boundary, lenient defaults, garbage unread.
+- 2.2 done — drain_due walks the mailbox oldest-first and stops at the first Held AND at the first Staged (a staged message leaves unsubmitted text in the composer; a follow-up paste would land on top of it — plan only said Held). workers.rs gains the courier worker on the approval-scan pattern (single-in-flight coalescing); queue_courier_drain_if_due in state/refresh.rs queues idle+msg_queued panes at the approval scan's 2s cadence, timer-gated; app.rs wires the channel. Pacing doc-commented on worker and drain_due.
+- 2.3 done — status_row and compact_row render ✉<count> (accent) after the permission badge when msg_unread > 0, and a muted ⇄ when pair_with is set; compact uses the fit-or-drop rule. Pinned by compact-row unit tests and the snapshot_unread_badge_and_pair_glyph_ui insta frame.
+- 2.4 done — mark_focused_pane_seen unsets @pane_msg_unread and zeroes the in-memory count, independent of the attention early-returns (a delivery leaves the pane Idle with attention None; the badge must still clear); the clobber race with a concurrent courier increment is doc-commented as benign. Two new tests.
+- 2.5 done — chyron_baseline diffs msg_last alongside status/attention/title; a change to a non-empty id fires a free-text Info banner "msg from <sender> (<recipient title>)", sender from the mailbox line (one runtime-dir read per flash, falling back to the recipient's agent label when trimmed). A pane event selected the same tick outranks the flash; free-text feedback is displaced. Baseline tuple is now 4-wide (PaneStatus, PaneAttention, String, String). Five new tests.
+- 2.6 done — PopupState::Mailbox { pane, selected, scroll, area }; `i` under Panes focus opens the selected pane's inbox (free letter, the o-noun-popup precedent; rationale in a hotkey-mnemonics addendum). The renderer reads the mailbox fresh every frame; rows follow the msg list shape with state-carried colors; j/k nav, Enter jumps to the sender pane, d stamps seen (rewrite_msg_in's consumer), i/Esc close; row clicks select-and-jump; help.rs gained the row. Drift: per the UI Conventions section the user added to AGENTS.md mid-session, the popup anchors next to its trigger — materialize now records the selected row's screen y in FrameLayout.selected_row_screen_y and the inbox drops below it (shifting up near the bottom edge), never centered. The ui_snapshot mailbox fixtures write into a private temp XDG_RUNTIME_DIR (they initially littered the real /run/user).
+
+Session notes for the next session:
+
+- The user reported a full tmux freeze, resolved by killing tmux-agent-sidebar. Verified this session never deployed anything to the plugin clone (the deployed binary's size/mtime matched no build made here) and its tests use scoped servers only. If the freeze recurs, get TMUX_AGENT_SIDEBAR_DEBUG=1 traces and find out which checkout the deployed binary was built from before blaming the courier worker.
+- Remaining work is small: 2.7, 2.8, 2.9 below, then the phase gates. Step text for those is unchanged and still accurate.
 
 ## Goal
 
@@ -235,7 +260,7 @@ Verify: `cargo test --test msg_courier_tests --test-threads=1`; fmt, clippy; com
 
 ## Phase 2 — sidebar integration (fine-grained steps)
 
-### 2.1 Snapshot fields (feat(msg): expose msg state in the snapshot)
+### 2.1 Snapshot fields (feat(msg): expose msg state in the snapshot) — DONE, see ledger
 
 Files: src/tmux/query.rs; test pane-line builders.
 
@@ -246,7 +271,7 @@ Files: src/tmux/query.rs; test pane-line builders.
 
 Verify: `cargo test tmux` and `cargo test panes_tests`; fmt, clippy; commit.
 
-### 2.2 Courier worker (feat(msg): sidebar drains queued messages)
+### 2.2 Courier worker (feat(msg): sidebar drains queued messages) — DONE, see ledger
 
 Files: src/msg.rs, src/app/workers.rs.
 
@@ -256,7 +281,7 @@ Files: src/msg.rs, src/app/workers.rs.
 
 Verify: `cargo test msg workers`; fmt, clippy; commit.
 
-### 2.3 Row badge and pair glyph (feat(msg): unread badge and pair glyph on rows)
+### 2.3 Row badge and pair glyph (feat(msg): unread badge and pair glyph on rows) — DONE, see ledger
 
 Files: src/ui/panes/row.rs (+ row body submodule as needed), src/ui/icons.rs.
 
@@ -265,14 +290,14 @@ Files: src/ui/panes/row.rs (+ row body submodule as needed), src/ui/icons.rs.
 
 Verify: `cargo test ui_snapshot`; fmt, clippy; commit.
 
-### 2.4 Mark-read on focus (feat(msg): focus clears unread)
+### 2.4 Mark-read on focus (feat(msg): focus clears unread) — DONE, see ledger
 
 - Find where user focus clears PANE_ATTENTION (search state/refresh.rs and app/input.rs for the unset); clear PANE_MSG_UNREAD at the same site via apply_pane_options.
 - Comment the benign race: a concurrent courier increment can be clobbered by the focus clear — user-focused means the user saw it.
 
 Verify: `cargo test state`; fmt, clippy; commit.
 
-### 2.5 Chyron flash (feat(msg): chyron flash on message delivery)
+### 2.5 Chyron flash (feat(msg): chyron flash on message delivery) — DONE, see ledger
 
 Files: src/state/chyron.rs.
 
@@ -281,7 +306,7 @@ Files: src/state/chyron.rs.
 
 Verify: `cargo test chyron`; fmt, clippy; commit.
 
-### 2.6 Inbox popup (feat(msg): inbox popup)
+### 2.6 Inbox popup (feat(msg): inbox popup) — DONE, see ledger (keybinding chosen: `i`; popup anchored per UI Conventions)
 
 Files: src/state/popup.rs, src/ui/panes/popups.rs, src/app/input.rs, src/ui/panes/click_targets.rs, src/ui/help.rs.
 
