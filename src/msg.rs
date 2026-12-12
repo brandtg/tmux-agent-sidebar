@@ -17,9 +17,14 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::Instant;
 
 use crate::cli::hook::handlers::status_priority::is_permission_wait_reason;
-use crate::composer::{prompt_ready, prompt_refused};
+use crate::composer::{PROMPT_MAX_WAIT, PROMPT_POLL, prompt_ready, prompt_refused};
+use crate::tmux::{
+    PANE_AGENT, PANE_MSG_LAST, PANE_MSG_QUEUED, PANE_MSG_UNREAD, PANE_SESSION_TITLE, PANE_STATUS,
+    PANE_WAIT_REASON, PaneOptionWrite,
+};
 
 /// Lifecycle of one message, as stored in field 7 of the mailbox line.
 /// `queued` messages wait for a delivery window; `staged` means the
@@ -241,29 +246,35 @@ pub(crate) fn read_mailbox(pane: &str) -> Vec<MsgLine> {
 
 /// [`read_mailbox`] against an explicit directory (test seam).
 pub(crate) fn read_mailbox_in(dir: &Path, pane: &str) -> Vec<MsgLine> {
+    crate::paths::with_pane_lock("msg", pane, || read_mailbox_locked(dir, pane))
+}
+
+/// Lock-free inner half of [`read_mailbox_in`]: the executor's
+/// finalization reads the queue under the same lock that guards its
+/// rewrite, and a nested `with_pane_lock` on the same scope would
+/// self-conflict (flock is per open file description, even in-process).
+fn read_mailbox_locked(dir: &Path, pane: &str) -> Vec<MsgLine> {
     let path = mailbox_path_in(dir, pane);
-    crate::paths::with_pane_lock("msg", pane, || {
-        let Ok(mut f) = crate::paths::open_read(&path) else {
-            return Vec::new();
-        };
-        use std::io::Read;
-        let mut content = String::new();
-        if f.read_to_string(&mut content).is_err() {
-            return Vec::new();
-        }
-        let lines: Vec<&str> = content.lines().filter(|l| !l.is_empty()).collect();
-        // Parse the post-trim survivor set, not the pre-trim content:
-        // the trim rewrites the file in place, and the returned Vec
-        // must agree with what a re-read would see.
-        let kept: &[&str] = if lines.len() > MAILBOX_TRIM_THRESHOLD {
-            let kept = &lines[lines.len() - MAILBOX_KEEP..];
-            trim_locked(&path, kept);
-            kept
-        } else {
-            &lines[..]
-        };
-        kept.iter().filter_map(|l| parse_line(l)).collect()
-    })
+    let Ok(mut f) = crate::paths::open_read(&path) else {
+        return Vec::new();
+    };
+    use std::io::Read;
+    let mut content = String::new();
+    if f.read_to_string(&mut content).is_err() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = content.lines().filter(|l| !l.is_empty()).collect();
+    // Parse the post-trim survivor set, not the pre-trim content: the
+    // trim rewrites the file in place, and the returned Vec must agree
+    // with what a re-read would see.
+    let kept: &[&str] = if lines.len() > MAILBOX_TRIM_THRESHOLD {
+        let kept = &lines[lines.len() - MAILBOX_KEEP..];
+        trim_locked(&path, kept);
+        kept
+    } else {
+        &lines[..]
+    };
+    kept.iter().filter_map(|l| parse_line(l)).collect()
 }
 
 /// Rewrite the mailbox in place keeping exactly `kept` lines. Separate
@@ -296,50 +307,55 @@ pub(crate) fn rewrite_msg(pane: &str, id: &str, state: MsgState, hold: &str) {
 
 /// [`rewrite_msg`] against an explicit directory (test seam).
 pub(crate) fn rewrite_msg_in(dir: &Path, pane: &str, id: &str, state: MsgState, hold: &str) {
-    let path = mailbox_path_in(dir, pane);
     crate::paths::with_pane_lock("msg", pane, || {
-        use std::io::{Read, Seek, SeekFrom, Write};
-        let Ok(mut f) = crate::paths::open_read_write_private(&path) else {
-            return;
-        };
-        let mut content = String::new();
-        if f.read_to_string(&mut content).is_err() {
-            return;
-        }
-        let mut found = false;
-        let mut out = String::with_capacity(content.len());
-        for line in content.lines().filter(|l| !l.is_empty()) {
-            match parse_line(line) {
-                // Rewrite the matching record from its parsed form so
-                // the state/hold fields are re-sanitized like a fresh
-                // append.
-                Some(mut msg) if msg.id == id => {
-                    msg.state = state;
-                    msg.hold = hold.to_string();
-                    found = true;
-                    out.push_str(&msg.serialize());
-                }
-                // Everything else (parseable or not) is preserved
-                // verbatim — a rewrite must not destroy history it does
-                // not understand.
-                _ => {
-                    out.push_str(line);
-                    out.push('\n');
-                }
+        rewrite_msg_locked(dir, pane, id, state, hold)
+    })
+}
+
+/// Lock-free inner half of [`rewrite_msg_in`] — same nesting rationale
+/// as [`read_mailbox_locked`].
+fn rewrite_msg_locked(dir: &Path, pane: &str, id: &str, state: MsgState, hold: &str) {
+    let path = mailbox_path_in(dir, pane);
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let Ok(mut f) = crate::paths::open_read_write_private(&path) else {
+        return;
+    };
+    let mut content = String::new();
+    if f.read_to_string(&mut content).is_err() {
+        return;
+    }
+    let mut found = false;
+    let mut out = String::with_capacity(content.len());
+    for line in content.lines().filter(|l| !l.is_empty()) {
+        match parse_line(line) {
+            // Rewrite the matching record from its parsed form so the
+            // state/hold fields are re-sanitized like a fresh append.
+            Some(mut msg) if msg.id == id => {
+                msg.state = state;
+                msg.hold = hold.to_string();
+                found = true;
+                out.push_str(&msg.serialize());
+            }
+            // Everything else (parseable or not) is preserved
+            // verbatim — a rewrite must not destroy history it does
+            // not understand.
+            _ => {
+                out.push_str(line);
+                out.push('\n');
             }
         }
-        if !found {
-            crate::debug::log(&format!(
-                "msg: rewrite: id {id} not found in {}",
-                path.display()
-            ));
-            return;
-        }
-        let _ = f.seek(SeekFrom::Start(0));
-        if f.write_all(out.as_bytes()).is_ok() {
-            let _ = f.set_len(out.len() as u64);
-        }
-    });
+    }
+    if !found {
+        crate::debug::log(&format!(
+            "msg: rewrite: id {id} not found in {}",
+            path.display()
+        ));
+        return;
+    }
+    let _ = f.seek(SeekFrom::Start(0));
+    if f.write_all(out.as_bytes()).is_ok() {
+        let _ = f.set_len(out.len() as u64);
+    }
 }
 
 static ID_COUNTER: AtomicU16 = AtomicU16::new(0);
@@ -451,6 +467,255 @@ pub(crate) fn decide(input: LadderInput<'_>) -> Decision {
 fn hold(pane: &str, reason: &'static str) -> Decision {
     crate::debug::log(&format!("msg: hold {reason} for pane {pane}"));
     Decision::Hold(reason)
+}
+
+// ─── Delivery ladder: the executor ───────────────────────────────────
+
+/// Result of one [`deliver`] attempt. `Staged` is executor-only: the
+/// text was pasted but the Enter was withheld because a dialog frame
+/// appeared after the paste — it sits unsubmitted in the recipient's
+/// composer, visible to the human.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DeliveryOutcome {
+    Delivered,
+    Staged,
+    Held(&'static str),
+}
+
+/// tmux surface the executor needs. A trait (rather than direct
+/// `tmux::` calls) so the poll/paste/enter choreography is unit-testable
+/// against a recording fake; [`RealMsgTmux`] is the production impl.
+///
+/// Deviations from the plan's method list, each forced by the plan's own
+/// semantics: `pane_options` also returns the recipient's `@pane_agent`
+/// (the readiness gate's glyph fast path needs the *recipient's*
+/// agent); `session_title` fetches the sender's title for the
+/// provenance header's parenthetical; `set_queued` marks/clears the
+/// courier flag on hold and staged outcomes.
+pub(crate) trait MsgTmux {
+    fn pane_exists(&self, pane: &str) -> bool;
+    fn current_command(&self, pane: &str) -> String;
+    /// `(status, wait_reason, agent)` from the pane options.
+    fn pane_options(&self, pane: &str) -> (String, String, String);
+    fn capture(&self, pane: &str) -> String;
+    fn paste(&self, pane: &str, text: &str) -> Result<(), String>;
+    fn enter(&self, pane: &str) -> Result<(), String>;
+    fn session_title(&self, pane: &str) -> String;
+    /// Record a delivery: `@pane_msg_unread` incremented, `@pane_msg_last`
+    /// set to `delivered_id`, and `@pane_msg_queued` cleared when
+    /// `queue_empty`. Called inside the mailbox lock so the increment
+    /// cannot be lost to a concurrent sender.
+    fn set_msg_options(&self, pane: &str, delivered_id: &str, queue_empty: bool);
+    /// Set or clear the courier flag `@pane_msg_queued`.
+    fn set_queued(&self, pane: &str, queued: bool);
+}
+
+/// Production [`MsgTmux`] over the shared tmux helpers.
+pub(crate) struct RealMsgTmux;
+
+impl MsgTmux for RealMsgTmux {
+    fn pane_exists(&self, pane: &str) -> bool {
+        // Same shape as `tmux::pane_session_name`: a failed
+        // display-message (pane gone) reads as empty.
+        !crate::tmux::display_message(pane, "#{pane_id}").is_empty()
+    }
+    fn current_command(&self, pane: &str) -> String {
+        crate::tmux::display_message(pane, "#{pane_current_command}")
+    }
+    fn pane_options(&self, pane: &str) -> (String, String, String) {
+        match crate::tmux::get_pane_options(pane, &[PANE_STATUS, PANE_WAIT_REASON, PANE_AGENT]) {
+            Some(values) => (
+                values.first().cloned().unwrap_or_default(),
+                values.get(1).cloned().unwrap_or_default(),
+                values.get(2).cloned().unwrap_or_default(),
+            ),
+            None => (String::new(), String::new(), String::new()),
+        }
+    }
+    fn capture(&self, pane: &str) -> String {
+        crate::tmux::run_tmux_capture_raw(&["capture-pane", "-p", "-t", pane]).unwrap_or_default()
+    }
+    fn paste(&self, pane: &str, text: &str) -> Result<(), String> {
+        crate::tmux::paste_to_pane(pane, text)
+    }
+    fn enter(&self, pane: &str) -> Result<(), String> {
+        crate::tmux::send_key(pane, "Enter")
+    }
+    fn session_title(&self, pane: &str) -> String {
+        crate::tmux::get_pane_option_value(pane, PANE_SESSION_TITLE)
+    }
+    fn set_msg_options(&self, pane: &str, delivered_id: &str, queue_empty: bool) {
+        let current = crate::tmux::get_pane_option_value(pane, PANE_MSG_UNREAD);
+        let unread_next = bump_unread(&current);
+        let mut writes = vec![
+            PaneOptionWrite::Set {
+                key: PANE_MSG_UNREAD,
+                value: &unread_next,
+            },
+            PaneOptionWrite::Set {
+                key: PANE_MSG_LAST,
+                value: delivered_id,
+            },
+        ];
+        if queue_empty {
+            writes.push(PaneOptionWrite::Unset {
+                key: PANE_MSG_QUEUED,
+            });
+        }
+        crate::tmux::apply_pane_options(pane, &writes);
+    }
+    fn set_queued(&self, pane: &str, queued: bool) {
+        let write = if queued {
+            PaneOptionWrite::Set {
+                key: PANE_MSG_QUEUED,
+                value: "1",
+            }
+        } else {
+            PaneOptionWrite::Unset {
+                key: PANE_MSG_QUEUED,
+            }
+        };
+        crate::tmux::apply_pane_options(pane, &[write]);
+    }
+}
+
+/// Next value for `@pane_msg_unread` given the current raw option
+/// value. A missing or unparseable count reads as 0 — the option is
+/// written by several processes and a garbage value must not wedge the
+/// counter.
+fn bump_unread(current: &str) -> String {
+    (current.trim().parse::<u32>().unwrap_or(0) + 1).to_string()
+}
+
+/// Deliver one message to `to` through the ladder. Holds leave the
+/// mailbox line queued and mark the pane for the sidebar's courier.
+pub(crate) fn deliver(to: &str, msg: &MsgLine, tmux: &dyn MsgTmux) -> DeliveryOutcome {
+    deliver_in(&crate::paths::runtime_dir(), to, msg, tmux)
+}
+
+/// [`deliver`] against an explicit mailbox directory (test seam).
+pub(crate) fn deliver_in(
+    dir: &Path,
+    to: &str,
+    msg: &MsgLine,
+    tmux: &dyn MsgTmux,
+) -> DeliveryOutcome {
+    deliver_in_until(dir, to, msg, tmux, PROMPT_MAX_WAIT)
+}
+
+/// [`deliver_in`] with an injectable poll deadline (test seam for the
+/// not-ready timeout, which otherwise costs the full 8s cap).
+pub(crate) fn deliver_in_until(
+    dir: &Path,
+    to: &str,
+    msg: &MsgLine,
+    tmux: &dyn MsgTmux,
+    max_wait: std::time::Duration,
+) -> DeliveryOutcome {
+    if !tmux.pane_exists(to) {
+        return DeliveryOutcome::Held(HOLD_PANE_GONE);
+    }
+    let outcome = deliver_to_pane(dir, to, msg, tmux, max_wait);
+    if let DeliveryOutcome::Held(reason) = outcome {
+        // The line stays queued; mark the pane so the sidebar's courier
+        // worker drains it at the next idle window. Pane-gone cannot
+        // take options (the dead-pane sweep clears them anyway).
+        if reason != HOLD_PANE_GONE {
+            tmux.set_queued(to, true);
+        }
+    }
+    outcome
+}
+
+fn deliver_to_pane(
+    dir: &Path,
+    to: &str,
+    msg: &MsgLine,
+    tmux: &dyn MsgTmux,
+    max_wait: std::time::Duration,
+) -> DeliveryOutcome {
+    // Poll for a delivery window: one pure decide() per iteration on
+    // fresh reads. Definitive holds return at once; not-ready keeps
+    // polling — readiness is exactly what the poll is for — until the
+    // cap falls back to a not-ready hold (spawn-prompt parity).
+    let deadline = Instant::now() + max_wait;
+    let mut prev_frame: Option<String> = None;
+    loop {
+        let (status, wait_reason, agent) = tmux.pane_options(to);
+        let foreground_cmd = tmux.current_command(to);
+        let frame = tmux.capture(to);
+        let decision = decide(LadderInput {
+            pane: to,
+            status: &status,
+            wait_reason: &wait_reason,
+            foreground_cmd: &foreground_cmd,
+            frame: &frame,
+            prev_frame: prev_frame.as_deref(),
+            agent: &agent,
+        });
+        match decision {
+            Decision::Deliver => break,
+            Decision::Hold(HOLD_NOT_READY) => {}
+            Decision::Hold(reason) => return DeliveryOutcome::Held(reason),
+        }
+        if Instant::now() >= deadline {
+            return DeliveryOutcome::Held(HOLD_NOT_READY);
+        }
+        std::thread::sleep(PROMPT_POLL);
+        prev_frame = Some(frame);
+    }
+
+    // Paste, then verify the frame again before the Enter — the spike
+    // proved the Enter alone can approve a permission dialog that
+    // appeared mid-sequence (spike P3 / TOCTOU backstop).
+    let title = tmux.session_title(&msg.from_pane);
+    let header = provenance_header(&msg.from_agent, &title, &msg.from_pane, &msg.thread);
+    if let Err(err) = tmux.paste(to, &format!("{}\n{}", header, msg.body)) {
+        crate::debug::log(&format!(
+            "msg: paste into {to} failed ({err}); leaving queued"
+        ));
+        return DeliveryOutcome::Held(HOLD_NOT_READY);
+    }
+    if prompt_refused(&tmux.capture(to)) {
+        // The text sits unsubmitted in the composer, visible to the
+        // human; the courier never Enters it and will not re-paste (it
+        // drains queued lines only). No unread bump: nothing was
+        // delivered.
+        crate::paths::with_pane_lock("msg", to, || {
+            rewrite_msg_locked(dir, to, &msg.id, MsgState::Staged, HOLD_DIALOG);
+            let queued_left = read_mailbox_locked(dir, to)
+                .iter()
+                .any(|m| m.state == MsgState::Queued);
+            tmux.set_queued(to, queued_left);
+        });
+        return DeliveryOutcome::Staged;
+    }
+
+    if let Err(err) = tmux.enter(to) {
+        // The paste landed but the Enter failed: same visible shape as
+        // staged — text unsubmitted in the composer. The message is not
+        // queued again, or the courier would re-paste over it.
+        crate::debug::log(&format!(
+            "msg: enter into {to} failed ({err}); leaving staged"
+        ));
+        crate::paths::with_pane_lock("msg", to, || {
+            rewrite_msg_locked(dir, to, &msg.id, MsgState::Staged, "");
+        });
+        return DeliveryOutcome::Staged;
+    }
+
+    // Delivered: rewrite under the mailbox lock together with the
+    // option writes, so a concurrent sender cannot interleave between
+    // the state change and the unread increment (design decision 8).
+    crate::paths::with_pane_lock("msg", to, || {
+        rewrite_msg_locked(dir, to, &msg.id, MsgState::Delivered, "");
+        let queued_left = read_mailbox_locked(dir, to)
+            .iter()
+            .any(|m| m.state == MsgState::Queued);
+        tmux.set_msg_options(to, &msg.id, queued_left);
+    });
+    crate::cli::notify_focus::notify_sidebars_of_pane(to);
+    DeliveryOutcome::Delivered
 }
 
 #[cfg(test)]
@@ -699,5 +964,333 @@ mod tests {
         inp.agent = "codex";
         inp.prev_frame = Some("input box");
         assert_eq!(decide(inp), Decision::Deliver);
+    }
+
+    #[test]
+    fn bump_unread_parses_or_resets() {
+        assert_eq!(bump_unread("0"), "1");
+        assert_eq!(bump_unread("7"), "8");
+        assert_eq!(bump_unread(""), "1", "missing option counts as zero");
+        assert_eq!(bump_unread("garbage"), "1");
+    }
+}
+
+// ─── Executor unit tests (no tmux: the IPC gate blocks every real call,
+// so the fake is the only tmux the executor sees) ─────────────────────
+
+#[cfg(test)]
+mod executor_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    struct FakeTmux {
+        exists: bool,
+        status: String,
+        wait_reason: String,
+        agent: String,
+        foreground: String,
+        title: String,
+        /// Frames returned by consecutive `capture` calls; the last one
+        /// repeats once the sequence runs out.
+        captures: Vec<String>,
+        paste_fails: bool,
+        enter_fails: bool,
+        capture_idx: std::cell::Cell<usize>,
+        calls: RefCell<Vec<String>>,
+        pasted: RefCell<Vec<String>>,
+        queued_marks: RefCell<Vec<bool>>,
+        msg_options: RefCell<Vec<(String, bool)>>,
+    }
+
+    impl FakeTmux {
+        fn ready(pane_agent: &str) -> Self {
+            Self {
+                exists: true,
+                status: "idle".into(),
+                wait_reason: String::new(),
+                agent: pane_agent.into(),
+                foreground: String::new(),
+                title: String::new(),
+                captures: vec!["input box".into()],
+                paste_fails: false,
+                enter_fails: false,
+                capture_idx: std::cell::Cell::new(0),
+                calls: RefCell::new(Vec::new()),
+                pasted: RefCell::new(Vec::new()),
+                queued_marks: RefCell::new(Vec::new()),
+                msg_options: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn call(&self, what: &str) {
+            self.calls.borrow_mut().push(what.into());
+        }
+    }
+
+    impl MsgTmux for FakeTmux {
+        fn pane_exists(&self, _: &str) -> bool {
+            self.exists
+        }
+        fn current_command(&self, _: &str) -> String {
+            self.foreground.clone()
+        }
+        fn pane_options(&self, _: &str) -> (String, String, String) {
+            (
+                self.status.clone(),
+                self.wait_reason.clone(),
+                self.agent.clone(),
+            )
+        }
+        fn capture(&self, _: &str) -> String {
+            let idx = self.capture_idx.get();
+            let frame = self
+                .captures
+                .get(idx)
+                .unwrap_or_else(|| self.captures.last().unwrap())
+                .clone();
+            self.capture_idx.set(idx + 1);
+            frame
+        }
+        fn paste(&self, _: &str, text: &str) -> Result<(), String> {
+            self.call("paste");
+            self.pasted.borrow_mut().push(text.into());
+            if self.paste_fails {
+                Err("paste boom".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn enter(&self, _: &str) -> Result<(), String> {
+            self.call("enter");
+            if self.enter_fails {
+                Err("enter boom".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn session_title(&self, _: &str) -> String {
+            self.title.clone()
+        }
+        fn set_msg_options(&self, _: &str, delivered_id: &str, queue_empty: bool) {
+            self.call("set_msg_options");
+            self.msg_options
+                .borrow_mut()
+                .push((delivered_id.into(), queue_empty));
+        }
+        fn set_queued(&self, _: &str, queued: bool) {
+            self.call("set_queued");
+            self.queued_marks.borrow_mut().push(queued);
+        }
+    }
+
+    fn test_msg(id: &str) -> MsgLine {
+        MsgLine {
+            epoch: 1,
+            id: id.into(),
+            from_pane: "%1".into(),
+            from_agent: "claude".into(),
+            kind: "note".into(),
+            thread: id.into(),
+            state: MsgState::Queued,
+            hold: String::new(),
+            body: "hello".into(),
+        }
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("tas_msg_exec_{name}_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn holds_without_polling_on_definitive_gates() {
+        // Shell foreground: held at once, nothing pasted, pane marked
+        // queued for the courier.
+        let mut tmux = FakeTmux::ready("codex");
+        tmux.foreground = "zsh".into();
+        let dir = scratch("hold_shell");
+        let outcome = deliver_in_until(
+            &dir,
+            "%9",
+            &test_msg("h1"),
+            &tmux,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(outcome, DeliveryOutcome::Held(HOLD_SHELL));
+        assert!(!tmux.calls.borrow().iter().any(|c| c == "paste"));
+        assert_eq!(tmux.queued_marks.borrow().last(), Some(&true));
+
+        // Permission-class waiting: same shape.
+        let mut tmux = FakeTmux::ready("codex");
+        tmux.status = "waiting".into();
+        tmux.wait_reason = "permission".into();
+        let dir = scratch("hold_waiting");
+        let outcome = deliver_in_until(
+            &dir,
+            "%9",
+            &test_msg("h2"),
+            &tmux,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(outcome, DeliveryOutcome::Held(HOLD_WAITING));
+
+        // Dialog frame: refusal beats the glyph fast path.
+        let mut tmux = FakeTmux::ready("claude");
+        tmux.captures = vec!["❯ No, exit\nIs this a project you created or one you trust?".into()];
+        let dir = scratch("hold_dialog");
+        let outcome = deliver_in_until(
+            &dir,
+            "%9",
+            &test_msg("h3"),
+            &tmux,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(outcome, DeliveryOutcome::Held(HOLD_DIALOG));
+
+        // Pane gone: held without touching any options.
+        let mut tmux = FakeTmux::ready("codex");
+        tmux.exists = false;
+        let dir = scratch("hold_gone");
+        let outcome = deliver_in_until(
+            &dir,
+            "%9",
+            &test_msg("h4"),
+            &tmux,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(outcome, DeliveryOutcome::Held(HOLD_PANE_GONE));
+        assert!(
+            tmux.queued_marks.borrow().is_empty(),
+            "no options on a dead pane"
+        );
+    }
+
+    #[test]
+    fn not_ready_polls_then_times_out() {
+        // Never-ready frames: with a zero deadline the first poll
+        // iteration times out into the not-ready hold without sleeping.
+        let tmux = FakeTmux::ready("codex");
+        let dir = scratch("timeout");
+        let outcome = deliver_in_until(
+            &dir,
+            "%9",
+            &test_msg("h5"),
+            &tmux,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(outcome, DeliveryOutcome::Held(HOLD_NOT_READY));
+        assert!(!tmux.calls.borrow().iter().any(|c| c == "paste"));
+    }
+
+    #[test]
+    fn ready_after_one_stable_frame_delivers() {
+        // Stable-frame agent: iteration 1 is not-ready (no prev frame),
+        // iteration 2 sees the same frame again and delivers. Exercises
+        // the poll loop's continue path.
+        let tmux = FakeTmux::ready("codex");
+        let dir = scratch("poll_ready");
+        let outcome = deliver_in(&dir, "%9", &test_msg("d1"), &tmux);
+        assert_eq!(outcome, DeliveryOutcome::Delivered);
+        let pasted = tmux.pasted.borrow();
+        assert_eq!(pasted.len(), 1);
+        assert!(
+            pasted[0].starts_with("[message from claude"),
+            "provenance header first"
+        );
+        assert!(pasted[0].ends_with("hello"), "body last");
+        assert_eq!(tmux.calls.borrow().last().unwrap(), "set_msg_options");
+    }
+
+    #[test]
+    fn dialog_after_paste_stages_and_never_enters() {
+        // Spike P3 backstop: the frame is clean at paste time, the
+        // trust dialog appears before the Enter. The message must be
+        // staged, the Enter must never fire, and the courier flag must
+        // clear (nothing left queued). claude takes the glyph fast path
+        // on poll iteration 1, so the second capture is the post-paste
+        // frame.
+        let mut tmux = FakeTmux::ready("claude");
+        tmux.captures = vec![
+            "❯ ".into(),
+            "Do you trust the contents of this project?".into(),
+        ];
+        let dir = scratch("staged");
+        append_mailbox_in(&dir, "%9", &test_msg("s1"));
+        let outcome = deliver_in(&dir, "%9", &test_msg("s1"), &tmux);
+        assert_eq!(outcome, DeliveryOutcome::Staged);
+        let calls = tmux.calls.borrow();
+        assert_eq!(
+            calls.iter().filter(|c| *c == "enter").count(),
+            0,
+            "the Enter must never fire on a dialog"
+        );
+        assert_eq!(calls.iter().filter(|c| *c == "paste").count(), 1);
+        drop(calls);
+        let msgs = read_mailbox_in(&dir, "%9");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].state, MsgState::Staged);
+        assert_eq!(msgs[0].hold, HOLD_DIALOG);
+        assert_eq!(tmux.queued_marks.borrow().last(), Some(&false));
+    }
+
+    #[test]
+    fn delivery_rewrites_state_and_marks_options() {
+        // A queued sibling stays behind, so the courier flag must stay
+        // set while the delivered message is recorded.
+        let tmux = FakeTmux::ready("codex");
+        let dir = scratch("delivered");
+        append_mailbox_in(&dir, "%9", &test_msg("q1"));
+        append_mailbox_in(&dir, "%9", &test_msg("q2"));
+        let outcome = deliver_in(&dir, "%9", &test_msg("q1"), &tmux);
+        assert_eq!(outcome, DeliveryOutcome::Delivered);
+        let msgs = read_mailbox_in(&dir, "%9");
+        assert_eq!(msgs[0].state, MsgState::Delivered);
+        assert_eq!(msgs[0].hold, "");
+        assert_eq!(msgs[1].state, MsgState::Queued, "sibling untouched");
+        assert_eq!(
+            tmux.msg_options.borrow().last(),
+            Some(&("q1".into(), true)),
+            "msg_last set, queued flag kept while a sibling waits"
+        );
+
+        // Without a sibling, the flag clears.
+        let tmux = FakeTmux::ready("codex");
+        let dir = scratch("delivered_last");
+        append_mailbox_in(&dir, "%9", &test_msg("q3"));
+        let outcome = deliver_in(&dir, "%9", &test_msg("q3"), &tmux);
+        assert_eq!(outcome, DeliveryOutcome::Delivered);
+        assert_eq!(
+            tmux.msg_options.borrow().last(),
+            Some(&("q3".into(), false))
+        );
+    }
+
+    #[test]
+    fn paste_failure_leaves_the_message_queued() {
+        let mut tmux = FakeTmux::ready("codex");
+        tmux.paste_fails = true;
+        let dir = scratch("paste_fail");
+        let outcome = deliver_in(&dir, "%9", &test_msg("p1"), &tmux);
+        assert_eq!(outcome, DeliveryOutcome::Held(HOLD_NOT_READY));
+        assert_eq!(
+            tmux.calls.borrow().iter().filter(|c| *c == "enter").count(),
+            0
+        );
+    }
+
+    #[test]
+    fn enter_failure_stages_instead_of_requeuing() {
+        // Requeueing would make the courier re-paste over text that is
+        // already sitting in the composer — staged is the honest shape.
+        let mut tmux = FakeTmux::ready("codex");
+        tmux.enter_fails = true;
+        let dir = scratch("enter_fail");
+        append_mailbox_in(&dir, "%9", &test_msg("e1"));
+        let outcome = deliver_in(&dir, "%9", &test_msg("e1"), &tmux);
+        assert_eq!(outcome, DeliveryOutcome::Staged);
+        let msgs = read_mailbox_in(&dir, "%9");
+        assert_eq!(msgs[0].state, MsgState::Staged);
+        assert_eq!(msgs[0].hold, "");
     }
 }
