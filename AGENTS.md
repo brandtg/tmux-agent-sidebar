@@ -48,10 +48,20 @@ TUI event loop (app::run) → AppState::sync_global_state()
                 ui::draw() renders frame
 ```
 
+The courier worker rides the same event loop as a second, sidebar-driven flow:
+`state/refresh.rs` queues every pane whose snapshot shows `@pane_msg_queued`
+and an idle status (2s cadence, timer-gated), and the courier drain loop in
+`app/workers.rs` hands each pane to `msg::drain_due`, which delivers the
+mailbox's queued messages through the delivery ladder until the first stall
+and stamps `delivered` messages `seen` when the recipient has meanwhile gone
+`running` (the turn the delivery fed is in flight). The worker reads tmux and
+the mailbox directly; the render thread sees only the results — the `@pane_msg_*`
+options and the next snapshot.
+
 ### Key Modules
 
 - **`state.rs` + `state/`** — `AppState` central struct plus topical submodules (`chyron`, `filter`, `focus`, `global`, `layout`, `notices`, `pane_runtime`, `popup`, `project_todo`, `refresh`, `scroll`, `search`, `session`, `timers`, `todo`). All UI is computed from this state.
-- **`app.rs` + `app/`** — TUI orchestration: `setup` (prime `AppState`), `workers` (background git/session/version threads, plus the Antigravity approval-prompt capture scan that maintains waiting state for permission prompts), `input` (keyboard/mouse handling), `render` (per-frame render entry). Split out from `main.rs` so the binary entry point only handles CLI dispatch, signal wiring, and TUI session setup.
+- **`app.rs` + `app/`** — TUI orchestration: `setup` (prime `AppState`), `workers` (background git/session/version threads, the Antigravity approval-prompt capture scan that maintains waiting state for permission prompts, and the courier drain loop that delivers queued inter-agent messages and stamps delivered ones seen), `input` (keyboard/mouse handling), `render` (per-frame render entry). Split out from `main.rs` so the binary entry point only handles CLI dispatch, signal wiring, and TUI session setup.
 - **`tmux.rs`** — Tmux integration: queries all panes via single `list-panes -a` call, defines `PaneInfo`/`PaneStatus`/`AgentType`/`PermissionMode`/`WorktreeMetadata`.
 - **`adapter/`** — Per-agent hook adapters (`claude`, `codex`, `opencode`, `hermes`, `antigravity`). Each exposes a `HOOK_REGISTRATIONS` table binding upstream hook triggers to an internal `AgentEventKind`, plus a `parse()` that maps raw JSON payloads into `AgentEvent`. Single source of truth consumed by the setup wizard, README snippets, and tests. Hermes is the one agent whose wire payload nests event fields under `extra` and whose launcher hides the agent name behind a `python3` shim (see `detect_shimmed_agent` in `src/tmux/query.rs`). Antigravity's executable is `agy` rather than its label, so its process matching goes through the `AGY_BIN` alias, and its `hooks.json` maps hook names to events (no `hooks` wrapper — see `build_antigravity_snippet`); its hook payloads carry no prompt/response text, so the adapter recovers both from the tail of the transcript the payload points at, and session titles come from a `conversation_summaries.db` probe in `src/session.rs`.
 - **`event.rs` + `event/`** — Internal event layer: `AgentEvent` (pre-extracted fields; handlers never touch raw JSON or agent names), `AgentEventKind` (compile-time enum for hook kinds), `EventAdapter` trait + `resolve_adapter`.

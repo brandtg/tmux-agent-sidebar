@@ -109,7 +109,7 @@ tmux-agent-sidebar msg list                                     # your pane's me
 tmux-agent-sidebar msg pair %3 %5                               # mark two agents as a pair
 ```
 
-Messages that cannot be delivered yet (a shell is in the foreground, the agent is waiting on you, a dialog is up) stay queued and are delivered by the sidebar once the pane is free — nothing is dropped. A message sent from an agent pane (rather than by you) only lands if the recipient opted in: set `@pane_accept_msgs 1` on a pane, or `@sidebar_msg_accept 1` globally.
+Messages that cannot be delivered yet (a shell is in the foreground, the agent is waiting on you, a dialog is up) stay queued and are delivered by the sidebar once the pane is free — nothing is dropped. When the recipient starts running a turn, its unread messages count as seen (the badge clears on its next courier pass), and replying with `--thread <msg id>` stamps the original `replied` in your inbox (`i`). A message sent from an agent pane (rather than by you) only lands if the recipient opted in: set `@pane_accept_msgs 1` on a pane, or `@sidebar_msg_accept 1` globally.
 
 ## Development
 
