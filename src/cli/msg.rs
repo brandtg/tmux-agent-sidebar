@@ -15,7 +15,7 @@ use std::path::Path;
 
 use crate::msg::{
     DeliveryOutcome, MsgLine, MsgState, RealMsgTmux, append_mailbox_in, deliver_in, msg_id,
-    read_mailbox_in,
+    read_mailbox_in, rewrite_msg_in,
 };
 use crate::tmux::{
     PANE_ACCEPT_MSGS, PANE_AGENT, PANE_PAIR_THREAD, PANE_PAIR_WITH, PaneOptionWrite,
@@ -49,7 +49,11 @@ pub(crate) fn cmd_msg_in(dir: &Path, args: &[String]) -> i32 {
         return 2;
     };
     match sub {
-        "send" => cmd_send(dir, &args[1..]),
+        "send" => cmd_send(
+            dir,
+            &args[1..],
+            &std::env::var("TMUX_PANE").unwrap_or_default(),
+        ),
         "list" => cmd_list(dir, &args[1..]),
         "pair" => cmd_pair(&args[1..]),
         "unpair" => cmd_unpair(&args[1..]),
@@ -66,7 +70,7 @@ pub(crate) fn cmd_msg_in(dir: &Path, args: &[String]) -> i32 {
 
 // ─── send ────────────────────────────────────────────────────────────
 
-fn cmd_send(dir: &Path, args: &[String]) -> i32 {
+fn cmd_send(dir: &Path, args: &[String], sender_pane: &str) -> i32 {
     let mut to: Option<String> = None;
     let mut thread: Option<String> = None;
     let mut kind = "note".to_string();
@@ -141,11 +145,10 @@ fn cmd_send(dir: &Path, args: &[String]) -> i32 {
     // agent-initiated and needs the recipient's opt-in. A human send
     // (no TMUX_PANE, or a plain shell pane) is unrestricted — the human
     // is the authority.
-    let sender_pane = std::env::var("TMUX_PANE").unwrap_or_default();
     let sender_agent = if sender_pane.is_empty() {
         String::new()
     } else {
-        get_pane_option_value(&sender_pane, PANE_AGENT)
+        get_pane_option_value(sender_pane, PANE_AGENT)
     };
     if !sender_agent.trim().is_empty() {
         let consented = get_pane_option_value(&to, PANE_ACCEPT_MSGS).trim() == "1"
@@ -162,22 +165,36 @@ fn cmd_send(dir: &Path, args: &[String]) -> i32 {
     }
 
     let id = msg_id();
+    let reply_thread = thread.clone().unwrap_or_else(|| id.clone());
     let line = MsgLine {
         epoch: time::now_epoch_secs(),
         id: id.clone(),
-        from_pane: sender_pane,
+        from_pane: sender_pane.to_string(),
         from_agent: if sender_agent.trim().is_empty() {
             "human".into()
         } else {
             sender_agent.trim().to_string()
         },
         kind,
-        thread: thread.unwrap_or_else(|| id.clone()),
+        thread: reply_thread,
         state: MsgState::Queued,
         hold: String::new(),
         body,
     };
     append_mailbox_in(dir, &to, &line);
+    // Replied receipt: an explicit --thread names the message this send
+    // answers (the provenance header pairs the reply instruction with
+    // the original msg id). That original line lives in the replying
+    // pane's own mailbox — the reply author is the original recipient —
+    // so it is stamped there, where its inbox popup and `msg list` read
+    // it; the reply's recipient holds no copy of it. A human send (no
+    // sender pane) has no mailbox to stamp, and an unknown id no-ops
+    // with a debug trace.
+    if let Some(t) = thread.as_deref() {
+        if !sender_pane.is_empty() {
+            rewrite_msg_in(dir, sender_pane, t, MsgState::Replied, "");
+        }
+    }
     match deliver_in(dir, &to, &line, &RealMsgTmux) {
         DeliveryOutcome::Delivered => println!("delivered"),
         DeliveryOutcome::Staged => {
@@ -576,6 +593,85 @@ mod tests {
         msg::append_mailbox_in(&dir, "%A1", &mk_test_line("x1"));
         msg::append_mailbox_in(&dir, "%A2", &mk_test_line("x2"));
         assert_eq!(all_mailbox_panes(&dir), vec!["%A1", "%A2"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_threaded_reply_stamps_the_original_replied() {
+        // The reply lands in the recipient's mailbox; the message it
+        // answers lives in the replying pane's own mailbox (the reply
+        // author is the original recipient) and is stamped replied
+        // there — the read-receipt pair with the courier's passive seen
+        // stamp. The stamp fires even though the delivery itself holds
+        // (pane gone under the IPC gate): the answer was sent.
+        let dir = scratch("replied");
+        let sender = "%S1";
+        let mut original = mk_test_line("m1");
+        original.state = MsgState::Delivered;
+        msg::append_mailbox_in(&dir, sender, &original);
+        let code = cmd_send(
+            &dir,
+            &[
+                arg("--to"),
+                arg("%R1"),
+                arg("--thread"),
+                arg("m1"),
+                arg("on it"),
+            ],
+            sender,
+        );
+        assert_eq!(code, 0);
+        let replies = read_mailbox_in(&dir, "%R1");
+        assert_eq!(replies.len(), 1, "reply queued for the recipient");
+        assert_eq!(replies[0].thread, "m1");
+        let originals = read_mailbox_in(&dir, sender);
+        assert_eq!(originals.len(), 1);
+        assert_eq!(originals[0].state, MsgState::Replied);
+        assert_eq!(originals[0].hold, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_send_without_thread_stamps_nothing() {
+        // Only an explicit --thread is a reply; the default (thread =
+        // the new msg's own id) must not touch the sender's mailbox.
+        let dir = scratch("no_stamp");
+        let sender = "%S2";
+        let mut original = mk_test_line("m1");
+        original.state = MsgState::Delivered;
+        msg::append_mailbox_in(&dir, sender, &original);
+        let code = cmd_send(&dir, &[arg("--to"), arg("%R2"), arg("hello")], sender);
+        assert_eq!(code, 0);
+        let originals = read_mailbox_in(&dir, sender);
+        assert_eq!(originals.len(), 1);
+        assert_eq!(originals[0].state, MsgState::Delivered);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_threaded_reply_to_an_unknown_id_leaves_the_mailbox_intact() {
+        // --thread naming an id the sender's mailbox does not hold (the
+        // original was trimmed, or the thread came from elsewhere):
+        // no-op with a debug trace, the reply still sends.
+        let dir = scratch("unknown_thread");
+        let sender = "%S3";
+        msg::append_mailbox_in(&dir, sender, &mk_test_line("m1"));
+        let code = cmd_send(
+            &dir,
+            &[
+                arg("--to"),
+                arg("%R3"),
+                arg("--thread"),
+                arg("missing"),
+                arg("hello"),
+            ],
+            sender,
+        );
+        assert_eq!(code, 0);
+        let originals = read_mailbox_in(&dir, sender);
+        assert_eq!(originals.len(), 1);
+        assert_eq!(originals[0].state, MsgState::Queued, "untouched");
+        assert_eq!(read_mailbox_in(&dir, "%R3").len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

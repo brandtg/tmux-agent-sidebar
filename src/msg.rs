@@ -343,6 +343,47 @@ fn rewrite_msg_locked(dir: &Path, pane: &str, id: &str, state: MsgState, hold: &
     }
 }
 
+/// Stamp every `delivered` message in `pane`'s mailbox `seen` in one
+/// locked read-modify-write — the courier pass's passive read receipt.
+/// Delivered lines never carry a hold (delivery clears it), so the
+/// rewrite changes nothing but the state; every other line, parseable
+/// or not, is preserved verbatim like [`rewrite_msg_locked`]. A missing
+/// or unreadable mailbox stamps zero.
+fn mark_delivered_seen_locked(dir: &Path, pane: &str) -> usize {
+    let path = mailbox_path_in(dir, pane);
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let Ok(mut f) = crate::paths::open_read_write_private(&path) else {
+        return 0;
+    };
+    let mut content = String::new();
+    if f.read_to_string(&mut content).is_err() {
+        return 0;
+    }
+    let mut stamped = 0usize;
+    let mut out = String::with_capacity(content.len());
+    for line in content.lines().filter(|l| !l.is_empty()) {
+        match parse_line(line) {
+            Some(mut msg) if msg.state == MsgState::Delivered => {
+                msg.state = MsgState::Seen;
+                msg.hold.clear();
+                stamped += 1;
+                out.push_str(&msg.serialize());
+            }
+            _ => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    if stamped > 0 {
+        let _ = f.seek(SeekFrom::Start(0));
+        if f.write_all(out.as_bytes()).is_ok() {
+            let _ = f.set_len(out.len() as u64);
+        }
+    }
+    stamped
+}
+
 static ID_COUNTER: AtomicU16 = AtomicU16::new(0);
 
 /// Fresh message id: epoch millis + 4 hex chars from a process-local
@@ -714,8 +755,20 @@ fn deliver_to_pane(
 /// Returns the delivered count. The delivered message flips the
 /// recipient to `running`, so a remaining queue naturally waits for the
 /// next idle window.
+///
+/// Each pass also carries the passive seen receipt: a recipient that
+/// has gone `running` since the pass was queued (the snapshot saw idle;
+/// a direct send delivered meanwhile and fed the turn now in flight)
+/// has consumed its `delivered` messages, so they are stamped `seen`
+/// before the drain. Reading the status first keeps messages this pass
+/// delivers from stamping themselves — they wait for a later pass to
+/// confirm consumption.
 pub(crate) fn drain_due(dir: &Path, to: &str, tmux: &dyn MsgTmux) -> usize {
+    let (status, _, _) = tmux.pane_options(to);
     let queued: Vec<MsgLine> = crate::paths::with_pane_lock("msg", to, || {
+        if status == "running" {
+            mark_delivered_seen_locked(dir, to);
+        }
         read_mailbox_locked(dir, to)
             .into_iter()
             .filter(|m| m.state == MsgState::Queued)
@@ -1409,5 +1462,66 @@ mod executor_tests {
         let dir = scratch("drain_empty");
         assert_eq!(drain_due(&dir, "%9", &tmux), 0);
         assert!(tmux.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn drain_stamps_delivered_messages_seen_when_running() {
+        // The pass was queued while the pane was idle; by the time it
+        // runs, a direct send has delivered m1 and the recipient flipped
+        // to running — the turn m1 fed is in flight, so m1 is seen. m2
+        // is delivered by this pass (running skips readiness) and stays
+        // delivered until a later pass confirms consumption.
+        let mut tmux = FakeTmux::ready("codex");
+        tmux.status = "running".into();
+        let dir = scratch("drain_seen");
+        let mut m1 = test_msg("m1");
+        m1.state = MsgState::Delivered;
+        append_mailbox_in(&dir, "%9", &m1);
+        append_mailbox_in(&dir, "%9", &test_msg("m2"));
+        let delivered = drain_due(&dir, "%9", &tmux);
+        assert_eq!(delivered, 1);
+        let msgs = read_mailbox_in(&dir, "%9");
+        assert_eq!(msgs[0].state, MsgState::Seen, "delivered before the pass");
+        assert_eq!(msgs[0].hold, "");
+        assert_eq!(
+            msgs[1].state,
+            MsgState::Delivered,
+            "delivered by this pass, not stamped by it"
+        );
+    }
+
+    #[test]
+    fn drain_leaves_delivered_messages_alone_when_idle() {
+        // An idle recipient has not visibly consumed anything: the
+        // delivered message keeps waiting for its receipt while the
+        // queued one still delivers.
+        let tmux = FakeTmux::ready("codex");
+        let dir = scratch("drain_seen_idle");
+        let mut m1 = test_msg("m1");
+        m1.state = MsgState::Delivered;
+        append_mailbox_in(&dir, "%9", &m1);
+        append_mailbox_in(&dir, "%9", &test_msg("m2"));
+        let delivered = drain_due(&dir, "%9", &tmux);
+        assert_eq!(delivered, 1);
+        let msgs = read_mailbox_in(&dir, "%9");
+        assert_eq!(msgs[0].state, MsgState::Delivered);
+        assert_eq!(msgs[1].state, MsgState::Delivered);
+    }
+
+    #[test]
+    fn drain_stamps_nothing_when_the_mailbox_has_no_delivered_lines() {
+        // Queued-only mailbox on a running pane: the upgrade pass runs
+        // and finds nothing to stamp, and the drain is unaffected.
+        let mut tmux = FakeTmux::ready("codex");
+        tmux.status = "running".into();
+        let dir = scratch("drain_seen_none");
+        append_mailbox_in(&dir, "%9", &test_msg("m1"));
+        assert_eq!(drain_due(&dir, "%9", &tmux), 1);
+        assert_eq!(read_mailbox_in(&dir, "%9")[0].state, MsgState::Delivered);
+        // A missing mailbox stamps zero too (no pane_options call was
+        // wasted — the fake always answers, the file simply is not
+        // there).
+        let dir = scratch("drain_seen_absent");
+        assert_eq!(drain_due(&dir, "%9", &tmux), 0);
     }
 }
