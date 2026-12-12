@@ -755,3 +755,124 @@ fn snapshot_window_row_keeps_marker_when_windows_visible() {
     ┃ ▲ nvim
     ");
 }
+
+// ─── inbox popup ─────────────────────────────────────────────────────
+
+/// Resolve the runtime dir the way `paths::runtime_dir` does (the fn is
+/// crate-private; the resolution is two lines) and return the mailbox
+/// path for `pane`, `%` encoded to `_`. Points at a private temp dir:
+/// writing fixtures into the real runtime dir would litter the live
+/// user's scratch space.
+fn mailbox_fixture_path(pane: &str) -> std::path::PathBuf {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("tas_ui_snapshot_rt_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: test env; the only readers of XDG_RUNTIME_DIR in this
+        // process are the mailbox fixtures and the popup under test,
+        // which all resolve after this Once runs.
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
+        dir
+    });
+    let encoded = pane.replace('%', "_");
+    dir.join(format!("tmux-agent-msg-{encoded}.log"))
+}
+
+/// Drop guard removing the fixture mailbox even when an assert fails.
+struct MailboxFixture(std::path::PathBuf);
+
+impl MailboxFixture {
+    fn write(pane: &str, content: &str) -> Self {
+        let path = mailbox_fixture_path(pane);
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, content).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for MailboxFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn mailbox_popup_state(pane: &str) -> AppState {
+    let mut pane_info = make_pane(AgentType::Claude, PaneStatus::Idle);
+    pane_info.pane_id = pane.to_string();
+    let mut state = make_state(vec![]);
+    state.repo_groups = vec![make_repo_group("project", vec![pane_info.clone()])];
+    state.rebuild_row_targets();
+    state.open_mailbox_popup(pane.to_string());
+    state
+}
+
+#[test]
+fn snapshot_mailbox_popup_empty_ui() {
+    let fixture = MailboxFixture::write("%91", "");
+    let mut state = mailbox_popup_state("%91");
+
+    let output = render_to_string(&mut state, 28, 25);
+    drop(fixture);
+    insta::assert_snapshot!(output, @"
+    ☰                        ⓘ ▾
+    ▾ project
+      ○ claude
+    ╭────────────────╮ompt…
+    │ inbox — claude │
+    │ no messages    │
+    ╰────────────────╯
+    ");
+}
+
+#[test]
+fn snapshot_mailbox_popup_filled_ui() {
+    // Two on-disk lines (the mailbox record format the delivery writes):
+    // a delivered note from codex and a queued task from opencode with a
+    // shell hold. Newest first in the popup.
+    let fixture = MailboxFixture::write(
+        "%92",
+        "1765000000|m1|%2|codex|note|m1|delivered||5|hello\n\
+         1765000001|m2|%3|opencode|task|m2|queued|shell|5|world\n",
+    );
+    let mut state = mailbox_popup_state("%92");
+
+    let output = render_to_string(&mut state, 40, 25);
+    drop(fixture);
+    insta::assert_snapshot!(output, @"
+    ☰                                    ⓘ ▾
+    ▾ project
+      ○ claude
+    ╭──────────────────────────────────╮
+    │ inbox — claude                   │
+    │ queued (shell) · opencode: world │
+    │ delivered · codex: hello         │
+    ╰──────────────────────────────────╯
+    ");
+}
+
+#[test]
+fn snapshot_mailbox_popup_selection_moved_ui() {
+    // Selection movement is style-only (the row gains the selection
+    // background), so the frame asserts the styled buffer: the second
+    // row must carry `bg` while the first does not.
+    let fixture = MailboxFixture::write(
+        "%93",
+        "1765000000|m1|%2|codex|note|m1|delivered||5|hello\n\
+         1765000001|m2|%3|opencode|task|m2|queued|shell|5|world\n",
+    );
+    let mut state = mailbox_popup_state("%93");
+    state.mailbox_popup_nav(1);
+
+    let output = render_to_styled_string(&mut state, 40, 25);
+    drop(fixture);
+    insta::assert_snapshot!(output, @"
+    ☰[fg:252]                                    ⓘ[fg:221] ▾[fg:252]
+    ▾[fg:255] [fg:255]p[fg:255]r[fg:255]o[fg:255]j[fg:255]e[fg:255]c[fg:255]t[fg:255]
+     [bg:239] [bg:239]○[fg:110,bg:239] [fg:173,bg:239]c[fg:173,bg:239]l[fg:173,bg:239]a[fg:173,bg:239]u[fg:173,bg:239]d[fg:173,bg:239]e[fg:173,bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239]
+    ╭[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]╮[fg:153]
+    │[fg:153] [fg:153]i[fg:153]n[fg:153]b[fg:153]o[fg:153]x[fg:153] [fg:153]—[fg:153] [fg:153]c[fg:153]l[fg:153]a[fg:153]u[fg:153]d[fg:153]e[fg:153]                   │[fg:153]
+    │[fg:153] [fg:221]q[fg:221]u[fg:221]e[fg:221]u[fg:221]e[fg:221]d[fg:221] [fg:221]([fg:221]s[fg:221]h[fg:221]e[fg:221]l[fg:221]l[fg:221])[fg:221] [fg:221]·[fg:221] [fg:221]o[fg:221]p[fg:221]e[fg:221]n[fg:221]c[fg:221]o[fg:221]d[fg:221]e[fg:221]:[fg:221] [fg:221]w[fg:221]o[fg:221]r[fg:221]l[fg:221]d[fg:221] [fg:221]│[fg:153]
+    │[fg:153] [fg:255,bg:239]d[fg:255,bg:239]e[fg:255,bg:239]l[fg:255,bg:239]i[fg:255,bg:239]v[fg:255,bg:239]e[fg:255,bg:239]r[fg:255,bg:239]e[fg:255,bg:239]d[fg:255,bg:239] [fg:255,bg:239]·[fg:255,bg:239] [fg:255,bg:239]c[fg:255,bg:239]o[fg:255,bg:239]d[fg:255,bg:239]e[fg:255,bg:239]x[fg:255,bg:239]:[fg:255,bg:239] [fg:255,bg:239]h[fg:255,bg:239]e[fg:255,bg:239]l[fg:255,bg:239]l[fg:255,bg:239]o[fg:255,bg:239] [fg:255,bg:239] [fg:255,bg:239] [fg:255,bg:239] [fg:255,bg:239] [fg:255,bg:239] [fg:255,bg:239] [fg:255,bg:239] [fg:255,bg:239] [fg:255,bg:239]│[fg:153]
+    ╰[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]╯[fg:153]
+    ");
+}

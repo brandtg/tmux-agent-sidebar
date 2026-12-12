@@ -283,6 +283,17 @@ fn trim_locked(path: &Path, kept: &[&str]) {
     }
 }
 
+/// Transition one message's `state` (and `hold`) by id, rewriting the
+/// file in place under the pane's msg lock. No-op with a debug trace
+/// when the id is gone — it was either drained by the courier between
+/// the append and this call, or trimmed away. Callers that already hold
+/// the lock (the executor's finalization) use [`rewrite_msg_locked`].
+pub(crate) fn rewrite_msg_in(dir: &Path, pane: &str, id: &str, state: MsgState, hold: &str) {
+    crate::paths::with_pane_lock("msg", pane, || {
+        rewrite_msg_locked(dir, pane, id, state, hold)
+    })
+}
+
 /// Lock-free inner half of the mailbox rewrite: the executor's
 /// finalization rewrites and reads under one held lock (a nested
 /// `with_pane_lock` on the same scope would self-conflict — flock is

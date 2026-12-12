@@ -23,6 +23,7 @@ mod todo;
 pub use chyron::{
     CHYRON_END_HOLD_FRAMES, CHYRON_FADE_FRAMES, CHYRON_FLASH_FRAMES, CHYRON_FRAME,
     CHYRON_HOLD_FRAMES, CHYRON_LINGER_FRAMES, ChyronEvent, ChyronKind, ChyronPhase, ChyronState,
+    chyron_label,
 };
 pub use filter::RepoFilter;
 pub use focus::{Focus, FocusState};

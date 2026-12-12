@@ -218,6 +218,18 @@ pub enum PopupState {
         working: Option<&'static str>,
         area: Option<ratatui::layout::Rect>,
     },
+    /// Inter-agent inbox for one pane, opened with `i` under Panes
+    /// focus. `pane` pins whose mailbox renders; the renderer reads the
+    /// mailbox file fresh each frame (a small runtime-dir file, cheap
+    /// even at 6-7 ticks/s) so deliveries that land while the popup is
+    /// open show up without refresh plumbing. `selected` / `scroll`
+    /// navigate the rows; the renderer writes back `area` for clicks.
+    Mailbox {
+        pane: String,
+        selected: usize,
+        scroll: usize,
+        area: Option<ratatui::layout::Rect>,
+    },
 }
 
 /// Result of a popup-driven worktree operation, produced on a
@@ -1255,6 +1267,145 @@ impl AppState {
             // 2026-11-25 M-state-1 / L-inp-3).
             self.popup_op_active = None;
         }
+    }
+
+    // ─── Mailbox (inbox) popup ───────────────────────────────────────────
+
+    pub fn is_mailbox_popup_open(&self) -> bool {
+        matches!(self.popup, PopupState::Mailbox { .. })
+    }
+
+    pub fn mailbox_popup_pane(&self) -> Option<&str> {
+        match &self.popup {
+            PopupState::Mailbox { pane, .. } => Some(pane),
+            _ => None,
+        }
+    }
+
+    pub fn mailbox_popup_selected(&self) -> usize {
+        match &self.popup {
+            PopupState::Mailbox { selected, .. } => *selected,
+            _ => 0,
+        }
+    }
+
+    pub fn set_mailbox_popup_selected(&mut self, n: usize) {
+        if let PopupState::Mailbox { selected, .. } = &mut self.popup {
+            *selected = n;
+        }
+    }
+
+    pub fn mailbox_popup_scroll(&self) -> usize {
+        match &self.popup {
+            PopupState::Mailbox { scroll, .. } => *scroll,
+            _ => 0,
+        }
+    }
+
+    pub fn set_mailbox_popup_scroll(&mut self, n: usize) {
+        if let PopupState::Mailbox { scroll, .. } = &mut self.popup {
+            *scroll = n;
+        }
+    }
+
+    pub fn mailbox_popup_area(&self) -> Option<ratatui::layout::Rect> {
+        match &self.popup {
+            PopupState::Mailbox { area, .. } => *area,
+            _ => None,
+        }
+    }
+
+    pub fn set_mailbox_popup_area(&mut self, area: Option<ratatui::layout::Rect>) {
+        if let PopupState::Mailbox { area: slot, .. } = &mut self.popup {
+            *slot = area;
+        }
+    }
+
+    /// Open the inbox for `pane_id`. Dismisses a live `/` input line
+    /// first — same claim-the-keyboard rule as every other popup
+    /// (audit 2026-11-25 M-inp-2).
+    pub fn open_mailbox_popup(&mut self, pane_id: String) {
+        self.finish_search();
+        self.popup = PopupState::Mailbox {
+            pane: pane_id,
+            selected: 0,
+            scroll: 0,
+            area: None,
+        };
+    }
+
+    pub fn close_mailbox_popup(&mut self) {
+        if matches!(self.popup, PopupState::Mailbox { .. }) {
+            self.popup = PopupState::None;
+        }
+    }
+
+    /// The messages the open inbox renders, newest first. Read fresh
+    /// every call — the popup is the live view of the mailbox file, so
+    /// deliveries that land while it is open appear without any refresh
+    /// plumbing. `None` when no mailbox popup is open. `pub(crate)`:
+    /// `MsgLine` is crate-private, so a `pub` getter would leak it
+    /// across the crate boundary.
+    pub(crate) fn mailbox_popup_messages(&self) -> Option<Vec<crate::msg::MsgLine>> {
+        let pane = self.mailbox_popup_pane()?.to_string();
+        Some(
+            crate::msg::read_mailbox_in(&crate::paths::runtime_dir(), &pane)
+                .into_iter()
+                .rev()
+                .collect(),
+        )
+    }
+
+    /// Move the inbox selection down/up, clamped to the row count. The
+    /// renderer's scroll clamp keeps the selection visible; navigation
+    /// only moves `selected`.
+    pub fn mailbox_popup_nav(&mut self, delta: isize) {
+        let count = self.mailbox_popup_messages().map(|m| m.len()).unwrap_or(0);
+        if count == 0 {
+            return;
+        }
+        let selected = self.mailbox_popup_selected();
+        let next = (selected as isize + delta).clamp(0, count as isize - 1);
+        self.set_mailbox_popup_selected(next as usize);
+    }
+
+    /// Enter on the inbox: jump to the selected message's sender pane
+    /// (the conversation partner) and close. A missing sender pane (its
+    /// pane id points nowhere) closes without jumping.
+    pub fn confirm_mailbox_popup(&mut self) {
+        let Some(messages) = self.mailbox_popup_messages() else {
+            return;
+        };
+        let selected = self.mailbox_popup_selected();
+        let Some(msg) = messages.get(selected) else {
+            return;
+        };
+        let from_pane = msg.from_pane.clone();
+        self.close_mailbox_popup();
+        if !from_pane.is_empty() {
+            crate::tmux::select_pane(&from_pane);
+        }
+    }
+
+    /// `d` on the inbox: stamp the selected message `seen`. A rewrite
+    /// failure is silent beyond the debug trace — the stamp is a
+    /// courtesy, not state the courier depends on.
+    pub fn mark_mailbox_message_seen(&mut self) {
+        let Some(messages) = self.mailbox_popup_messages() else {
+            return;
+        };
+        let selected = self.mailbox_popup_selected();
+        let Some(msg) = messages.get(selected) else {
+            return;
+        };
+        let pane = self.mailbox_popup_pane().unwrap_or_default().to_string();
+        crate::msg::rewrite_msg_in(
+            &crate::paths::runtime_dir(),
+            &pane,
+            &msg.id,
+            crate::msg::MsgState::Seen,
+            "",
+        );
     }
 
     /// Open the remove confirmation popup for the currently selected pane,

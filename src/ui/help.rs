@@ -33,6 +33,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("x", "Remove spawn pane"),
             ("f", "Flag / unflag agent"),
             ("r", "Open repo menu"),
+            ("i", "Inbox (agent messages)"),
             ("o", "Agent overview grid"),
         ],
     ),
@@ -261,7 +262,7 @@ mod tests {
         state.toggle_help_popup();
         let output = render_help_text(&mut state, 44, 57);
         insta::assert_snapshot!(output, @"
-        ╭ shortcuts · tap to close ────────────────╮
+        ╭ shortcuts · tap to close · j/k scrolls ──╮
         │ list                                     │
         │ j / k / ↑ / ↓  Move selection            │
         │ g / G          Jump to top / bottom      │
@@ -277,6 +278,7 @@ mod tests {
         │ x              Remove spawn pane         │
         │ f              Flag / unflag agent       │
         │ r              Open repo menu            │
+        │ i              Inbox (agent messages)    │
         │ o              Agent overview grid       │
         │                                          │
         │ project todos                            │
@@ -316,7 +318,6 @@ mod tests {
         │ c  Toggle compact view                   │
         │ w  List non-agent panes                  │
         │ ?  Toggle this help                      │
-        │ q  Quit                                  │
         ╰──────────────────────────────────────────╯
         ");
     }

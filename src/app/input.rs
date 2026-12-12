@@ -143,6 +143,22 @@ pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
         }
         return true;
     }
+    if state.is_mailbox_popup_open() {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('i') => state.close_mailbox_popup(),
+            KeyCode::Char('j') | KeyCode::Down => state.mailbox_popup_nav(1),
+            KeyCode::Char('n') if ctrl => state.mailbox_popup_nav(1),
+            KeyCode::Char('k') | KeyCode::Up => state.mailbox_popup_nav(-1),
+            KeyCode::Char('p') if ctrl => state.mailbox_popup_nav(-1),
+            // `d` stamps the selected message seen (the read receipt the
+            // recipient grants by hand).
+            KeyCode::Char('d') => state.mark_mailbox_message_seen(),
+            KeyCode::Enter => state.confirm_mailbox_popup(),
+            _ => return false,
+        }
+        return true;
+    }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
     // Undo: a plain `u` (Google's ⌘Z, terminal-flavored) pops the newest
@@ -319,6 +335,17 @@ pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
         KeyCode::Char('r') => {
             if state.focus_state.focus == Focus::Panes {
                 state.toggle_repo_popup();
+            }
+        }
+        // Inter-agent inbox for the selected pane. Same noun-popup shape
+        // as `o` (overview grid): `i` is free under Panes focus and the
+        // mnemonic is exact (docs/hotkey-mnemonics.md).
+        KeyCode::Char('i') => {
+            if state.focus_state.focus == Focus::Panes {
+                match state.selected_pane() {
+                    Some(pane) => state.open_mailbox_popup(pane.pane_id.clone()),
+                    None => state.set_flash_error("inbox: no pane selected"),
+                }
             }
         }
         KeyCode::Char('n') => {

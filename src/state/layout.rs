@@ -151,6 +151,12 @@ pub struct FrameLayout {
     /// while it overlays the toolbar). Defaults to 0 for callers that
     /// have not rendered a frame yet.
     pub toolbar_row: u16,
+    /// Screen row of the selected agents-list row, rewritten every frame
+    /// by the click-target pass. Popovers opened from a row (the inbox,
+    /// `i`) anchor here instead of centering — a centered dialog reads
+    /// as an unrelated modal (UI conventions). `None` before the first
+    /// render or when the selection is scrolled out of view.
+    pub selected_row_screen_y: Option<u16>,
     /// Width the chyron banner may occupy as of the last render: the
     /// header row minus the overview button's and the menu button's
     /// columns. The chyron's ticker math (display window, scroll
@@ -798,6 +804,39 @@ impl AppState {
         // click drops it and acts normally.
         if self.todos.list_mode {
             self.todos.list_mode = false;
+        }
+        if self.is_mailbox_popup_open() {
+            if let Some(area) = self.mailbox_popup_area()
+                && point_in_rect(row, col, area)
+            {
+                // Rows below the header are message rows; a click
+                // selects and jumps — the same select-and-confirm
+                // mapping the todo picker uses. When the list overflows,
+                // the renderer reserves the last row for the scroll
+                // indicator and that row is not a message.
+                if row > area.y {
+                    let count = self.mailbox_popup_messages().map(|m| m.len()).unwrap_or(0);
+                    let inner_row = (row - area.y - 1) as usize;
+                    // Inner row 0 is the header; message rows start at 1.
+                    let visible_rows = (area.height as usize).saturating_sub(3);
+                    let overflowing = count > visible_rows;
+                    let list_rows = if overflowing && visible_rows > 1 {
+                        visible_rows - 1
+                    } else {
+                        visible_rows
+                    };
+                    if inner_row >= 1 && inner_row - 1 < list_rows {
+                        let absolute = self.mailbox_popup_scroll() + (inner_row - 1);
+                        if absolute < count {
+                            self.set_mailbox_popup_selected(absolute);
+                            self.confirm_mailbox_popup();
+                        }
+                    }
+                }
+                return;
+            }
+            self.close_mailbox_popup();
+            return;
         }
         if self.is_repo_popup_open() {
             if let Some(area) = self.repo_popup_area()

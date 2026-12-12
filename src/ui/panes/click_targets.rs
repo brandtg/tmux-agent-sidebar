@@ -104,6 +104,21 @@ pub(super) fn materialize(
             })
         })
         .collect();
+
+    // Screen row of the selection, for popovers that open "next to the
+    // control" (the inbox popup anchors to the row that triggered it).
+    // `line_to_row` maps every rendered line to its row index; the
+    // first line whose row is the selection is the row's top.
+    state.layout.selected_row_screen_y = state
+        .layout
+        .line_to_row
+        .iter()
+        .position(|mapped| *mapped == Some(state.global.selected_pane_row))
+        .filter(|_| state.global.selected_pane_row < state.layout.pane_row_targets.len())
+        .and_then(|line_idx| {
+            let screen_row = (line_idx as u32).checked_sub(scroll_offset as u32)?;
+            (screen_row < list_area.height as u32).then_some(list_area.y + screen_row as u16)
+        });
 }
 
 #[cfg(test)]

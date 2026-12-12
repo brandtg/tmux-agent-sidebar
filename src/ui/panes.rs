@@ -1072,6 +1072,182 @@ pub(super) fn render_todo_move_popup(frame: &mut Frame, state: &mut AppState, ar
     }
 }
 
+/// Inter-agent inbox for one pane (`i` under Panes focus). The mailbox
+/// file is read fresh every frame — a delivery that lands while the
+/// popup is open appears on the next tick without any refresh plumbing.
+/// Rows follow the `msg list` shape (state, sender, first body line)
+/// with the state carrying the color; `Enter` jumps to the sender,
+/// `d` stamps the selected message seen, `Esc` closes.
+pub(super) fn render_mailbox_popup(frame: &mut Frame, state: &mut AppState, area: Rect) {
+    let theme = state.theme.clone();
+    let Some(pane) = state.mailbox_popup_pane().map(str::to_string) else {
+        return;
+    };
+    let messages = state.mailbox_popup_messages().unwrap_or_default();
+
+    // Row text is computed before the geometry so the width fits the
+    // widest row (capped to the sidebar). The pane label in the header
+    // resolves like the rows do: session title, else agent label.
+    let pane_label = state
+        .pane_by_id(&pane)
+        .map(crate::state::chyron_label)
+        .unwrap_or_else(|| pane.clone());
+    let header = format!("inbox — {pane_label}");
+    let rows: Vec<(String, ratatui::style::Color)> = messages
+        .iter()
+        .map(|m| {
+            let hold = if m.hold.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", m.hold)
+            };
+            let first_line = m.body.lines().next().unwrap_or("");
+            let text = format!(
+                "{}{} · {}: {}",
+                m.state.as_str(),
+                hold,
+                m.from_agent,
+                first_line
+            );
+            let color = match m.state {
+                crate::msg::MsgState::Queued => theme.status_waiting,
+                crate::msg::MsgState::Staged => theme.status_error,
+                crate::msg::MsgState::Delivered => theme.text_active,
+                crate::msg::MsgState::Seen | crate::msg::MsgState::Replied => theme.text_muted,
+                crate::msg::MsgState::Refused => theme.text_inactive,
+            };
+            (text, color)
+        })
+        .collect();
+
+    let widest = rows
+        .iter()
+        .map(|(text, _)| display_width(text))
+        .chain(std::iter::once(display_width(&header)))
+        .max()
+        .unwrap_or(3);
+    // Width: padding(1 + 1) + widest + borders(2), clamped to the
+    // sidebar (same clamp order as the repo popup — `.min` last).
+    let popup_width = (widest + 4).max(14).min(area.width as usize) as u16;
+    // Height: header + one row per message (or the empty-mailbox line)
+    // + borders(2), clamped.
+    let content_rows = rows.len().max(1) + 1;
+    let popup_height = ((content_rows as u16) + 2).max(3).min(area.height);
+    if popup_height < 3 || popup_width < 2 {
+        // Cannot fit: close rather than eat every key (audit
+        // 2026-11-19 B4's rule).
+        state.close_mailbox_popup();
+        return;
+    }
+    let popup_rect = match state.layout.selected_row_screen_y {
+        // Popovers open next to the control that opened them (UI
+        // conventions): the trigger is the selected row, so the inbox
+        // drops below it — and shifts up when the row sits near the
+        // sidebar's bottom edge, like every anchored popover here.
+        Some(anchor_y) => anchor_below(area, anchor_y, popup_width, popup_height),
+        // No frame yet (or the selection is scrolled away): fall back
+        // to below the header row, the repo menu's anchor.
+        None => anchor_below(area, area.y, popup_width, popup_height),
+    };
+    state.set_mailbox_popup_area(Some(popup_rect));
+
+    frame.render_widget(Clear, popup_rect);
+    paint_background(frame, &theme, popup_rect);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.accent));
+    let inner = block.inner(popup_rect);
+    frame.render_widget(block, popup_rect);
+
+    let inner_width = inner.width as usize;
+    let header_rect = Rect::new(inner.x, inner.y, inner.width, 1);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!(
+                " {}",
+                truncate_to_width(&header, inner_width.saturating_sub(1))
+            ),
+            Style::default().fg(theme.accent),
+        ))),
+        header_rect,
+    );
+
+    if rows.is_empty() {
+        let empty_rect = Rect::new(inner.x, inner.y + 1, inner.width, 1);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " no messages",
+                Style::default().fg(theme.text_muted),
+            ))),
+            empty_rect,
+        );
+        return;
+    }
+
+    // The renderer owns the scroll: clamp and keep the selection inside
+    // the window (the repo/todo picker contract; B-19's underflow guard).
+    let visible_rows = (inner.height as usize).saturating_sub(1);
+    let list_rows = if rows.len() > visible_rows && visible_rows > 1 {
+        visible_rows - 1
+    } else {
+        visible_rows
+    };
+    let selected = state.mailbox_popup_selected().min(rows.len() - 1);
+    state.set_mailbox_popup_selected(selected);
+    let max_scroll = rows.len().saturating_sub(list_rows);
+    let mut scroll = state.mailbox_popup_scroll().min(max_scroll);
+    if selected < scroll {
+        scroll = selected;
+    } else if list_rows > 0 && selected >= scroll + list_rows {
+        scroll = selected + 1 - list_rows;
+    }
+    state.set_mailbox_popup_scroll(scroll);
+    for (i, (text, color)) in rows.iter().enumerate().skip(scroll).take(list_rows) {
+        let is_highlighted = i == selected;
+        let truncated = truncate_to_width(text, inner_width.saturating_sub(1));
+        let body = format!(" {}", truncated);
+        let padding = " ".repeat(inner_width.saturating_sub(display_width(&body)));
+        let style = if is_highlighted {
+            Style::default().fg(*color).bg(theme.selection_bg)
+        } else {
+            Style::default().fg(*color)
+        };
+        let line_rect = Rect::new(inner.x, inner.y + 1 + (i - scroll) as u16, inner.width, 1);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!("{}{}", body, padding),
+                style,
+            ))),
+            line_rect,
+        );
+    }
+
+    // Scroll indicator in the row the list gave up (repo popup's
+    // convention; stands down on a one-row window — audit B-62).
+    let indicator_row_reserved = list_rows < visible_rows;
+    if list_rows > 0 && rows.len() > visible_rows && indicator_row_reserved {
+        let above = scroll;
+        let below = rows.len().saturating_sub(scroll + list_rows);
+        let indicator = match (above > 0, below > 0) {
+            (true, true) => format!(" ↑{above} · {below} more ↓"),
+            (true, false) => format!(" ↑{above}"),
+            (false, true) => format!(" {below} more ↓"),
+            (false, false) => String::new(),
+        };
+        let truncated = truncate_to_width(&indicator, inner_width.saturating_sub(1));
+        let line_rect = Rect::new(inner.x, inner.y + 1 + list_rows as u16, inner.width, 1);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncated,
+                Style::default().fg(theme.text_muted),
+            ))),
+            line_rect,
+        );
+    }
+}
+
 fn render_header_into(frame: &mut Frame, state: &mut AppState, area: Rect) {
     // The chyron overlays the toolbar while an event is alive; the
     // toolbar owns the row the rest of the time. Either way the row is

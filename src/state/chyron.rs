@@ -341,8 +341,10 @@ impl ChyronState {
 
 /// The title a pane renders with: its session name when one is
 /// resolved, the agent label otherwise — the same fallback the rows
-/// use (a row with no session title renders the agent label).
-fn chyron_label(pane: &crate::tmux::PaneInfo) -> String {
+/// use (a row with no session title renders the agent label). `pub`:
+/// re-exported by `state` (the module itself is private, so this stays
+/// crate-scoped).
+pub fn chyron_label(pane: &crate::tmux::PaneInfo) -> String {
     let name = pane.session_name.trim();
     if name.is_empty() {
         pane.agent.label().to_string()

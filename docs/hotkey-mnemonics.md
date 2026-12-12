@@ -157,6 +157,7 @@ misfire:
 | `Tab` | — | cycle lists | — | spawn modal: next field |
 | `u` | undo (any focus, no input open) | same | same | inputs type `u` |
 | `o` | overview grid popup | — | — | — |
+| `i` | inbox popup (agent messages) | — | — | — |
 
 ## Candidate schemes
 
@@ -262,6 +263,17 @@ What shipped:
 The collision inventory and convention tables above catalog the pre-cleanup
 state; the appendix below is the shipped set.
 
+## Addendum: the inbox popup (2026-12-12, inter-agent messaging)
+
+`i` under Panes focus opens the selected pane's message inbox. The plan for
+this feature flagged the letter budget and asked for a chord or a menu path
+instead of a fresh letter; the catalog says `i` is genuinely free under
+Panes focus, and the binding follows the `o` precedent exactly — a noun
+naming a popup it opens, no verb claimed, no collision in any column of the
+inventory. A chord would have cost two keystrokes for a surface meant to be
+glanced at often, and a menu row would bury it one popup deep. Documented
+here so the next feature does not re-litigate the letter.
+
 ## Appendix: full current catalog
 
 Bindings as shipped on this branch after the scheme-C cleanup (see the
@@ -301,6 +313,7 @@ there and are listed where they differ.
 | `x` | Remove spawn pane (confirm dialog) |
 | `f` | Flag / unflag agent |
 | `r` | Repo menu popup (filter + notices) |
+| `i` | Inbox popup (the selected pane's agent messages) |
 | `w` | Show / hide non-agent windows |
 | `o` | Agent overview grid popup (detached) |
 
@@ -364,6 +377,7 @@ click drops the mode, and `u` stays inert under it.
 | Surface | Keys |
 | --- | --- |
 | Repo menu | `j`/`k`/arrows or `Ctrl-n`/`Ctrl-p` navigate (the footer's Help entry included); `Enter` confirm; `Esc` close |
+| Inbox | `j`/`k`/arrows or `Ctrl-n`/`Ctrl-p` navigate; `Enter` jump to the message's sender; `d` mark seen; `i`/`Esc` close; a row click jumps |
 | Move-to-list picker | Same navigation; `Enter` moves; `Esc` cancels |
 | Spawn modal | Tab / Shift+Tab or ↑/↓ cycle fields; ←/→ cycle values; typing edits NAME; `Enter` confirm; `Esc` dismiss |
 | Remove confirm | `Enter`/`y` window + worktree; `c` window only; `n`/`Esc` cancel |
