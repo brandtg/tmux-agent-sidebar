@@ -21,8 +21,9 @@ pub(crate) const PROMPT_MAX_WAIT: std::time::Duration = std::time::Duration::fro
 /// once the agent's TUI has drawn its input line — the moment input
 /// init (tcsetattr, bracketed-paste enable) has run and bytes written
 /// into the pty survive. Agents not listed fall back to frame
-/// stability (two identical consecutive captures).
-const READY_GLYPHS: &[(&str, &str)] = &[("claude", "❯")];
+/// stability (two identical consecutive captures). hermes renders the
+/// same `❯` prompt as claude; agy's composer is a bare `>`.
+const READY_GLYPHS: &[(&str, &str)] = &[("claude", "❯"), ("hermes", "❯"), ("agy", ">")];
 
 pub(crate) fn ready_glyph(agent: &str) -> Option<&'static str> {
     READY_GLYPHS
@@ -31,11 +32,18 @@ pub(crate) fn ready_glyph(agent: &str) -> Option<&'static str> {
         .map(|(_, glyph)| *glyph)
 }
 
-/// Screen substrings that mean a first-run dialog is up and will eat
-/// whatever we type (the trust prompt's own list marks its selection
-/// with the same `❯` glyph the input line uses, so the refusal must be
-/// checked before the readiness glyph).
-const PROMPT_REFUSALS: &[&str] = &["one you trust"];
+/// Screen substrings that mean a dialog is up and will eat whatever
+/// we type (the trust prompt's own list marks its selection with the
+/// same `❯` glyph the input line uses, so the refusal must be checked
+/// before the readiness glyph). claude and agy both gate first runs on
+/// a folder-trust dialog; agy's permission prompts carry a
+/// "Requesting permission for:" header (verified against the agy
+/// binary's UI strings, see `app/workers.rs` PERMISSION_PROMPT_PATTERNS).
+const PROMPT_REFUSALS: &[&str] = &[
+    "one you trust",
+    "Do you trust the contents of this project?",
+    "Requesting permission for:",
+];
 
 /// Whether the captured pane content says a first-run dialog is up.
 pub(crate) fn prompt_refused(content: &str) -> bool {
@@ -66,6 +74,10 @@ mod tests {
         // The glyph must be the agent's own: unknown agents never take
         // the glyph fast path.
         assert!(!prompt_ready("codex", "❯ ", None));
+        // Spike-verified idle composers: hermes shares claude's glyph,
+        // agy uses a bare `>`.
+        assert!(prompt_ready("hermes", "❯ ", None));
+        assert!(prompt_ready("agy", "> ", None));
     }
 
     #[test]
@@ -87,5 +99,13 @@ mod tests {
         // with the same glyph the input line uses.
         let dialog = "❯ No, exit\nIs this a project you created or one you trust?";
         assert!(prompt_refused(dialog));
+        // agy's first-run trust dialog and permission-dialog header
+        // (spike capture / agy UI strings).
+        assert!(prompt_refused(
+            "Do you trust the contents of this project? > 1. Yes, proceed"
+        ));
+        assert!(prompt_refused(
+            "Requesting permission for:\n   touch permission-test.txt\nRun this command?"
+        ));
     }
 }
