@@ -29,16 +29,19 @@ pub use filter::RepoFilter;
 pub use focus::{Focus, FocusState};
 pub use global::{GlobalState, GroupBy, TodoScope};
 pub use layout::{
-    ConnectionClickTarget, FrameLayout, GroupHeaderTarget, GroupStart, OVERVIEW_BUTTON_WIDTH,
-    REPO_MENU_FOOTER_ROWS, RemoveConfirmTarget, RepoSpawnTarget, RowTarget, SpawnModalTarget,
-    SpawnRemoveTarget, TodoRowTarget, WindowHeaderTarget,
+    ClientDetachTarget, ConnectionClickTarget, FrameLayout, GroupHeaderTarget, GroupStart,
+    OVERVIEW_BUTTON_WIDTH, REPO_MENU_FOOTER_ROWS, RemoveConfirmTarget, RepoSpawnTarget, RowTarget,
+    SpawnModalTarget, SpawnRemoveTarget, TodoRowTarget, WindowHeaderTarget,
 };
 pub(crate) use notices::debug_forced_display;
 pub(crate) use notices::parse_enabled_agents;
 pub use notices::{ClaudePluginNotice, NoticesCopyTarget, NoticesMissingHookGroup, NoticesState};
 pub use pane_runtime::{PaneRuntimeMap, PaneRuntimeState, WindowFinished};
 pub(crate) use popup::HelpCachedLine;
-pub use popup::{PopupOpResult, PopupState, RemoveConfirmChoice, SpawnField, SpawnModalAction};
+pub use popup::{
+    DetachConfirmChoice, PopupOpResult, PopupState, RemoveConfirmChoice, SpawnField,
+    SpawnModalAction,
+};
 pub use project_todo::ProjectTodoState;
 #[cfg(test)]
 pub(crate) use refresh::{TaskProgressDecision, classify_task_progress};

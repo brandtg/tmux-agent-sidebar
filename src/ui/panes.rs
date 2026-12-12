@@ -16,8 +16,8 @@ use ratatui::{
 };
 
 use crate::state::{
-    AppState, Focus, PopupState, RemoveConfirmChoice, RemoveConfirmTarget, RepoFilter, SpawnField,
-    SpawnModalAction, SpawnModalTarget,
+    AppState, ClientDetachTarget, DetachConfirmChoice, Focus, PopupState, RemoveConfirmChoice,
+    RemoveConfirmTarget, RepoFilter, SpawnField, SpawnModalAction, SpawnModalTarget,
 };
 use crate::ui::paint_background;
 
@@ -661,6 +661,97 @@ pub(super) fn render_remove_confirm_popup(frame: &mut Frame, state: &mut AppStat
             warning_style,
         );
     }
+}
+
+/// The mobile-client detach confirmation the header's `⚠` warning click
+/// opens. The glyph alone does not say what a click would do, so the
+/// dialog asks first: the question names the pinned mobile clients, the
+/// option rows carry the y/n parity, and the trailing line spells out
+/// the reassurance that makes the action safe to confirm — a detached
+/// client's session keeps running. Amber throughout: the same advisory
+/// hue as the `⚠` glyph and the `ⓘ` badge.
+pub(super) fn render_client_detach_confirm_popup(
+    frame: &mut Frame,
+    state: &mut AppState,
+    area: Rect,
+) {
+    let ttys = match &state.popup {
+        PopupState::ClientDetachConfirm { ttys, .. } => ttys.clone(),
+        _ => return,
+    };
+    let theme = &state.theme;
+
+    let count = ttys.len();
+    let question = format!(
+        "Disconnect {count} mobile client{}?",
+        if count == 1 { "" } else { "s" }
+    );
+    // Question + two option rows + the reassurance line + borders.
+    let popup_height: u16 = 6;
+    let popup_rect = center_popup(area, area.width.min(32), popup_height);
+    state.popup.set_client_detach_confirm_area(Some(popup_rect));
+    frame.render_widget(Clear, popup_rect);
+    paint_background(frame, theme, popup_rect);
+    let title = truncate_to_width(
+        " other clients ",
+        popup_rect.width.saturating_sub(2) as usize,
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.status_waiting))
+        .title(Span::styled(
+            title,
+            Style::default().fg(theme.status_waiting),
+        ));
+    let inner = block.inner(popup_rect);
+    frame.render_widget(block, popup_rect);
+
+    let render_row = |frame: &mut Frame, y_offset: u16, text: &str, style: Style| {
+        if y_offset < inner.height {
+            let row = Rect::new(inner.x, inner.y + y_offset, inner.width, 1);
+            let truncated = truncate_to_width(text, row.width as usize);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(truncated, style))),
+                row,
+            );
+        }
+    };
+
+    // Same per-frame contract as the remove-confirm targets: rewritten
+    // every frame the dialog renders; stale entries after a close are
+    // unreachable (routing is gated on `is_client_detach_confirm_open`).
+    state.layout.client_detach_targets.clear();
+    let mut record_row = |y_offset: u16, choice: DetachConfirmChoice| {
+        if y_offset < inner.height {
+            state.layout.client_detach_targets.push(ClientDetachTarget {
+                rect: Rect::new(inner.x, inner.y + y_offset, inner.width, 1),
+                choice,
+            });
+        }
+    };
+
+    render_row(frame, 0, &question, Style::default().fg(theme.text_active));
+    render_row(
+        frame,
+        1,
+        "[y] detach",
+        Style::default().fg(theme.status_waiting),
+    );
+    record_row(1, DetachConfirmChoice::Detach);
+    render_row(
+        frame,
+        2,
+        "[n] cancel",
+        Style::default().fg(theme.text_muted),
+    );
+    record_row(2, DetachConfirmChoice::Cancel);
+    render_row(
+        frame,
+        3,
+        "Sessions keep running.",
+        Style::default().fg(theme.text_muted),
+    );
 }
 
 pub(super) fn render_repo_popup(frame: &mut Frame, state: &mut AppState, area: Rect) {

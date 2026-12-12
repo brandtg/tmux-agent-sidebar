@@ -9,7 +9,7 @@
 
 use crate::tmux;
 
-use super::AppState;
+use super::{AppState, PopupState};
 
 impl AppState {
     // ─── Listing ─────────────────────────────────────────────────────
@@ -44,8 +44,9 @@ impl AppState {
     /// The warning glyph's click column: the left column of the warning
     /// pair (glyph + trailing space), or `None` while the glyph does not
     /// show. The routing treats the whole pair as the hit zone — clicks
-    /// from this column up to (not including) the menu button detach.
-    /// Mirrors [`FrameLayout::menu_button_col`](super::FrameLayout::menu_button_col)
+    /// from this column up to (not including) the menu button open the
+    /// detach confirmation dialog. Mirrors
+    /// [`FrameLayout::menu_button_col`](super::FrameLayout::menu_button_col)
     /// — both are stamped per frame by the renderer.
     pub fn warning_button_col(&self) -> Option<u16> {
         if self.shows_client_warning() {
@@ -72,17 +73,78 @@ impl AppState {
             .map(|target| target.tty.clone())
     }
 
-    /// One-click detach of every mobile client — the header warning
-    /// glyph's action. Detaches each client by its tty, drops the
-    /// successful ones from the local listing so the warning clears on
-    /// the next frame rather than one snapshot later, and reports the
-    /// outcome in the flash banner.
+    /// Detach every mobile client — the Connections section's
+    /// detach-all-mobile row. Same contract as the confirm dialog's
+    /// confirm action, but asked of the live listing instead of a pin:
+    /// the section row is labeled and lives inside the menu the user
+    /// opened to manage clients, so it stays one click.
     pub fn detach_mobile_clients(&mut self) {
         let ttys: Vec<String> = self
             .mobile_clients()
             .iter()
             .map(|client| client.tty.clone())
             .collect();
+        self.detach_clients(ttys);
+    }
+
+    /// The header warning's click action: open the detach confirmation
+    /// dialog instead of detaching outright. The glyph alone does not
+    /// say what a click would do — a stray tap used to drop every
+    /// mobile client with no question asked. The dialog pins the mobile
+    /// clients the question is about; the detach itself only runs on
+    /// confirm (see [`Self::confirm_client_detach`]).
+    pub fn open_client_detach_confirm(&mut self) {
+        let ttys: Vec<String> = self
+            .mobile_clients()
+            .iter()
+            .map(|client| client.tty.clone())
+            .collect();
+        if ttys.is_empty() {
+            // Stale frame (the glyph is gone): nothing to ask about.
+            return;
+        }
+        // The dialog claims the keyboard; close a live `/` input line
+        // under it first (audit 2026-11-25 M-inp-2), same contract as
+        // the other modal openers.
+        self.finish_search();
+        self.popup = PopupState::ClientDetachConfirm { ttys, area: None };
+    }
+
+    pub fn is_client_detach_confirm_open(&self) -> bool {
+        matches!(self.popup, PopupState::ClientDetachConfirm { .. })
+    }
+
+    pub fn client_detach_confirm_popup_area(&self) -> Option<ratatui::layout::Rect> {
+        match &self.popup {
+            PopupState::ClientDetachConfirm { area, .. } => *area,
+            _ => None,
+        }
+    }
+
+    pub fn close_client_detach_confirm(&mut self) {
+        if self.is_client_detach_confirm_open() {
+            self.popup = PopupState::None;
+        }
+    }
+
+    /// The confirm dialog's confirm action: detach exactly the clients
+    /// the question was about, then close. The ttys were pinned when
+    /// the dialog opened — a client that joined or left while it sat
+    /// open never changes what the user confirmed.
+    pub fn confirm_client_detach(&mut self) {
+        let PopupState::ClientDetachConfirm { ttys, .. } = &self.popup else {
+            return;
+        };
+        let ttys = ttys.clone();
+        self.popup = PopupState::None;
+        self.detach_clients(ttys);
+    }
+
+    /// Detach the given clients by tty, drop the successful ones from
+    /// the local listing so the warning clears on the next frame rather
+    /// than one snapshot later, and report the outcome in the flash
+    /// banner.
+    fn detach_clients(&mut self, ttys: Vec<String>) {
         if ttys.is_empty() {
             // Stale frame (the glyph is gone): nothing to do.
             return;
@@ -205,6 +267,60 @@ mod tests {
         state.detach_mobile_clients();
         assert!(state.flash.is_none());
         assert_eq!(state.clients.len(), 1);
+    }
+
+    #[test]
+    fn the_warning_click_opens_a_confirm_pinned_to_the_mobile_clients() {
+        let mut state = state_with_clients(&[("/dev/pts/1", 318), ("/dev/pts/2", 60)]);
+        state.open_client_detach_confirm();
+        match &state.popup {
+            PopupState::ClientDetachConfirm { ttys, .. } => {
+                // Only the mobile clients are pinned — the wide one is
+                // not what the warning is about.
+                assert_eq!(ttys, &vec!["/dev/pts/2".to_string()]);
+            }
+            _ => panic!("expected the detach confirm dialog"),
+        }
+        // Nothing detaches until confirmed.
+        assert!(state.flash.is_none());
+        assert_eq!(state.clients.len(), 2);
+    }
+
+    #[test]
+    fn opening_the_confirm_without_mobile_clients_is_a_no_op() {
+        // Stale frame (the glyph is gone): no dialog, nothing asked.
+        let mut state = state_with_clients(&[("/dev/pts/1", 318)]);
+        state.open_client_detach_confirm();
+        assert!(!state.is_client_detach_confirm_open());
+    }
+
+    #[test]
+    fn confirming_detaches_the_pinned_clients_and_closes() {
+        // Under `cargo test` the tmux IPC gate is closed, so every
+        // detach fails — the error path is what a unit test can pin.
+        let _fail = test_fail_tmux::install();
+        let mut state = state_with_clients(&[("/dev/pts/1", 60)]);
+        state.open_client_detach_confirm();
+        state.confirm_client_detach();
+        assert!(!state.is_client_detach_confirm_open());
+        let flash = state.flash.as_ref().expect("error flash");
+        assert!(flash.text.starts_with("Failed to detach mobile clients"));
+        // A failed detach keeps the client listed: the next snapshot is
+        // the truth, not the failed call.
+        assert_eq!(state.clients.len(), 1);
+    }
+
+    #[test]
+    fn confirming_detaches_exactly_the_pinned_clients() {
+        // The ttys were pinned at open: a client that left (or joined)
+        // while the dialog sat open never changes what gets detached.
+        let _fail = test_fail_tmux::install();
+        let mut state = state_with_clients(&[("/dev/pts/1", 60)]);
+        state.open_client_detach_confirm();
+        state.clients.clear();
+        state.confirm_client_detach();
+        assert!(!state.is_client_detach_confirm_open());
+        assert!(state.flash.is_some(), "the pinned detach still ran");
     }
 
     #[test]

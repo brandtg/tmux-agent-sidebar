@@ -161,16 +161,28 @@ popup layout uses) are tagged `mobile`.
 
 While a mobile client is attached, the sidebar header shows a `⚠` warning
 next to the menu button (desktop sidebars only — a popup sidebar is itself
-the mobile client). One click on the warning detaches every mobile client;
-inside the popup, `[detach mobile]` does the same, and each row's
-`[detach]` button detaches just that client. Detached clients disappear
-from the listing on the next refresh.
+the mobile client). Clicking the warning opens a confirmation dialog —
+"Disconnect N mobile clients?" — and nothing detaches until you confirm, so
+a stray tap can't drop a client. Inside the popup, `[detach mobile]` detaches
+every mobile client at once, and each row's `[detach]` button detaches just
+that client. Detached clients disappear from the listing on the next refresh.
 
 | Click target        | Action                          |
 | ------------------- | ------------------------------- |
-| Header `⚠`          | Detach every mobile client      |
+| Header `⚠`          | Open the detach confirmation    |
 | `[detach mobile]`   | Detach every mobile client      |
 | Row `[detach]`      | Detach that one client          |
+
+## Detach confirmation dialog
+
+Opened by clicking the header's `⚠`. Names the mobile clients the warning
+pinned and asks before acting; the detach only runs on confirm. A detached
+client's tmux session keeps running.
+
+| Key             | Action                  |
+| --------------- | ----------------------- |
+| `y` / `Enter`   | Detach every mobile client |
+| `n` / `Esc`     | Cancel                  |
 
 ## Help popup
 

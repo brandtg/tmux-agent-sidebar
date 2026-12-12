@@ -99,8 +99,8 @@ fn snapshot_secondary_header_without_notices() {
 
 // The header warning while a mobile (phone-width) client is attached:
 // `⚠` sits left of the menu button, which keeps its column and its
-// action. One click on the glyph detaches every mobile client
-// (src/state/clients.rs).
+// action. One click on the glyph opens the detach confirmation dialog
+// (src/state/clients.rs) — the detach itself only runs on confirm.
 #[test]
 fn snapshot_header_shows_client_warning_when_mobile_attached() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);

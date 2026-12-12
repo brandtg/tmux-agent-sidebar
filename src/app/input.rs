@@ -117,6 +117,17 @@ pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
         }
         return true;
     }
+    if state.is_client_detach_confirm_open() {
+        // Same y/n/Esc parity as the remove-confirm dialog: the warning
+        // glyph's click opens this dialog, and the detach only runs on
+        // confirm.
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('n') => state.close_client_detach_confirm(),
+            KeyCode::Enter | KeyCode::Char('y') => state.confirm_client_detach(),
+            _ => return false,
+        }
+        return true;
+    }
     if state.is_repo_popup_open() {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
@@ -1690,6 +1701,34 @@ mod tests {
         };
         handle_key_event(key(KeyCode::Esc), &mut state);
         assert!(!state.is_remove_confirm_open());
+    }
+
+    #[test]
+    fn the_detach_confirm_dialog_answers_to_y_n_and_esc() {
+        let confirm_open = || PopupState::ClientDetachConfirm {
+            ttys: vec!["/dev/pts/35".into()],
+            area: None,
+        };
+
+        // `y` confirms: under `cargo test` the tmux IPC gate is closed,
+        // so the detach fails and flashes — the dialog still closes.
+        let mut state = state_with_three_panes();
+        state.popup = confirm_open();
+        handle_key_event(key(KeyCode::Char('y')), &mut state);
+        assert!(!state.is_client_detach_confirm_open());
+        assert!(state.flash.is_some(), "the confirm ran");
+
+        // `n` cancels, and so does Esc.
+        let mut state = state_with_three_panes();
+        state.popup = confirm_open();
+        handle_key_event(key(KeyCode::Char('n')), &mut state);
+        assert!(!state.is_client_detach_confirm_open());
+        assert!(state.flash.is_none(), "cancel detaches nothing");
+
+        let mut state = state_with_three_panes();
+        state.popup = confirm_open();
+        handle_key_event(key(KeyCode::Esc), &mut state);
+        assert!(!state.is_client_detach_confirm_open());
     }
 
     #[test]

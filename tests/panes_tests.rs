@@ -1115,6 +1115,32 @@ fn snapshot_remove_confirm_worktree_spawn_keeps_three_options() {
     ");
 }
 
+// ─── Mobile-client detach confirm snapshots ──────────────────────────
+
+#[test]
+fn snapshot_detach_confirm_dialog_asks_before_detaching() {
+    // The header's `⚠` warning click opens this dialog instead of
+    // detaching outright: the question names the pinned clients, the
+    // option rows carry the y/n parity, and the trailing line spells
+    // out the reassurance — a detached client's session keeps running.
+    let mut state = make_state(vec![]);
+    state.popup = tmux_agent_sidebar::state::PopupState::ClientDetachConfirm {
+        ttys: vec!["/dev/pts/35".into()],
+        area: None,
+    };
+    state.focus_state.sidebar_focused = false;
+
+    insta::assert_snapshot!(render_to_string(&mut state, 40, 25), @"
+    ☰                                    ⓘ ▾
+        ╭ other clients ───────────────╮
+        │Disconnect 1 mobile client?   │
+        │[y] detach                    │
+        │[n] cancel                    │
+        │Sessions keep running.        │
+        ╰──────────────────────────────╯
+    ");
+}
+
 #[test]
 fn snapshot_manual_and_project_todos_stack_with_divider() {
     // The whole point of the feature: the managed list on top, the

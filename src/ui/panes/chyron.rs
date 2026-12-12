@@ -161,8 +161,9 @@ pub(super) fn menu_button_spans<'a>(state: &AppState) -> Vec<Span<'a>> {
 /// trailing space (the same glyph+space convention the `☰` overview
 /// button follows), shown left of the merged menu button while a mobile
 /// (phone-width) client is attached (see [`AppState::shows_client_warning`]).
-/// One click anywhere on the pair detaches every mobile client. Same
-/// advisory amber as the `ⓘ` badge.
+/// One click anywhere on the pair opens the detach confirmation dialog —
+/// the detach itself only runs on confirm. Same advisory amber as the
+/// `ⓘ` badge.
 pub(super) fn client_warning_spans<'a>(state: &AppState) -> Vec<Span<'a>> {
     if state.shows_client_warning() {
         vec![Span::styled(
