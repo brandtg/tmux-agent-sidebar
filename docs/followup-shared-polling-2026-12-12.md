@@ -1,0 +1,42 @@
+# Follow-up Note: Per-Instance Redundant Polling — Sharing Candidates
+
+**Date:** 2026-12-12
+**Context:** the CIFS freeze fix landed on `fix/cifs-git-probe-freeze` (`6b893c2`): non-repo paths no longer get the `git status`/`rev-list` probe storm, no-git-info paths re-probe on a 60s negative TTL, a resolve that hits the git subprocess deadline backs its path off for 30s, and the render thread stopped touching the pane cwd every tick (chdir skip, throttled checklist discovery, cached-path `.git` walk skip).
+**Status:** note only — no action requested. Revisit on the triggers below.
+
+---
+
+## Observation
+
+Every sidebar instance independently polls the whole server's pane set, even though all instances see the same pane set (`list-panes -a`):
+
+- **git-info resolver worker** (`git_info_poll_loop`, `src/app/workers.rs`): per distinct pane cwd, a `rev-parse` per TTL (plus `status`/`rev-list` for real repos). Anchors come from `grouping_anchors` (`src/app.rs`): every pane of every session, not just the instance's own window.
+- **port-scan worker** (`port_scan_loop`): full-system `ps` plus per-pane `lsof`, every 10s, per instance.
+- **session-name worker** (`session_poll_loop`): SQLite probes over `~/.claude`, `~/.hermes`, `~/.gemini`, and the OpenCode db, every 10s, per instance.
+- **version check**: a GitHub fetch at startup, per instance.
+
+The redundancy multiplies by instance count: on a machine with 10 sidebars and ~5-8 distinct pane paths, each path is probed ~10x per TTL cycle machine-wide. The git probes were the visible symptom of this pattern (git is the expensive spawn on a slow mount), not a special case — the same per-instance duplication applies to `ps`/`lsof`, the SQLite scans, and the version fetch.
+
+## Why the design is this way (not an oversight)
+
+- Each sidebar renders the whole server, and repo grouping / worktree splitting needs the repo root of every pane: `grouping_anchors` feeds the resolver from `repo_groups` + `other_windows`, both built from the full `list-panes -a` parse. A per-window probe set would render every other window's rows grouped by raw cwd basename with no branch/dirty labels.
+- Instances are standalone processes with no leader election or shared derived-data store. tmux options are the coordination bus, but they carry user settings (`@sidebar_*` globals: filters, folds, cursor) and hook-driven per-pane state (`@pane_*`) — derived data like `git_info_cache` is deliberately local and never persisted.
+- The duplication is uniform: every instance runs the same worker set. Deduplicating it is a change to instance topology, not to one worker.
+
+## Why not fix it now
+
+- On healthy local disks the probes cost single-digit ms each — redundant but cheap, and each worker is already coalesced (one request in flight per worker, TTL-gated).
+- The pathological corner — a path that can never succeed, probed every 10s forever by every instance, plus render-thread blocking on the same mount (the 2026-12-12 freeze) — is fixed at the source by `6b893c2`. What remains is bounded, graceful redundancy.
+- Prior-art caution: `docs/analysis-open-weights-failure-modes-2026-11-28.md` documents how bolted-on coordination machinery (elections, sidecar state machines) creates secondary race windows and fix-PR sagas. Its guidance — question ownership and simplify before adding machinery — argues against sharing until the cost is real.
+
+## Candidate designs, if the triggers below fire
+
+1. **Leader-probed, tmux as the bus.** One elected instance probes and publishes per-pane git info into pane options (a `@pane_git_*` family, or one global blob); every instance reads it through the existing `list-panes` parse. Open questions before this is more than a sketch: leader election and failover (which instance leads; what happens when the leader closes or its pane is killed), write coalescing (every option write is a server round-trip — the hook path batches for a reason), staleness/invalidation when a pane moves or a repo changes, and the option-surface size.
+2. **Standalone polling daemon.** Cleanest deduplication (one poller for the whole machine), but it introduces a lifecycle question the codebase has deliberately avoided so far: the sidebar's lifecycle is owned by the tmux entry script (toggle opens/closes panes), and a daemon needs its own start/stop/crash story.
+3. **Do nothing.** The current per-instance polling is bounded and degrades gracefully; `6b893c2` removed the failure mode that made the duplication dangerous.
+
+## Revisit triggers
+
+- The redundant load becomes measurable: substantially more sidebars per machine, heavier per-path probes, or slow local disks.
+- A freeze/stall of the same family reappears despite `6b893c2` (re-check the negative TTL and backoff behavior first — the fix's knobs are `GIT_INFO_NEGATIVE_TTL` and `GIT_INFO_TIMEOUT_BACKOFF` in `src/app/workers.rs`).
+- The per-pane probe surface grows beyond today's set (git info, ps/lsof, SQLite titles).
