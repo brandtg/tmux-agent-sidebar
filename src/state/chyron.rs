@@ -351,6 +351,27 @@ fn chyron_label(pane: &crate::tmux::PaneInfo) -> String {
     }
 }
 
+/// Banner text for a msg flash: "msg from <sender> (<recipient title>)".
+/// The sender is the `from_agent` of the mailbox line the delivery
+/// wrote; a missing line (trimmed, or the read failed) falls back to the
+/// recipient's own agent label rather than showing nothing. One small
+/// runtime-dir read per flash — flashes fire once per delivery.
+fn msg_flash_label(
+    dir: &std::path::Path,
+    pane_id: &str,
+    msg_last: &str,
+    recipient: &str,
+    agent_fallback: &str,
+) -> String {
+    let sender = crate::msg::read_mailbox_in(dir, pane_id)
+        .into_iter()
+        .rev()
+        .find(|m| m.id == msg_last)
+        .map(|m| m.from_agent)
+        .unwrap_or_else(|| agent_fallback.to_string());
+    format!("msg from {sender} ({recipient})")
+}
+
 impl AppState {
     /// Diff the previous snapshot's agent panes against the fresh one
     /// and record the winning transition as the chyron event. Called
@@ -364,7 +385,7 @@ impl AppState {
     /// order wins, which is the stable choice.
     pub(crate) fn observe_chyron_transitions(
         &mut self,
-        old: &std::collections::HashMap<String, (PaneStatus, PaneAttention, String)>,
+        old: &std::collections::HashMap<String, (PaneStatus, PaneAttention, String, String)>,
         sessions: &[crate::tmux::SessionInfo],
     ) {
         let mut candidate: Option<ChyronEvent> = None;
@@ -373,7 +394,8 @@ impl AppState {
             .flat_map(|session| session.windows.iter())
             .flat_map(|window| window.panes.iter())
         {
-            let Some((old_status, old_attention, old_label)) = old.get(&pane.pane_id) else {
+            let Some((old_status, old_attention, old_label, old_msg_last)) = old.get(&pane.pane_id)
+            else {
                 continue;
             };
             // Attention transitions take priority; the status check only
@@ -397,6 +419,40 @@ impl AppState {
                 }
             });
             let Some(kind) = kind else {
+                // Msg flash: the pane's @pane_msg_last changed to a
+                // non-empty id — a message was delivered to it. Fires as
+                // a free-text Info banner (empty pane_id): it runs out
+                // its display window and any pane event displaces it,
+                // which is the right weight for delivery trivia.
+                if !pane.msg_last.is_empty() && old_msg_last != &pane.msg_last {
+                    // A pane event selected earlier this tick outranks
+                    // delivery trivia; among msg flashes the latest wins.
+                    if candidate
+                        .as_ref()
+                        .is_some_and(|current| !current.pane_id.is_empty())
+                    {
+                        continue;
+                    }
+                    let fresh_name = pane.session_name.trim();
+                    let recipient = if fresh_name.is_empty() {
+                        old_label.clone()
+                    } else {
+                        fresh_name.to_string()
+                    };
+                    let label = msg_flash_label(
+                        &crate::paths::runtime_dir(),
+                        &pane.pane_id,
+                        &pane.msg_last,
+                        &recipient,
+                        pane.agent.label(),
+                    );
+                    candidate = Some(ChyronEvent {
+                        pane_id: String::new(),
+                        kind: ChyronKind::Info,
+                        label,
+                        shown_at: Instant::now(),
+                    });
+                }
                 continue;
             };
             // The fresh parse's session name is empty until
@@ -432,18 +488,23 @@ impl AppState {
     }
 
     /// Capture the per-pane chyron inputs of the current snapshot:
-    /// status, attention, and the resolved title. Called before
-    /// `repo_groups` is replaced.
+    /// status, attention, the resolved title, and the last-delivered
+    /// message id. Called before `repo_groups` is replaced.
     pub(crate) fn chyron_baseline(
         &self,
-    ) -> std::collections::HashMap<String, (PaneStatus, PaneAttention, String)> {
+    ) -> std::collections::HashMap<String, (PaneStatus, PaneAttention, String, String)> {
         self.repo_groups
             .iter()
             .flat_map(|group| group.panes.iter())
             .map(|(pane, _)| {
                 (
                     pane.pane_id.clone(),
-                    (pane.status.clone(), pane.attention, chyron_label(pane)),
+                    (
+                        pane.status.clone(),
+                        pane.attention,
+                        chyron_label(pane),
+                        pane.msg_last.clone(),
+                    ),
                 )
             })
             .collect()
@@ -963,5 +1024,100 @@ mod tests {
         assert_eq!(chyron_label(&p), "claude");
         p.session_name = "  ".into();
         assert_eq!(chyron_label(&p), "claude", "blank names count as none");
+    }
+
+    // ─── msg flash ──────────────────────────────────────────────────
+
+    #[test]
+    fn msg_last_transition_fires_a_msg_from_banner() {
+        // No mailbox for the pane (the read falls back to the
+        // recipient's agent label): the banner still names the event.
+        let mut state = state_with(vec![pane("%1", PaneStatus::Idle, PaneAttention::None)]);
+        let old = state.chyron_baseline();
+        let mut fresh = pane("%1", PaneStatus::Idle, PaneAttention::None);
+        fresh.msg_last = "m9".into();
+        state.observe_chyron_transitions(&old, &session(vec![fresh]));
+
+        let event = state.chyron.current.as_ref().expect("a msg flash fired");
+        assert_eq!(event.kind, ChyronKind::Info);
+        assert!(
+            event.pane_id.is_empty(),
+            "free-text shape: runs out its window"
+        );
+        assert_eq!(event.label, "msg from claude (fix-auth)");
+    }
+
+    #[test]
+    fn msg_flash_names_the_mailbox_sender() {
+        let dir = std::env::temp_dir().join(format!("tas_chyron_msg_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let line = crate::msg::MsgLine {
+            epoch: 1,
+            id: "m9".into(),
+            from_pane: "%2".into(),
+            from_agent: "codex".into(),
+            kind: "note".into(),
+            thread: "m9".into(),
+            state: crate::msg::MsgState::Delivered,
+            hold: String::new(),
+            body: "hello".into(),
+        };
+        crate::msg::append_mailbox_in(&dir, "%1", &line);
+        assert_eq!(
+            msg_flash_label(&dir, "%1", "m9", "fix-auth", "claude"),
+            "msg from codex (fix-auth)"
+        );
+        // Missing line: the recipient's agent label stands in.
+        assert_eq!(
+            msg_flash_label(&dir, "%1", "gone", "fix-auth", "claude"),
+            "msg from claude (fix-auth)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unchanged_msg_last_fires_nothing() {
+        // Baseline already carries the id: a persisted msg_last is not a
+        // new delivery.
+        let mut fresh = pane("%1", PaneStatus::Idle, PaneAttention::None);
+        fresh.msg_last = "m9".into();
+        let mut state = state_with(vec![fresh.clone()]);
+        let old = state.chyron_baseline();
+        state.observe_chyron_transitions(&old, &session(vec![fresh]));
+        assert!(state.chyron.current.is_none());
+    }
+
+    #[test]
+    fn a_pane_event_outranks_a_msg_flash_same_tick() {
+        let mut state = state_with(vec![
+            pane("%1", PaneStatus::Idle, PaneAttention::None),
+            pane("%2", PaneStatus::Idle, PaneAttention::None),
+        ]);
+        let old = state.chyron_baseline();
+        let done = pane("%1", PaneStatus::Idle, PaneAttention::Done);
+        let mut msg = pane("%2", PaneStatus::Idle, PaneAttention::None);
+        msg.msg_last = "m9".into();
+        state.observe_chyron_transitions(&old, &session(vec![done, msg]));
+
+        let event = state.chyron.current.as_ref().expect("an event fired");
+        assert_eq!(event.pane_id, "%1", "the attention transition wins");
+        assert_eq!(event.kind, ChyronKind::Done);
+    }
+
+    #[test]
+    fn a_msg_flash_displaces_free_text_feedback() {
+        let mut state = state_with(vec![pane("%1", PaneStatus::Idle, PaneAttention::None)]);
+        state.set_chyron_info("todo moved");
+        let old = state.chyron_baseline();
+        let mut fresh = pane("%1", PaneStatus::Idle, PaneAttention::None);
+        fresh.msg_last = "m9".into();
+        state.observe_chyron_transitions(&old, &session(vec![fresh]));
+
+        let event = state
+            .chyron
+            .current
+            .as_ref()
+            .expect("the flash replaced it");
+        assert_eq!(event.label, "msg from claude (fix-auth)");
     }
 }
