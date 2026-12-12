@@ -669,7 +669,9 @@ pub(super) fn render_remove_confirm_popup(frame: &mut Frame, state: &mut AppStat
 /// option rows carry the y/n parity, and the trailing line spells out
 /// the reassurance that makes the action safe to confirm — a detached
 /// client's session keeps running. Amber throughout: the same advisory
-/// hue as the `⚠` glyph and the `ⓘ` badge.
+/// hue as the `⚠` glyph and the `ⓘ` badge. It hangs right-aligned below
+/// the header row, next to the glyph that opened it — the same anchoring
+/// the repo menu follows.
 pub(super) fn render_client_detach_confirm_popup(
     frame: &mut Frame,
     state: &mut AppState,
@@ -686,9 +688,14 @@ pub(super) fn render_client_detach_confirm_popup(
         "Disconnect {count} mobile client{}?",
         if count == 1 { "" } else { "s" }
     );
-    // Question + two option rows + the reassurance line + borders.
-    let popup_height: u16 = 6;
-    let popup_rect = center_popup(area, area.width.min(32), popup_height);
+    // Anchored next to the trigger, same as the repo menu: right-aligned
+    // below the header row the `⚠` glyph lives on. A centered dialog
+    // reads as an unrelated modal and makes the user hunt for it.
+    let popup_width = area.width.min(32);
+    let popup_height: u16 = 6.min(area.height.saturating_sub(1));
+    let popup_x = area.x + area.width.saturating_sub(popup_width);
+    let popup_y = area.y + 1;
+    let popup_rect = Rect::new(popup_x, popup_y, popup_width, popup_height);
     state.popup.set_client_detach_confirm_area(Some(popup_rect));
     frame.render_widget(Clear, popup_rect);
     paint_background(frame, theme, popup_rect);

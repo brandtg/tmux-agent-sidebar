@@ -76,6 +76,10 @@ Tests are in `/tests/` using Ratatui's `TestBackend` for UI rendering assertions
 
 **UI test rule**: any test that renders a frame MUST use `insta::assert_snapshot!(output, @"...")` inline snapshots — never `assert!(output.contains(...))` or similar substring checks. A contains assertion only verifies that a specific string appears somewhere; it silently tolerates layout drift (border shifts, color changes, row reordering, new artifacts) that a snapshot diff would surface immediately. The stronger check is free — `cargo insta accept` regenerates the expected output when the change is intentional. Substring assertions are acceptable only for non-visual properties (`layout.repo_spawn_targets` contents, state struct fields, etc.) where there is no frame to snapshot.
 
+## UI Conventions
+
+**Popovers open next to the control that opened them.** A popover triggered by an on-screen control — a header glyph, the menu button, a row action — renders adjacent to that control, never centered in the sidebar. Header popovers drop below the header row and right-align to it, the way the repo menu does (`render_repo_popup` anchors at `area.x + area.width - width`, `area.y + 1`). A centered dialog reads as an unrelated modal and forces the eye to hunt for it; before reaching for `center_popup`, anchor to the trigger instead.
+
 ## Debugging (Local tmux Plugin)
 
 `~/.tmux/plugins/tmux-agent-sidebar` is the production deploy: a git clone of the installed release that tmux loads from. It is NOT a symlink to this repository, so testing changes from a checkout or worktree means copying build artifacts into it, then restarting the sidebar (toggle off → on via the tmux keybinding):

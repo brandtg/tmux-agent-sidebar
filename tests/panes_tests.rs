@@ -1132,12 +1132,12 @@ fn snapshot_detach_confirm_dialog_asks_before_detaching() {
 
     insta::assert_snapshot!(render_to_string(&mut state, 40, 25), @"
     ☰                                    ⓘ ▾
-        ╭ other clients ───────────────╮
-        │Disconnect 1 mobile client?   │
-        │[y] detach                    │
-        │[n] cancel                    │
-        │Sessions keep running.        │
-        ╰──────────────────────────────╯
+            ╭ other clients ───────────────╮
+            │Disconnect 1 mobile client?   │
+            │[y] detach                    │
+            │[n] cancel                    │
+            │Sessions keep running.        │
+            ╰──────────────────────────────╯
     ");
 }
 
