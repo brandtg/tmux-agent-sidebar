@@ -32,7 +32,7 @@ mod session_line_field {
     /// Index where the per-pane field suffix consumed by `parse_pane_line` begins.
     pub const PANE_LINE_OFFSET: usize = 6;
     /// Minimum number of fields a valid `pane_format()` line must contain.
-    pub const MIN_FIELDS: usize = 32;
+    pub const MIN_FIELDS: usize = 36;
 }
 
 // Indices into the pane-line suffix that `parse_pane_line` operates on.
@@ -69,10 +69,15 @@ pub(super) mod pane_line_field {
     pub const SESSION_ATTACHED: usize = 27; // absolute 33 (session_attached)
     pub const PANE_TITLE: usize = 28; // absolute 34 (#{pane_title})
     pub const FLAGGED: usize = 29; // absolute 35 (@sidebar_flagged)
+    pub const MSG_UNREAD: usize = 30; // absolute 36 (@pane_msg_unread)
+    pub const MSG_QUEUED: usize = 31; // absolute 37 (@pane_msg_queued)
+    pub const MSG_LAST: usize = 32; // absolute 38 (@pane_msg_last)
+    pub const PAIR_WITH: usize = 33; // absolute 39 (@pane_pair_with)
     /// Minimum number of fields the pane-line suffix must contain.
     /// Equals `session_line_field::MIN_FIELDS - PANE_LINE_OFFSET`.
     /// `PANE_TITLE` and `FLAGGED` sit beyond this minimum and are read
-    /// leniently (`parts.get`), so older-format lines still parse.
+    /// leniently (`parts.get`), so older-format lines still parse — the
+    /// msg fields (`MSG_UNREAD`..) follow the same pattern.
     pub const MIN_FIELDS: usize = 27;
 }
 
@@ -117,6 +122,10 @@ fn pane_format() -> String {
         q("session_attached"),
         q("pane_title"),
         q(PANE_FLAGGED),
+        q(PANE_MSG_UNREAD),
+        q(PANE_MSG_QUEUED),
+        q(PANE_MSG_LAST),
+        q(PANE_PAIR_WITH),
     ]
     .join("|")
 }
@@ -733,6 +742,24 @@ fn parse_pane_fields_with_processes(
         flagged: parts
             .get(pane_line_field::FLAGGED)
             .is_some_and(|v| v == "1"),
+        // The msg fields follow the same tail-optional pattern: u32
+        // parse failure (or a missing field) reads as 0, the queued
+        // marker as false, the strings as empty.
+        msg_unread: parts
+            .get(pane_line_field::MSG_UNREAD)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+        msg_queued: parts
+            .get(pane_line_field::MSG_QUEUED)
+            .is_some_and(|v| v == "1"),
+        msg_last: parts
+            .get(pane_line_field::MSG_LAST)
+            .cloned()
+            .unwrap_or_default(),
+        pair_with: parts
+            .get(pane_line_field::PAIR_WITH)
+            .cloned()
+            .unwrap_or_default(),
     })
 }
 
@@ -1234,6 +1261,10 @@ mod tests {
             bg_shell_pid: None,
             pane_title: String::new(),
             flagged: false,
+            msg_unread: 0,
+            msg_queued: false,
+            msg_last: String::new(),
+            pair_with: String::new(),
         }
     }
 
@@ -1498,6 +1529,10 @@ mod tests {
             "",                   // 24: @pane_last_cmd
             "",                   // 25: @pane_last_exit
             "",                   // 26: @pane_bg_pid
+            "",                   // 27: @pane_msg_unread
+            "",                   // 28: @pane_msg_queued
+            "",                   // 29: @pane_msg_last
+            "",                   // 30: @pane_pair_with
         ]
     }
 
@@ -1905,6 +1940,90 @@ mod tests {
         assert!(!pane.flagged);
     }
 
+    // ─── msg fields ─────────────────────────────────────────────────
+
+    #[test]
+    fn parse_pane_line_reads_msg_fields() {
+        // A full 40-field line (6 window-level prefix + 34 pane fields):
+        // what tmux emits for the current pane_format.
+        let mut fields = full_fields();
+        fields.resize(pane_line_field::PAIR_WITH + 1, "");
+        fields[pane_line_field::MSG_UNREAD] = "2";
+        fields[pane_line_field::MSG_QUEUED] = "1";
+        fields[pane_line_field::MSG_LAST] = "m9";
+        fields[pane_line_field::PAIR_WITH] = "%7";
+        let mut segments: Vec<&str> = vec!["main", "@5", "1", "editor", "0", "1"];
+        segments.extend(&fields);
+        let line = segments.join("|");
+        assert_eq!(
+            line.split('|').count(),
+            40,
+            "fixture must be the full 40-field shape"
+        );
+
+        let (sessions_map, _) = build_session_hierarchy(&line, None);
+        let sessions = finalize_sessions(sessions_map);
+        let pane = &sessions[0].windows[0].panes[0];
+        assert_eq!(pane.msg_unread, 2);
+        assert!(pane.msg_queued);
+        assert_eq!(pane.msg_last, "m9");
+        assert_eq!(pane.pair_with, "%7");
+
+        // The suffix-only path (parse_pane_line) reads the same fields.
+        let pane = parse_pane_line(&make_pane_line(&fields)).unwrap();
+        assert_eq!(pane.msg_unread, 2);
+        assert_eq!(pane.pair_with, "%7");
+    }
+
+    #[test]
+    fn parse_pane_line_msg_fields_default_when_missing() {
+        // full_fields stops after @pane_pair_with's predecessor fields —
+        // msg_queued/msg_last/pair_with are beyond it and read leniently.
+        let pane = parse_pane_line(&make_pane_line(&full_fields())).unwrap();
+        assert_eq!(pane.msg_unread, 0);
+        assert!(!pane.msg_queued);
+        assert!(pane.msg_last.is_empty());
+        assert!(pane.pair_with.is_empty());
+    }
+
+    #[test]
+    fn parse_pane_line_msg_unread_tolerates_garbage() {
+        // A non-numeric unread count parses as 0 rather than dropping
+        // the whole pane.
+        let mut fields = full_fields();
+        fields.resize(pane_line_field::MSG_UNREAD + 1, "");
+        fields[pane_line_field::MSG_UNREAD] = "garbage";
+        let pane = parse_pane_line(&make_pane_line(&fields)).unwrap();
+        assert_eq!(pane.msg_unread, 0);
+    }
+
+    #[test]
+    fn session_min_fields_boundary() {
+        // The absolute guard sits at 36: a 35-field line is dropped
+        // wholesale, a 36-field line parses (its trailing msg fields
+        // read leniently). This is the boundary between "tmux said
+        // something" and "the line is garbage".
+        let mut fields: Vec<&str> = vec![""; 35];
+        fields[0] = "primary";
+        fields[1] = "@7";
+        fields[9] = "claude";
+        fields[14] = "%4";
+        let (sessions_map, _) = build_session_hierarchy(&fields.join("|"), None);
+        assert!(
+            finalize_sessions(sessions_map).is_empty(),
+            "35 fields must be rejected"
+        );
+
+        let mut fields: Vec<&str> = vec![""; 36];
+        fields[0] = "primary";
+        fields[1] = "@7";
+        fields[9] = "claude";
+        fields[14] = "%4";
+        let (sessions_map, _) = build_session_hierarchy(&fields.join("|"), None);
+        let sessions = finalize_sessions(sessions_map);
+        assert_eq!(sessions[0].windows[0].panes[0].pane_id, "%4");
+    }
+
     #[test]
     fn collect_other_panes_carries_flagged() {
         let mut fields = full_fields();
@@ -1931,7 +2050,7 @@ mod tests {
         fields[pane_line_field::PANE_ROLE] = ""; // not the sidebar
         fields[pane_line_field::AGENT] = ""; // @pane_agent unset
         fields[pane_line_field::PANE_CURRENT_COMMAND] = "ssh"; // plain ssh card
-        fields.resize(pane_line_field::PANE_TITLE + 1, "");
+        fields.resize(pane_line_field::MSG_UNREAD + 1, "");
         fields[pane_line_field::PANE_TITLE] = "✳ remote session";
         let mut segments: Vec<&str> = vec!["main", "@5", "1", "editor", "0", "1"];
         segments.extend(&fields);
@@ -2343,6 +2462,10 @@ mod tests {
                     bg_shell_pid: None,
                     pane_title: String::new(),
                     flagged: false,
+                    msg_unread: 0,
+                    msg_queued: false,
+                    msg_last: String::new(),
+                    pair_with: String::new(),
                 }],
             },
         );
@@ -2405,9 +2528,11 @@ mod tests {
         // 23:@pane_worktree_name|24:@pane_worktree_branch|
         // 25:@pane_session_id|26:@agent-sidebar-spawned|27:@pane_bg_cmd|
         // 28:@pane_session_title|29:@pane_launch_cwd|30:@pane_last_cmd|
-        // 31:@pane_last_exit|32:@pane_bg_pid
-        // 33 total fields (MIN_FIELDS = 33)
-        let mut fields: Vec<&str> = vec![""; 33];
+        // 31:@pane_last_exit|32:@pane_bg_pid|33:session_attached|
+        // 34:#{pane_title}|35:@sidebar_flagged|36:@pane_msg_unread|
+        // 37:@pane_msg_queued|38:@pane_msg_last|39:@pane_pair_with
+        // 37 total fields (session MIN_FIELDS = 36)
+        let mut fields: Vec<&str> = vec![""; 37];
         fields[0] = session_name;
         fields[1] = "@0"; // window_id
         fields[3] = "win"; // window_name
@@ -2517,7 +2642,7 @@ mod tests {
         // Agent panes carry their tmux session and window index so the
         // rendered rows can order session → window → pane alongside the
         // non-agent rows of the same window.
-        let mut fields: Vec<&str> = vec![""; 33];
+        let mut fields: Vec<&str> = vec![""; 37];
         fields[0] = "primary";
         fields[1] = "@7"; // window_id
         fields[2] = "3"; // window_index
@@ -2573,7 +2698,7 @@ mod tests {
                     role: &str,
                     path: &str| {
             format!(
-                "main|{window}|1|win|{window_active}|1|{active}|running||claude|@pane_name|{path}|zsh|{role}|{pane}|prompt|src|100|wait|{pid}|sub|cwd|default|wt|wtb|sid|0|bg|title|/launch|||"
+                "main|{window}|1|win|{window_active}|1|{active}|running||claude|@pane_name|{path}|zsh|{role}|{pane}|prompt|src|100|wait|{pid}|sub|cwd|default|wt|wtb|sid|0|bg|title|/launch|||||||"
             )
         };
         let output = [
@@ -2612,7 +2737,7 @@ mod tests {
                     role: &str,
                     path: &str| {
             format!(
-                "main|{window}|1|win|{window_active}|1|{active}|running||claude|@pane_name|{path}|zsh|{role}|{pane}|prompt|src|100|wait|{pane}|sub|cwd|default|wt|wtb|sid|0|bg|title|/launch|||"
+                "main|{window}|1|win|{window_active}|1|{active}|running||claude|@pane_name|{path}|zsh|{role}|{pane}|prompt|src|100|wait|{pane}|sub|cwd|default|wt|wtb|sid|0|bg|title|/launch|||||||"
             )
         };
 
@@ -2635,7 +2760,7 @@ mod tests {
 
     #[test]
     fn snapshot_missing_sidebar_pane_yields_empty_window_panes() {
-        let line = "main|@1|1|win|1|1|1|running||claude|@pane_name|/agent|zsh||%1|prompt|src|100|wait|12|sub|cwd|default|wt|wtb|sid|0|bg|title|/launch|||";
+        let line = "main|@1|1|win|1|1|1|running||claude|@pane_name|/agent|zsh||%1|prompt|src|100|wait|12|sub|cwd|default|wt|wtb|sid|0|bg|title|/launch|||||||";
         let snapshot = build_session_snapshot(line, "%99");
         assert!(!snapshot.sidebar_pane_active);
         assert!(!snapshot.sidebar_window_active);
@@ -2654,7 +2779,7 @@ mod tests {
         // lenient (true): an old format must not read as detached.
         let line = |attached: &str| {
             format!(
-                "main|@1|1|win|1|1|1|running||claude|@pane_name|/w|zsh|sidebar|%99|prompt|src|100|wait|11|sub|cwd|default|wt|wtb|sid|0|bg|title|/launch||||{attached}"
+                "main|@1|1|win|1|1|1|running||claude|@pane_name|/w|zsh|sidebar|%99|prompt|src|100|wait|11|sub|cwd|default|wt|wtb|sid|0|bg|title|/launch||||{attached}||||||"
             )
         };
 
@@ -2670,7 +2795,7 @@ mod tests {
         );
 
         // Legacy line without the field: lenient default.
-        let legacy = "main|@1|1|win|1|1|1|running||claude|@pane_name|/w|zsh|sidebar|%99|prompt|src|100|wait|11|sub|cwd|default|wt|wtb|sid|0|bg|title|/launch|||";
+        let legacy = "main|@1|1|win|1|1|1|running||claude|@pane_name|/w|zsh|sidebar|%99|prompt|src|100|wait|11|sub|cwd|default|wt|wtb|sid|0|bg|title|/launch|||||||";
         let snapshot = build_session_snapshot(legacy, "%99");
         assert!(snapshot.sidebar_session_attached);
     }
@@ -2688,7 +2813,7 @@ mod tests {
         path: &str,
     ) -> String {
         format!(
-            "main|{window_id}|1|editor|{window_active}|1|{pane_active}|running|||@pane_name|{path}|{command}||{pane_id}|prompt|src|100|wait|12345|sub|cwd|default|wt|wtb|sid|0|bg|title|/launch|||"
+            "main|{window_id}|1|editor|{window_active}|1|{pane_active}|running|||@pane_name|{path}|{command}||{pane_id}|prompt|src|100|wait|12345|sub|cwd|default|wt|wtb|sid|0|bg|title|/launch|||||||"
         )
     }
 
@@ -2734,7 +2859,7 @@ mod tests {
         // The sidebar's own pane is excluded by role, but a non-agent
         // sibling in the same window is kept — a window the user jumps
         // into must still list its other panes.
-        let sidebar = "main|@5|1|editor|1|1|1|running|||@pane_name|/repo|zsh|sidebar|%9|prompt|src|100|wait|12345|sub|cwd|default|wt|wtb|sid|0|bg|title|/launch|||";
+        let sidebar = "main|@5|1|editor|1|1|1|running|||@pane_name|/repo|zsh|sidebar|%9|prompt|src|100|wait|12345|sub|cwd|default|wt|wtb|sid|0|bg|title|/launch|||||||";
         let sibling = other_pane_line("@5", "1", "%7", "1", "zsh", "/repo");
 
         let panes = collect_other_panes(&format!("{sidebar}\n{sibling}"), None);

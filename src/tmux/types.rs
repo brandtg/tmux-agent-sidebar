@@ -106,6 +106,20 @@ pub struct PaneInfo {
     /// rows render the orange gutter marker until unflagged; the flag
     /// wins over the active-pane accent.
     pub flagged: bool,
+    /// Count of delivered-but-unseen inter-agent messages
+    /// (`@pane_msg_unread`). Drives the row's unread badge; cleared by
+    /// the focus path.
+    pub msg_unread: u32,
+    /// `@pane_msg_queued` — `"1"` while the courier worker has queued
+    /// messages to drain for this pane.
+    pub msg_queued: bool,
+    /// Message id of the most recently delivered message
+    /// (`@pane_msg_last`). The chyron diffs this per pane to flash
+    /// "msg from …" on delivery.
+    pub msg_last: String,
+    /// Pane id of the paired agent (`@pane_pair_with`), empty when
+    /// unpaired. Renders the pair glyph on the row.
+    pub pair_with: String,
 }
 
 impl PaneInfo {

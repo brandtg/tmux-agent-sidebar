@@ -281,6 +281,10 @@ mod tests {
             bg_shell_pid: None,
             pane_title: String::new(),
             flagged: false,
+            msg_unread: 0,
+            msg_queued: false,
+            msg_last: String::new(),
+            pair_with: String::new(),
         }
     }
 
