@@ -1,7 +1,7 @@
 mod attention;
 mod run;
 mod session;
-mod status_priority;
+pub(crate) mod status_priority;
 mod subagent;
 
 pub(super) use attention::{on_notification, on_permission_denied, on_teammate_idle};

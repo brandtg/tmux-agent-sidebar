@@ -18,11 +18,18 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU16, Ordering};
 
+use crate::cli::hook::handlers::status_priority::is_permission_wait_reason;
+use crate::composer::{prompt_ready, prompt_refused};
+
 /// Lifecycle of one message, as stored in field 7 of the mailbox line.
 /// `queued` messages wait for a delivery window; `staged` means the
 /// text was pasted but the Enter was withheld because a dialog appeared
 /// mid-sequence; `refused` never reaches a mailbox (it is the consent
 /// gate's exit-code-only outcome).
+/// `Seen`/`Replied` are stamped by the phase-2 read receipts and
+/// `Refused` is deliberately never constructed (exit-code-only), hence
+/// the dead-code allowance on the variants.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MsgState {
     Queued,
@@ -371,6 +378,81 @@ pub(crate) fn provenance_header(agent: &str, title: &str, pane: &str, thread: &s
     }
 }
 
+// ─── Delivery ladder: the pure decision ──────────────────────────────
+
+/// Stable hold-reason strings. These ride in mailbox lines (field 8)
+/// and surface in `msg list` output, so they are contract: never rename.
+pub(crate) const HOLD_SHELL: &str = "shell";
+pub(crate) const HOLD_WAITING: &str = "waiting";
+pub(crate) const HOLD_DIALOG: &str = "dialog";
+pub(crate) const HOLD_NOT_READY: &str = "not-ready";
+pub(crate) const HOLD_PANE_GONE: &str = "pane-gone";
+
+/// Everything [`decide`] needs, gathered fresh by the executor from one
+/// poll iteration. `status` / `wait_reason` come from the pane options,
+/// `foreground_cmd` from `#{pane_current_command}`, `frame` /
+/// `prev_frame` from consecutive `capture-pane` reads, `agent` from the
+/// recipient's `@pane_agent`.
+pub(crate) struct LadderInput<'a> {
+    pub(crate) pane: &'a str,
+    pub(crate) status: &'a str,
+    pub(crate) wait_reason: &'a str,
+    pub(crate) foreground_cmd: &'a str,
+    pub(crate) frame: &'a str,
+    pub(crate) prev_frame: Option<&'a str>,
+    pub(crate) agent: &'a str,
+}
+
+/// The outcome of the pure delivery decision. `Hold` carries the stable
+/// reason string. There is no `Staged` variant: staging is an
+/// executor-only outcome (it requires the post-paste frame, which the
+/// decision never sees).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    Deliver,
+    Hold(&'static str),
+}
+
+/// Gates, in order:
+///
+/// 1. a shell in the foreground would execute the pasted text as a
+///    command — hold. An empty foreground proceeds: tmux unset means
+///    nothing to match, and agent TUIs report their own process name.
+/// 2. the status pipeline already knows a permission-class dialog is up
+///    (hook-driven) — hold without parsing frames.
+/// 3. a dialog frame is visible (generalized prompt refusals) — hold.
+///    This gate must precede readiness: claude's trust dialog renders
+///    the same `❯` the input line uses.
+/// 4. a `running` recipient skips readiness entirely — mid-turn input
+///    queues reliably on every harness the spike probed (spike P2), and
+///    queueing is the mechanism, not a fallback.
+/// 5. readiness: glyph fast path, else a stable frame across two
+///    consecutive captures.
+pub(crate) fn decide(input: LadderInput<'_>) -> Decision {
+    if !input.foreground_cmd.is_empty() && crate::tmux::is_shell_command(input.foreground_cmd) {
+        return hold(input.pane, HOLD_SHELL);
+    }
+    if input.status == "waiting" && is_permission_wait_reason(input.wait_reason) {
+        return hold(input.pane, HOLD_WAITING);
+    }
+    if prompt_refused(input.frame) {
+        return hold(input.pane, HOLD_DIALOG);
+    }
+    if input.status == "running" {
+        return Decision::Deliver;
+    }
+    if prompt_ready(input.agent, input.frame, input.prev_frame) {
+        Decision::Deliver
+    } else {
+        hold(input.pane, HOLD_NOT_READY)
+    }
+}
+
+fn hold(pane: &str, reason: &'static str) -> Decision {
+    crate::debug::log(&format!("msg: hold {reason} for pane {pane}"));
+    Decision::Hold(reason)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,5 +605,99 @@ mod tests {
             "[message from agy - reply via: \
              tmux-agent-sidebar msg send --to %7 --thread m2 \"<text>\"]"
         );
+    }
+
+    // ── Delivery ladder decision ─────────────────────────────────────
+
+    fn input<'a>(
+        pane: &'a str,
+        status: &'a str,
+        foreground: &'a str,
+        frame: &'a str,
+    ) -> LadderInput<'a> {
+        LadderInput {
+            pane,
+            status,
+            wait_reason: "",
+            foreground_cmd: foreground,
+            frame,
+            prev_frame: None,
+            agent: "spike-agent",
+        }
+    }
+
+    #[test]
+    fn a_shell_in_the_foreground_holds() {
+        assert_eq!(
+            decide(input("%1", "idle", "zsh", "❯ prompt")),
+            Decision::Hold(HOLD_SHELL)
+        );
+        // The shell check is on the basename, path or not.
+        assert_eq!(
+            decide(input("%1", "idle", "/bin/bash", "❯ prompt")),
+            Decision::Hold(HOLD_SHELL)
+        );
+    }
+
+    #[test]
+    fn empty_foreground_proceeds_to_the_later_gates() {
+        // tmux unset: no foreground to match — the ladder keeps going
+        // and lands on the readiness gate (unknown agent, unstable
+        // frame → not-ready, not shell).
+        assert_eq!(
+            decide(input("%1", "idle", "", "some frame")),
+            Decision::Hold(HOLD_NOT_READY)
+        );
+    }
+
+    #[test]
+    fn a_permission_class_wait_holds() {
+        let mut inp = input("%1", "waiting", "", "❯ prompt");
+        inp.wait_reason = "permission";
+        assert_eq!(decide(inp), Decision::Hold(HOLD_WAITING));
+        // A non-permission wait reason is not a delivery gate.
+        let mut inp = input("%1", "waiting", "", "❯ prompt");
+        inp.wait_reason = "session_resumed";
+        assert_eq!(decide(inp), Decision::Hold(HOLD_NOT_READY));
+    }
+
+    #[test]
+    fn a_dialog_frame_holds_before_readiness() {
+        // claude's trust dialog renders the same ❯ the input line uses;
+        // the refusal gate must win over the glyph fast path. With a
+        // claude agent the glyph would otherwise read as ready.
+        let dialog = "❯ No, exit\nIs this a project you created or one you trust?";
+        let mut inp = input("%1", "idle", "", dialog);
+        inp.agent = "claude";
+        assert_eq!(decide(inp), Decision::Hold(HOLD_DIALOG));
+        assert_eq!(
+            decide(input(
+                "%1",
+                "idle",
+                "",
+                "Do you trust the contents of this project?"
+            )),
+            Decision::Hold(HOLD_DIALOG)
+        );
+    }
+
+    #[test]
+    fn running_recipients_skip_readiness() {
+        // Unstable frame (prev differs), unknown agent: still deliver —
+        // mid-turn queueing is the mechanism (spike P2).
+        let mut inp = input("%1", "running", "node", "frame A");
+        inp.prev_frame = Some("frame B");
+        assert_eq!(decide(inp), Decision::Deliver);
+    }
+
+    #[test]
+    fn ready_by_glyph_and_by_stable_frame() {
+        let mut inp = input("%1", "idle", "", "❯ ");
+        inp.agent = "claude";
+        assert_eq!(decide(inp), Decision::Deliver);
+        let mut inp = input("%1", "idle", "", "input box");
+        inp.agent = "codex";
+        inp.prev_frame = Some("input box");
+        assert_eq!(decide(inp), Decision::Deliver);
     }
 }

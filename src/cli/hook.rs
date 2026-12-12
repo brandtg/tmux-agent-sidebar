@@ -7,7 +7,7 @@ use super::read_stdin_json;
 // sanitizing feed writer (audit B-27).
 pub(crate) mod activity;
 mod context;
-mod handlers;
+pub(crate) mod handlers;
 mod notifications;
 mod resolve;
 

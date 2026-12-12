@@ -13,8 +13,10 @@
 //! the prompt, so a live bg shell does not lower the signal.
 
 /// Wait reasons that demand direct user action and must stay visible as
-/// `waiting` even with a live background shell.
-pub(in crate::cli::hook) fn is_permission_wait_reason(wait_reason: &str) -> bool {
+/// `waiting` even with a live background shell. `pub(crate)`: the
+/// inter-agent courier's delivery ladder (`crate::msg::decide`) applies
+/// the same gate before pasting into a pane.
+pub(crate) fn is_permission_wait_reason(wait_reason: &str) -> bool {
     matches!(
         wait_reason,
         "permission"
