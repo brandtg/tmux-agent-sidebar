@@ -11,18 +11,12 @@ use crate::ui::notices::COPIED_FEEDBACK_DURATION;
 /// banner). See [`AppState::spawn_overview_popup`].
 pub const OVERVIEW_BUTTON_WIDTH: u16 = 3;
 
-/// Columns reserved for the `?` help button in the toolbar row: the
-/// glyph plus one trailing space, sitting immediately left of the menu
-/// button (M-03 2026-12-08: on a phone keyboard `?` — Shift+/ — is
-/// unreachable, so the help overlay needs a tappable affordance).
-/// Rendered only in the toolbar's resting state, never over a chyron
-/// banner, and hidden below [`HELP_BUTTON_MIN_WIDTH`] where the
-/// fresh-install 15% split needs every column for the filter bar.
-pub const HELP_BUTTON_WIDTH: u16 = 2;
-
-/// Minimum total toolbar width for the `?` help button to render.
-/// Below this the toolbar keeps its original two buttons.
-pub const HELP_BUTTON_MIN_WIDTH: u16 = 20;
+/// Rows the repo popup's footer reserves at the bottom of its inner
+/// area: a divider, then the Help entry (M-03 2026-12-08: on a phone
+/// keyboard `?` — Shift+/ — is unreachable, so the dropdown is help's
+/// tappable path). Shared with the click mapping so the renderer and
+/// the hit-test can never disagree about where the list ends.
+pub const REPO_MENU_FOOTER_ROWS: usize = 2;
 
 #[derive(Debug, Clone)]
 pub struct RowTarget {
@@ -143,12 +137,6 @@ pub struct FrameLayout {
     /// X column of the merged menu button in the header row. `None`
     /// before the first render. Used for click hit-testing.
     pub menu_button_col: Option<u16>,
-    /// X column of the `?` help button in the toolbar row (immediately
-    /// left of the menu button). `None` before the first render, on
-    /// chyron-banner frames (the button does not render over a banner),
-    /// and below [`HELP_BUTTON_MIN_WIDTH`] where the button is hidden.
-    /// Used for click hit-testing.
-    pub help_button_col: Option<u16>,
     /// Tappable option rows inside the remove-confirm dialog (M-03
     /// 2026-12-08), one per rendered `[y]`/`[c]`/`[n]` row. Rewritten
     /// every frame the dialog renders; routing is gated on
@@ -817,7 +805,10 @@ impl AppState {
             {
                 // Skip clicks on the popup chrome (top border). Rows in
                 // the notices section are click-to-copy via the copy
-                // targets; rows in the repo list select + confirm.
+                // targets; rows in the repo list select + confirm; the
+                // footer's Help row opens the help overlay (M-03
+                // 2026-12-08: the menu is help's tappable path now that
+                // the toolbar carries no `?`).
                 if let Some(agent) = self.notices_copy_target_at(row, col).map(str::to_string) {
                     self.copy_notices_prompt(&agent);
                     return;
@@ -825,6 +816,16 @@ impl AppState {
                 if row > area.y {
                     let repo_start = self.repo_popup_repo_start() as usize;
                     let inner_row = (row - area.y - 1) as usize;
+                    let inner_height = (area.height as usize).saturating_sub(2);
+                    // The footer owns the inner area's last rows: the
+                    // Help entry opens help, everything mapped into the
+                    // footer (the divider, the bottom border) is inert.
+                    if inner_row + REPO_MENU_FOOTER_ROWS >= inner_height {
+                        if inner_row == inner_height.saturating_sub(1) {
+                            self.open_help_popup();
+                        }
+                        return;
+                    }
                     if inner_row >= repo_start {
                         let item_index = inner_row - repo_start;
                         // Rows the renderer reserved for the `N more ↓`
@@ -832,10 +833,11 @@ impl AppState {
                         // 2026-11-25 M-UI-3); the mapping must mirror
                         // the render geometry exactly — including the
                         // one-row window where the list keeps its only
-                        // row and the indicator stands down (B-62).
-                        let visible_rows = (area.height as usize)
-                            .saturating_sub(2)
-                            .saturating_sub(repo_start);
+                        // row and the indicator stands down (B-62), and
+                        // the footer rows the list never renders into.
+                        let visible_rows = inner_height
+                            .saturating_sub(repo_start)
+                            .saturating_sub(REPO_MENU_FOOTER_ROWS);
                         let overflowing = self.repo_names().len() > visible_rows;
                         let repo_rows = if overflowing && visible_rows > 1 {
                             visible_rows - 1
@@ -857,11 +859,13 @@ impl AppState {
             return;
         }
         if self.is_help_open() {
-            if let Some(area) = self.help_popup_area()
-                && point_in_rect(row, col, area)
-            {
-                return;
-            }
+            // The overlay spans the whole sidebar, so every click lands
+            // "inside" it — and the old inside-is-inert rule made it
+            // unclosable by mouse (M-03 2026-12-08): the only exits were
+            // Esc and `?`, keys a phone does not have. It has no
+            // clickable content, so any tap dismisses it — the
+            // click-outside-to-close convention the other popups follow,
+            // with no outside left to click.
             self.close_help_popup();
             return;
         }
@@ -1000,18 +1004,8 @@ impl AppState {
                 .layout
                 .menu_button_col
                 .is_some_and(|menu_button_col| col >= menu_button_col);
-            // The `?` help button renders only on resting toolbar frames,
-            // so a click where it used to be must not toggle help while a
-            // chyron banner covers the row (the column check alone would
-            // fire on stale layout state).
-            let over_help = !self.chyron.is_showing(self)
-                && self.layout.help_button_col.is_some_and(|help_button_col| {
-                    col >= help_button_col && col < help_button_col + HELP_BUTTON_WIDTH
-                });
             if col < OVERVIEW_BUTTON_WIDTH {
                 self.spawn_overview_popup();
-            } else if over_help {
-                self.toggle_help_popup();
             } else if self.chyron.is_showing(self) && !over_button {
                 self.handle_chyron_click();
             } else {
@@ -2223,12 +2217,13 @@ mod tests {
             panes: vec![],
         })
         .collect();
-        // A clamped popup: inner height 6, nine repos → the renderer
-        // would show five rows plus the indicator (M-UI-3 geometry).
+        // A clamped popup: inner height 8, nine repos → the renderer
+        // would show five rows (inner minus the footer's divider + Help,
+        // M-03 2026-12-08) plus the indicator (M-UI-3 geometry).
         state.popup = PopupState::Repo {
             scroll: 2,
             selected: 2,
-            area: Some(Rect::new(0, 1, 20, 8)),
+            area: Some(Rect::new(0, 1, 20, 10)),
             repo_start: 0,
         };
         state
@@ -2260,6 +2255,37 @@ mod tests {
         state.handle_mouse_click(1 + 1 + 5, 5); // item_index 5 = the indicator row
 
         assert!(state.is_repo_popup_open(), "nothing applied");
+        assert_eq!(state.global.repo_filter, crate::state::RepoFilter::All);
+    }
+
+    #[test]
+    fn clicking_the_repo_menu_help_row_opens_the_help_overlay() {
+        // The footer's Help entry is the menu's tappable path to the
+        // help overlay (M-03 2026-12-08 — the toolbar carries no `?`).
+        let mut state = repo_popup_click_state();
+
+        state.handle_mouse_click(1 + 1 + 7, 5); // inner row 7 = the Help row
+
+        assert!(state.is_help_open(), "the Help row opens the overlay");
+        assert!(
+            !state.is_repo_popup_open(),
+            "the menu does not stay open behind the overlay"
+        );
+        assert_eq!(
+            state.global.repo_filter,
+            crate::state::RepoFilter::All,
+            "no filter change fired"
+        );
+    }
+
+    #[test]
+    fn clicking_the_repo_menu_divider_is_inert() {
+        let mut state = repo_popup_click_state();
+
+        state.handle_mouse_click(1 + 1 + 6, 5); // inner row 6 = the divider
+
+        assert!(state.is_repo_popup_open(), "the divider closes nothing");
+        assert!(!state.is_help_open());
         assert_eq!(state.global.repo_filter, crate::state::RepoFilter::All);
     }
 }

@@ -157,48 +157,16 @@ pub(super) fn menu_button_spans<'a>(state: &AppState) -> Vec<Span<'a>> {
     ]
 }
 
-/// The `?` help button as its two columns: the glyph and a trailing
-/// space, sitting immediately left of the menu button (M-03
-/// 2026-12-08: on a phone keyboard `?` — Shift+/ — is unreachable, so
-/// the help overlay needs a tappable affordance). Rendered only in the
-/// toolbar's resting state; hidden below `HELP_BUTTON_MIN_WIDTH`.
-pub(super) fn help_button_spans<'a>(state: &AppState) -> Vec<Span<'a>> {
-    vec![
-        Span::styled("?", Style::default().fg(state.theme.text_muted)),
-        Span::raw(" "),
-    ]
-}
-
 /// Render the toolbar row: the `/` search input flush left, and the
 /// merged menu button right-aligned. This is the header's resting
 /// state — the chyron overlays the row only while an event is alive
 /// (see [`super::render_header_into`]).
 ///
-/// Returns the line plus the click columns of the menu and `?` help
-/// buttons (`None` when the respective button is not rendered — the
-/// help button hides on chyron-banner frames and on narrow toolbars).
-pub(super) fn render_secondary_header<'a>(
-    state: &AppState,
-    width: u16,
-) -> (Line<'a>, Option<u16>, Option<u16>) {
-    // The `?` help button sits between the search input and the menu
-    // button when the toolbar is wide enough to keep the filter bar
-    // usable; below `HELP_BUTTON_MIN_WIDTH` (fresh-install 15% splits)
-    // the toolbar keeps its original two buttons.
-    let help_col = if width >= crate::state::HELP_BUTTON_MIN_WIDTH {
-        Some(
-            (width as usize)
-                .saturating_sub(BUTTON_WIDTH)
-                .saturating_sub(crate::state::HELP_BUTTON_WIDTH as usize) as u16,
-        )
-    } else {
-        None
-    };
-    let help_width = help_col.map_or(0, |_| crate::state::HELP_BUTTON_WIDTH as usize);
+/// Returns the line plus the click column of the merged menu button.
+pub(super) fn render_secondary_header<'a>(state: &AppState, width: u16) -> (Line<'a>, Option<u16>) {
     let gap = (width as usize)
         .saturating_sub(BUTTON_WIDTH)
-        .saturating_sub(crate::state::OVERVIEW_BUTTON_WIDTH as usize)
-        .saturating_sub(help_width);
+        .saturating_sub(crate::state::OVERVIEW_BUTTON_WIDTH as usize);
     let mut spans: Vec<Span<'a>> = Vec::new();
 
     // The `☰` overview button owns the row's first columns in every
@@ -234,14 +202,10 @@ pub(super) fn render_secondary_header<'a>(
         spans.push(Span::raw(" ".repeat(gap)));
     }
 
-    if help_col.is_some() {
-        spans.extend(help_button_spans(state));
-    }
-
     spans.extend(menu_button_spans(state));
 
     let button_col = (width as usize).saturating_sub(BUTTON_WIDTH) as u16;
-    (Line::from(spans), Some(button_col), help_col)
+    (Line::from(spans), Some(button_col))
 }
 
 /// The overview-grid button as its two columns: the `☰` glyph and a
@@ -518,27 +482,12 @@ mod tests {
     #[test]
     fn toolbar_shows_placeholder_button_flush_right() {
         let state = AppState::new(String::new());
-        let (line, col, help_col) = render_secondary_header(&state, 30);
+        let (line, col) = render_secondary_header(&state, 30);
         let text = line_text(&line);
-        insta::assert_snapshot!(text, @"☰                       ? — ▾");
+        insta::assert_snapshot!(text, @"☰                         — ▾");
         // The menu button is the last three columns; its click column is
-        // width - 3. The `?` help button sits immediately left of it.
+        // width - 3.
         assert_eq!(col, Some(27));
-        assert_eq!(help_col, Some(25));
-        assert!(text.ends_with("? — ▾"));
-    }
-
-    #[test]
-    fn toolbar_hides_help_button_on_narrow_splits() {
-        // M-03 2026-12-08: below HELP_BUTTON_MIN_WIDTH (a fresh-install
-        // 15% split) the toolbar keeps its original two buttons — the
-        // filter bar needs every column.
-        let state = AppState::new(String::new());
-        let (line, col, help_col) = render_secondary_header(&state, 18);
-        let text = line_text(&line);
-        assert!(!text.contains('?'), "no help button at 18 cols: {text:?}");
-        assert_eq!(help_col, None);
-        assert_eq!(col, Some(15), "menu button stays right-aligned");
     }
 
     #[test]
@@ -548,9 +497,9 @@ mod tests {
             local_version: "0.2.6".into(),
             latest_version: "0.2.7".into(),
         });
-        let (line, col, _) = render_secondary_header(&state, 30);
+        let (line, col) = render_secondary_header(&state, 30);
         let text = line_text(&line);
-        insta::assert_snapshot!(text, @"☰                       ? ⓘ ▾");
+        insta::assert_snapshot!(text, @"☰                         ⓘ ▾");
         // The label flip is one column wide either way: the click
         // column — and the button's position — does not move.
         assert_eq!(col, Some(27));
@@ -564,9 +513,9 @@ mod tests {
         let mut state = AppState::new(String::new());
         state.search.query = "codex".into();
         state.search.active = true;
-        let (line, col, _) = render_secondary_header(&state, 30);
+        let (line, col) = render_secondary_header(&state, 30);
         let text = line_text(&line);
-        insta::assert_snapshot!(text, @"☰ /codex█               ? — ▾");
+        insta::assert_snapshot!(text, @"☰ /codex█                 — ▾");
         assert!(text.starts_with("☰ /codex█"), "no leading gutter: {text:?}");
         // The button column is unchanged by the input.
         assert_eq!(col, Some(27));
@@ -575,10 +524,10 @@ mod tests {
     #[test]
     fn toolbar_button_column_stable_while_searching() {
         let mut state = AppState::new(String::new());
-        let (_, before, _) = render_secondary_header(&state, 30);
+        let (_, before) = render_secondary_header(&state, 30);
         state.search.query = "a-very-long-query-that-will-truncate".into();
         state.search.active = true;
-        let (_, after, _) = render_secondary_header(&state, 30);
+        let (_, after) = render_secondary_header(&state, 30);
         assert_eq!(
             before, after,
             "the menu button must stay right-aligned while searching"
@@ -590,7 +539,7 @@ mod tests {
         let mut state = AppState::new(String::new());
         state.search.query = "a-very-long-query".into();
         state.search.active = true;
-        let (line, _, _) = render_secondary_header(&state, 12);
+        let (line, _) = render_secondary_header(&state, 12);
         let text = line_text(&line);
         assert!(
             display_width(&text) <= 12,
@@ -602,7 +551,7 @@ mod tests {
     fn toolbar_arrow_lights_when_repo_filtered() {
         let mut state = AppState::new(String::new());
         state.global.repo_filter = RepoFilter::Repo("my-app".into());
-        let (line, _, _) = render_secondary_header(&state, 30);
+        let (line, _) = render_secondary_header(&state, 30);
         let text = line_text(&line);
         assert!(text.ends_with("— ▾"), "the label stays —: {text:?}");
         let arrow_span = line.spans.last().unwrap();
@@ -613,8 +562,7 @@ mod tests {
     fn toolbar_fits_extremely_narrow_width() {
         let state = AppState::new(String::new());
         // Below the button width: nothing panics, the col saturates.
-        let (_, col, help_col) = render_secondary_header(&state, 2);
+        let (_, col) = render_secondary_header(&state, 2);
         assert_eq!(col, Some(0));
-        assert_eq!(help_col, None);
     }
 }

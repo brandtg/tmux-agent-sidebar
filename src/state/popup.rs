@@ -380,6 +380,14 @@ impl AppState {
     pub fn confirm_repo_popup(&mut self) {
         let selected = self.repo_popup_selected();
         let names = self.repo_names();
+        // The footer's Help entry sits one past the repo list: Enter on
+        // it opens the help overlay instead of writing a filter (M-03
+        // 2026-12-08 — the menu is help's tappable path, and this is its
+        // keyboard parity).
+        if selected >= names.len() {
+            self.open_help_popup();
+            return;
+        }
         let new_filter = names.get(selected).map(|name| {
             if selected == 0 {
                 super::RepoFilter::All
@@ -482,17 +490,21 @@ impl AppState {
         }
     }
 
+    pub fn open_help_popup(&mut self) {
+        self.popup = PopupState::Help {
+            area: None,
+            scroll: 0,
+            content: 0,
+            viewport: 0,
+            cache: None,
+        };
+    }
+
     pub fn toggle_help_popup(&mut self) {
         if self.is_help_open() {
             self.close_help_popup();
         } else {
-            self.popup = PopupState::Help {
-                area: None,
-                scroll: 0,
-                content: 0,
-                viewport: 0,
-                cache: None,
-            };
+            self.open_help_popup();
         }
     }
 
@@ -1862,6 +1874,35 @@ mod tests {
         state.confirm_repo_popup();
 
         assert_eq!(state.global.repo_filter, RepoFilter::All);
+    }
+
+    #[test]
+    fn confirm_repo_popup_on_the_help_entry_opens_help() {
+        // The selection one past the repo list is the footer's Help
+        // entry (M-03 2026-12-08): Enter opens the overlay, and the
+        // active filter survives untouched.
+        let mut state = AppState::new("%99".into());
+        state.repo_groups = vec![RepoGroup {
+            name: "app".into(),
+            has_focus: true,
+            panes: vec![(test_pane("%1"), PaneGitInfo::default())],
+        }];
+        state.global.repo_filter = RepoFilter::Repo("app".into());
+        state.popup = PopupState::Repo {
+            scroll: 0,
+            // names = ["All", "app"] → the Help entry is index 2.
+            selected: 2,
+            area: None,
+            repo_start: 0,
+        };
+        state.confirm_repo_popup();
+
+        assert!(state.is_help_open(), "the Help entry opens the overlay");
+        assert_eq!(
+            state.global.repo_filter,
+            RepoFilter::Repo("app".into()),
+            "no filter change fired"
+        );
     }
 
     #[test]

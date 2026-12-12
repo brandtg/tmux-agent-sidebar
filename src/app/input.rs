@@ -752,7 +752,9 @@ fn pane_nav_up(state: &mut AppState) {
 }
 
 fn repo_popup_nav_down(state: &mut AppState) {
-    let count = state.repo_names().len();
+    // One past the repo list sits the footer's Help entry (M-03
+    // 2026-12-08): j/k reaches it, Enter opens the overlay.
+    let count = state.repo_names().len() + 1;
     let current = state.repo_popup_selected();
     if current + 1 < count {
         state.set_repo_popup_selected(current + 1);
@@ -1777,9 +1779,34 @@ mod tests {
         assert_eq!(state.repo_popup_selected(), 1);
         handle_key_event(ctrl_key('n'), &mut state);
         assert_eq!(state.repo_popup_selected(), 2);
-        // Past the last entry the popup nav helper is a no-op.
+        // One past the repo list sits the footer's Help entry (M-03
+        // 2026-12-08): the selection reaches it, then stops.
         handle_key_event(ctrl_key('n'), &mut state);
-        assert_eq!(state.repo_popup_selected(), 2);
+        assert_eq!(state.repo_popup_selected(), 3);
+        handle_key_event(ctrl_key('n'), &mut state);
+        assert_eq!(state.repo_popup_selected(), 3);
+    }
+
+    #[test]
+    fn enter_on_the_help_entry_opens_the_help_overlay() {
+        // Keyboard parity for the footer row the mouse taps (M-03
+        // 2026-12-08): Enter on the Help entry opens the overlay instead
+        // of writing a repo filter.
+        let mut state = state_with_repo_popup_open();
+        state.set_repo_popup_selected(state.repo_names().len());
+
+        handle_key_event(key(KeyCode::Enter), &mut state);
+
+        assert!(state.is_help_open(), "Enter on Help opens the overlay");
+        assert!(
+            !state.is_repo_popup_open(),
+            "the menu does not stay open behind the overlay"
+        );
+        assert_eq!(
+            state.global.repo_filter,
+            crate::state::RepoFilter::All,
+            "no filter change fired"
+        );
     }
 
     #[test]

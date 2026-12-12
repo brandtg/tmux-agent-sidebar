@@ -329,8 +329,9 @@ enum PopupState {
         working: Option<&'static str>,
         area: Option<Rect>,
     },
-    /// Scrollable keyboard reference (`?`); the renderer writes back
-    /// content / viewport each frame for scroll clamping.
+    /// Scrollable keyboard reference (`?`, or the repo menu's Help
+    /// entry); the renderer writes back content / viewport each frame
+    /// for scroll clamping. Any click closes it.
     Help { area: Option<Rect>, scroll: u16, content: u16, viewport: u16, cache: Option<HelpLineCache> },
     /// Confirmation prompt shown when the user removes a spawn-created pane.
     RemoveConfirm {

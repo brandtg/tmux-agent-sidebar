@@ -704,23 +704,25 @@ pub(super) fn render_repo_popup(frame: &mut Frame, state: &mut AppState, area: R
     let popup_width = (content_widest + 4).max(12).min(area.width as usize) as u16;
 
     // Height: section lines + a blank separator + optional "Repos"
-    // header + one row per repo + borders(2), anchored below the single
-    // header row and clamped to the space that remains.
+    // header + one row per repo + the footer (divider + Help entry,
+    // M-03 2026-12-08) + borders(2), anchored below the single header
+    // row and clamped to the space that remains.
     let repo_start_row = if show_notices {
         notices_count + 1 + 1
     } else {
         0
     };
-    let inner_rows = repo_start_row + repos.len();
+    let inner_rows = repo_start_row + repos.len() + crate::state::REPO_MENU_FOOTER_ROWS;
     let height_budget = area.height.saturating_sub(1);
-    let popup_height = ((inner_rows as u16) + 2).max(3).min(height_budget);
+    let popup_height = ((inner_rows as u16) + 2).min(height_budget);
 
-    if popup_height < 3 || popup_width < 2 {
-        // The viewport cannot fit the menu (a <=3-row sidebar): leaving
-        // the popup open-but-unrendered silently eats every key, and
-        // Enter applies a filter change the user never saw (audit
-        // 2026-11-19 B4). Refuse it instead — the popup closes and the
-        // user reopens once the sidebar has the rows for it.
+    if popup_height < 5 || popup_width < 2 {
+        // The viewport cannot fit the menu's minimum shape (borders +
+        // the Help footer + one list row): leaving the popup
+        // open-but-unrendered silently eats every key, and Enter applies
+        // a filter change the user never saw (audit 2026-11-19 B4).
+        // Refuse it instead — the popup closes and the user reopens once
+        // the sidebar has the rows for it.
         state.close_repo_popup();
         state.notices.copy_targets.clear();
         return;
@@ -781,10 +783,18 @@ pub(super) fn render_repo_popup(frame: &mut Frame, state: &mut AppState, area: R
         row += 1;
     }
 
-    // The repo list: selection index maps to `repo_start_row + i`.
+    // The repo list: selection index maps to `repo_start_row + i`. One
+    // past the list sits the footer's Help entry (`== repos.len()`, M-03
+    // 2026-12-08).
     let repo_start = row as u16;
     state.popup.set_repo_start(repo_start);
-    let visible_repo_rows = inner.height.saturating_sub(repo_start) as usize;
+    // The footer's fixed rows (divider + Help) come off the bottom of
+    // the list window: the list never renders into them and the
+    // `N more ↓` indicator stands just above the divider.
+    let visible_repo_rows = inner
+        .height
+        .saturating_sub(repo_start + crate::state::REPO_MENU_FOOTER_ROWS as u16)
+        as usize;
     // A list longer than the window scrolls todo-style: the last row
     // then carries the `N more ↓` indicator instead of a repo, so every
     // repo stays reachable on a short sidebar (audit 2026-11-25 M-UI-3).
@@ -803,14 +813,18 @@ pub(super) fn render_repo_popup(frame: &mut Frame, state: &mut AppState, area: R
     // The selection is clamped first: `repo_groups` can shrink on a
     // background snapshot while the popup is open, and an out-of-range
     // selected used to underflow the `N more ↓` math into a panic (debug)
-    // or `usize::MAX more ↓` garbage (release) — audit B-19.
-    let selected = state
-        .repo_popup_selected()
-        .min(repos.len().saturating_sub(1));
+    // or `usize::MAX more ↓` garbage (release) — audit B-19. One past the
+    // list is the footer's Help entry and stays selectable.
+    let selected = state.repo_popup_selected().min(repos.len());
     state.set_repo_popup_selected(selected);
     let max_scroll = repos.len().saturating_sub(list_rows);
     let mut scroll = state.repo_popup_scroll().min(max_scroll);
-    if selected < scroll {
+    if selected == repos.len() {
+        // The Help entry is the fixed footer: selecting it parks the
+        // list at its bottom so the last repos stay visible above the
+        // divider.
+        scroll = max_scroll;
+    } else if selected < scroll {
         scroll = selected;
     } else if list_rows > 0 && selected >= scroll + list_rows {
         scroll = selected + 1 - list_rows;
@@ -885,6 +899,46 @@ pub(super) fn render_repo_popup(frame: &mut Frame, state: &mut AppState, area: R
             line_rect,
         );
     }
+
+    // The menu's footer: a divider, then the Help entry (M-03
+    // 2026-12-08 — on a phone keyboard `?` is Shift+/, unreachable, so
+    // the dropdown is help's tappable path). Fixed rows at the popup's
+    // bottom: always visible and tappable even when the list overflows,
+    // which the wheel cannot scroll (popup-open wheel events stand
+    // down). Rendered last so it wins any overlap with a list the
+    // height clamp squeezed.
+    let footer_start = inner
+        .height
+        .saturating_sub(crate::state::REPO_MENU_FOOTER_ROWS as u16) as usize;
+    let divider_rect = Rect::new(inner.x, inner.y + footer_start as u16, inner.width, 1);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            // Border-inactive, not text: the divider separates, it does
+            // not read.
+            "─".repeat(inner.width as usize),
+            Style::default().fg(theme.border_inactive),
+        ))),
+        divider_rect,
+    );
+
+    let help_selected = selected == repos.len();
+    let help_label = " Help";
+    let help_pad = " ".repeat(inner_width.saturating_sub(display_width(help_label)));
+    let help_style = if help_selected {
+        Style::default()
+            .fg(theme.text_active)
+            .bg(theme.selection_bg)
+    } else {
+        Style::default().fg(theme.text_muted)
+    };
+    let help_rect = Rect::new(inner.x, inner.y + footer_start as u16 + 1, inner.width, 1);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!("{help_label}{help_pad}"),
+            help_style,
+        ))),
+        help_rect,
+    );
 }
 
 /// The "move to list" picker (`m` on a todo item): anchored just above
@@ -1060,9 +1114,8 @@ fn render_header_into(frame: &mut Frame, state: &mut AppState, area: Rect) {
         // first-frame banner still leaves the button clickable.
         state.layout.menu_button_col = Some(area.width.saturating_sub(button_w));
     } else {
-        let (line, menu_btn_col, help_btn_col) = chyron::render_secondary_header(state, area.width);
+        let (line, menu_btn_col) = chyron::render_secondary_header(state, area.width);
         state.layout.menu_button_col = menu_btn_col;
-        state.layout.help_button_col = help_btn_col;
         frame.render_widget(Paragraph::new(vec![line]), area);
     }
 }
