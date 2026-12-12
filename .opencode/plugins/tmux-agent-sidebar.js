@@ -47,6 +47,25 @@
 // identity onto that instance's pane — the newest session took over every
 // opencode row's title, binding, and run clock.
 //
+// The subdirectory clause is still not a forwarding licence: every
+// directory that runs an opencode TUI gets its own plugin instance in the
+// shared daemon, so a session nested under the launch dir normally has
+// its own instance — and its own pane. Forwarding such a session from the
+// parent instance stamps the parent's pane with the foreign session's run
+// state (observed live 2026-12-12: a finished orchestrator row ticked along
+// with a nested worktree session's clock because the parent instance's
+// last-resort pane guess landed the worktree session's busy/started events
+// on it). resolvePaneId therefore DROPS a strictly nested session's events
+// once the session's own directory has an opencode pane and none of this
+// instance's path-matched panes is bound to the session — the nested
+// directory's own instance forwards it with the correct cwd. The check is
+// race-free (pane paths are static from pane creation): it fires from the
+// very first event, without waiting for the hosting instance to commit the
+// pane binding. What still forwards: a nested session whose directory has
+// no opencode pane of its own (headless run, managed worktree — the
+// subdirectory clause's original hedge) and one bound to one of this
+// instance's path-matched panes (a session resumed into this pane).
+//
 // Pane resolution: unlike Claude Code / Codex, OpenCode 2 does NOT run its
 // plugins inside the tmux pane that hosts the session — plugins execute in
 // a shared service daemon (`opencode serve --service`) whose inherited
@@ -212,7 +231,10 @@ function parsePaneLine(line) {
 }
 
 // Map a hook payload (session location + session id) to the tmux pane that
-// hosts it. Preference order:
+// hosts it. Before any pane is chosen, a strictly nested session (one
+// whose directory is a subdirectory of this instance's cwd) with an
+// opencode pane of its own is DROPPED — its own instance owns it (see the
+// header docs). Preference order for everything else:
 //   1. panes running `opencode` whose working directory equals the session
 //      directory (or is its nearest ancestor — sessions can run inside
 //      worktrees or subdirectories of the launched project), most specific
@@ -231,11 +253,13 @@ function parsePaneLine(line) {
 // pointing at that same pane are dropped when the spawn goes out, so a
 // second same-directory session cannot ride a pre-write cache entry into
 // double-claiming the pane.
-// `cwd|session_id` → { pane, committed, at }. A map, not a single slot:
-// concurrent sessions in one directory interleave events, and a single
-// entry would thrash (a list-panes spawn per event). Insertion-ordered and
-// capped, with the oldest entries evicted. `committed` is whether the CLI
-// may record the session binding on the resolved pane (see below).
+// `cwd|session_id` → { pane, committed, dropped, at }. A map, not a single
+// slot: concurrent sessions in one directory interleave events, and a
+// single entry would thrash (a list-panes spawn per event). Insertion-
+// ordered and capped, with the oldest entries evicted. `committed` is
+// whether the CLI may record the session binding on the resolved pane (see
+// below); `dropped` marks an event this instance must not forward at all
+// (the ownership drop in resolvePaneId — see the header docs).
 const paneCache = new Map();
 const PANE_CACHE_MS = 2000;
 const PANE_CACHE_MAX = 64;
@@ -251,6 +275,12 @@ const PANE_CACHE_MAX = 64;
 //   resolveSessionTitle: async sessionID → the session's current title
 //   ("" when unknown). Backed by the instance's sessionProjects cache and
 //   a one-time server lookup, so repeated resolutions never re-query.
+//
+//   resolveSessionDirectory: async sessionID → the session's recorded
+//   directory ("" when unknown), same cache and lookup. Feeds the
+//   ownership drop in resolvePaneId: a strictly nested session (a
+//   subdirectory of the instance's cwd) with an opencode pane of its own
+//   is dropped — its own instance forwards it.
 //
 //   routeSessionId: maps a sessionID to the id the pane hooks should see.
 //   Child (subagent) sessions share the parent pane, and events forwarded
@@ -367,6 +397,62 @@ async function resolvePaneId(cwd, sessionId, links = {}) {
   // misroute the session that owns it (its next event could never find a
   // binding of its own). Guesses are flagged so the CLI skips the write.
   // The inherited TMUX_PANE fallback is likewise never committed.
+  //
+  // Every exit shares this cache writer: the 2s entries collapse event
+  // bursts, and a `dropped` entry caches the ownership decision too.
+  const cacheResult = (result) => {
+    paneCache.set(key, { ...result, at: now });
+    if (paneCache.size > PANE_CACHE_MAX) {
+      const oldest = paneCache.keys().next().value;
+      if (oldest !== undefined) paneCache.delete(oldest);
+    }
+    return result;
+  };
+
+  // ── Ownership drop: strictly nested sessions with their own pane ──────
+  //
+  // The daemon gives every opencode-running directory its own plugin
+  // instance, so a session whose `directory` is a strict subdirectory of
+  // this instance's cwd normally has its own instance — and its own pane.
+  // Forwarding its events from here would stamp this instance's pane with
+  // the foreign session's run state (the 2026-12-12 bleed: the parent
+  // instance's last-resort guess landed the nested session's busy/started
+  // events on a finished session's pane). Drop once both ownership signals
+  // agree: an opencode pane sits at the session's own directory, and none
+  // of this instance's path-matched panes is bound to the session (a
+  // binding here means the session was resumed into one of OUR panes —
+  // that instance keeps forwarding it).
+  //
+  // Pane paths are static from pane creation, so the check fires on the
+  // session's very first event — no race with the hosting instance's
+  // binding commit. A nested session whose directory has no opencode pane
+  // (headless run, opencode-managed worktree) keeps forwarding: that is
+  // the subdirectory clause's original hedge, and no other pane claims the
+  // event either.
+  if (sessionId !== "" && typeof links.resolveSessionDirectory === "function") {
+    const sessionDir = await links.resolveSessionDirectory(sessionId);
+    if (
+      typeof sessionDir === "string" &&
+      sessionDir !== "" &&
+      sessionDir !== cwd &&
+      sessionDir.startsWith(`${cwd}/`)
+    ) {
+      let realSessionDir = "";
+      try {
+        realSessionDir = realpathSync(sessionDir);
+      } catch {}
+      const hasOwnPane = candidates.some(
+        (p) =>
+          p.path === sessionDir ||
+          (realSessionDir !== "" && p.path === realSessionDir),
+      );
+      const hostedHere = pathMatches.some((p) => p.sessionId === sessionId);
+      if (hasOwnPane && !hostedHere) {
+        return cacheResult({ pane: "", committed: true, dropped: true });
+      }
+    }
+  }
+
   let chosen = "";
   let committed = true;
   if (pathMatches.length === 1) {
@@ -507,12 +593,7 @@ async function resolvePaneId(cwd, sessionId, links = {}) {
     }
   }
 
-  paneCache.set(key, { pane: chosen, committed, at: now });
-  if (paneCache.size > PANE_CACHE_MAX) {
-    const oldest = paneCache.keys().next().value;
-    if (oldest !== undefined) paneCache.delete(oldest);
-  }
-  return { pane: chosen, committed };
+  return cacheResult({ pane: chosen, committed });
 }
 
 // Promise.race that never rejects: `run()` keeps running after the timeout
@@ -637,6 +718,14 @@ const hookLink = (eventName, payload, opts = {}) => {
         // the pane by cwd, but the CLI must never record that id as the pane's
         // binding.
         const resolved = await resolvePaneId(payload?.cwd, payload?.session_id ?? "", links);
+        // The ownership drop: a strictly nested session with its own pane
+        // belongs to the instance running that directory — forwarding it
+        // from here would stamp this instance's pane with the foreign
+        // session's run state. Skip the spawn entirely; the hosting
+        // instance forwards the same event with the correct cwd.
+        if (resolved.dropped) {
+          return;
+        }
         // A committed resolution is about to write this session's binding on
         // the pane: cached resolutions captured before that write are stale
         // for every other session that resolved to the same pane — two
@@ -859,6 +948,15 @@ export default {
       return info?.title ?? "";
     };
 
+    // sessionID → the session's recorded directory ("" when unknown), for
+    // the ownership drop in resolvePaneId. Same cache and one-time lookup
+    // as the title resolution.
+    const resolveSessionDirectory = async (session_id) => {
+      if (session_id === "") return "";
+      const info = await lookupSessionInfo(session_id);
+      return info?.directory ?? "";
+    };
+
     // Child sessions route under their root main session's id in forwarded
     // hook payloads (see the instance-links comment above). A never-seen
     // session (the daemon restarted mid-turn and its session.created was
@@ -875,7 +973,7 @@ export default {
       const info = await lookupSessionInfo(session_id);
       return info?.parentID ? rootMainOf(info.parentID) : session_id;
     };
-    instanceLinks = { resolveSessionTitle, routeSessionId };
+    instanceLinks = { resolveSessionTitle, resolveSessionDirectory, routeSessionId };
 
     // The bus is server-global: every session ever created on the daemon
     // (other projects included) reaches this instance, and nothing ever
