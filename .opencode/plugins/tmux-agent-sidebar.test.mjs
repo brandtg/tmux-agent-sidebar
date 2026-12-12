@@ -1393,6 +1393,135 @@ test("a sibling-worktree session sharing the project is never forwarded", async 
   }
 });
 
+// Regression (observed live 2026-12-12): the daemon gives every
+// opencode-running directory its own plugin instance, and the bus is
+// server-global — the parent (launch-dir) instance sees every nested
+// worktree session's events too. It adopted them and forwarded with its
+// own cwd, and resolution's last-resort guess landed the nested session's
+// busy/started events on one of the parent's panes: a finished session's
+// row kept ticking along with the foreign session's clock (the two rows
+// even shared the same run-clock stamp). The parent instance must drop
+// such sessions entirely once the nested directory has its own opencode
+// pane — that directory's instance forwards them with the correct cwd.
+test("a nested-worktree session with its own pane is never forwarded by the parent instance", async () => {
+  const h = await loadPlugin({
+    panes:
+      "%2\topencode\t/repo\tses_mine\t\tOC | My work\n" +
+      "%4\topencode\t/repo/.opencode/worktrees/wt\tses_nested\t\tOC | Nested work\n",
+  });
+  try {
+    const plugin = await h.init("/repo", "proj_repo");
+    // The nested session arrives on the global bus: its directory is
+    // under this instance's directory, but the worktree runs its own
+    // opencode pane — that directory's own instance hosts it.
+    await plugin.event({
+      type: "session.created",
+      data: {
+        sessionID: "ses_nested",
+        info: { projectID: "proj_repo", directory: "/repo/.opencode/worktrees/wt", title: "Nested work" },
+      },
+    });
+    await plugin.prompt({ sessionID: "ses_nested", prompt: { text: "nested turn" } });
+    await plugin.event({ type: "session.status", data: { sessionID: "ses_nested", status: { type: "busy" } } });
+    await plugin.event({ type: "session.execution.started", data: { sessionID: "ses_nested" } });
+    await plugin.event({ type: "session.execution.succeeded", data: { sessionID: "ses_nested" } });
+    // A session in THIS instance's directory still forwards normally.
+    await plugin.event({
+      type: "session.created",
+      data: { sessionID: MAIN, info: { projectID: "proj_repo", directory: "/repo", title: "Mine" } },
+    });
+    await settle(h);
+
+    assert.deepEqual(h.events(), [
+      "session-start " + JSON.stringify({ cwd: "/repo", session_id: MAIN, source: "startup" }),
+      "session-title " + JSON.stringify({ cwd: "/repo", session_id: MAIN, title: "Mine" }),
+    ]);
+  } finally {
+    h.dispose();
+  }
+});
+
+// The drop must not depend on the hosting instance's binding commit: at
+// session creation the two instances' hook chains race, and the nested
+// pane may not be bound yet. Pane paths are static from pane creation,
+// so the ownership check fires regardless of binding timing.
+test("a nested session is dropped before any binding lands on its pane", async () => {
+  const h = await loadPlugin({
+    panes: "%2\topencode\t/repo\tses_mine\n%4\topencode\t/repo/.opencode/worktrees/wt\n",
+  });
+  try {
+    const plugin = await h.init("/repo", "proj_repo");
+    await plugin.event({
+      type: "session.created",
+      data: {
+        sessionID: "ses_nested",
+        info: { projectID: "proj_repo", directory: "/repo/.opencode/worktrees/wt", title: "Nested work" },
+      },
+    });
+    await plugin.event({ type: "session.execution.started", data: { sessionID: "ses_nested" } });
+    await settle(h, 500);
+
+    assert.deepEqual(h.events(), []);
+  } finally {
+    h.dispose();
+  }
+});
+
+// A nested session resumed into one of this instance's own panes keeps
+// flowing: the binding on that pane is this instance's proof it hosts the
+// session (the original worktree pane may be gone or belong to another
+// session), so the ownership drop must not strand it.
+test("a nested session bound to this instance's pane still routes to it", async () => {
+  const h = await loadPlugin({
+    panes: "%2\topencode\t/repo\tses_resumed\n%4\topencode\t/repo/.opencode/worktrees/wt\n",
+  });
+  try {
+    const plugin = await h.init("/repo", "proj_repo");
+    await plugin.event({
+      type: "session.created",
+      data: {
+        sessionID: "ses_resumed",
+        info: { projectID: "proj_repo", directory: "/repo/.opencode/worktrees/wt", title: "Resumed" },
+      },
+    });
+    await plugin.prompt({ sessionID: "ses_resumed", prompt: { text: "resumed turn" } });
+    await settle(h);
+
+    assert.deepEqual(h.events(), [
+      "session-start " + JSON.stringify({ cwd: "/repo", session_id: "ses_resumed", source: "startup" }),
+      "session-title " + JSON.stringify({ cwd: "/repo", session_id: "ses_resumed", title: "Resumed" }),
+      "user-prompt-submit " + JSON.stringify({ cwd: "/repo", session_id: "ses_resumed", prompt: "resumed turn" }),
+    ]);
+  } finally {
+    h.dispose();
+  }
+});
+
+// The subdirectory clause's original hedge: a nested session whose
+// directory has no opencode pane of its own (headless run, opencode-
+// managed worktree) has no competing instance — the parent instance
+// keeps forwarding it to its own panes.
+test("a nested session with no pane of its own still forwards", async () => {
+  const h = await loadPlugin({ panes: "%2\topencode\t/repo\n" });
+  try {
+    const plugin = await h.init("/repo", "proj_repo");
+    await plugin.event({
+      type: "session.created",
+      data: { sessionID: "ses_nested", info: { projectID: "proj_repo", directory: "/repo/sub", title: "Nested" } },
+    });
+    await plugin.prompt({ sessionID: "ses_nested", prompt: { text: "go" } });
+    await settle(h);
+
+    assert.deepEqual(h.events(), [
+      "session-start " + JSON.stringify({ cwd: "/repo", session_id: "ses_nested", source: "startup" }),
+      "session-title " + JSON.stringify({ cwd: "/repo", session_id: "ses_nested", title: "Nested" }),
+      "user-prompt-submit " + JSON.stringify({ cwd: "/repo", session_id: "ses_nested", prompt: "go" }),
+    ]);
+  } finally {
+    h.dispose();
+  }
+});
+
 // Defense in depth for the same takeover: if a foreign session's event
 // ever reaches resolution (a stale cache, an unattributable directory),
 // the single path match must not COMMIT the binding when the pane's own
