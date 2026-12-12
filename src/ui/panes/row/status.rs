@@ -29,6 +29,25 @@ pub(super) fn status_row(
     let badge = pane.permission_mode.badge();
     let elapsed = elapsed_label(pane.started_at, now);
 
+    // Badge slot, left to right: the permission mode, then the
+    // inter-agent unread count, then the pair marker. The unread badge
+    // uses the accent — the same hue as every other "something wants
+    // your eye" affordance; the pair marker is metadata, so it reads at
+    // the muted shade and stays quiet.
+    let mut badge_spans: Vec<(String, Color)> = Vec::new();
+    if !badge.is_empty() {
+        badge_spans.push((
+            format!(" {}", badge),
+            permission_badge_color(&pane.permission_mode, theme),
+        ));
+    }
+    if pane.msg_unread > 0 {
+        badge_spans.push((format!(" ✉{}", pane.msg_unread), theme.accent));
+    }
+    if !pane.pair_with.is_empty() {
+        badge_spans.push((" ⇄".to_string(), theme.text_muted));
+    }
+
     let title_fg = theme.agent_color(&pane.agent);
     let elapsed_fg = if pane.status.is_active() {
         theme.text_active
@@ -36,8 +55,11 @@ pub(super) fn status_row(
         theme.text_muted
     };
 
-    let badge_extra = if badge.is_empty() { 0 } else { 1 };
-    let fixed_width = display_width(icon) + 1 + badge_extra + display_width(badge);
+    let badge_width: usize = badge_spans
+        .iter()
+        .map(|(text, _)| display_width(text))
+        .sum();
+    let fixed_width = display_width(icon) + 1 + badge_width;
     // User-supplied session names (set via `/rename`) can be arbitrarily
     // long; cap the title to the space left after reserving room for the
     // icon, badge, and elapsed label so they stay visible instead of
@@ -71,11 +93,8 @@ pub(super) fn status_row(
         format!(" {}", title),
         ctx.apply_bg(Style::default().fg(title_fg)),
     ));
-    if !badge.is_empty() {
-        left_spans.push(Span::styled(
-            format!(" {}", badge),
-            ctx.apply_bg(Style::default().fg(permission_badge_color(&pane.permission_mode, theme))),
-        ));
+    for (text, color) in badge_spans {
+        left_spans.push(Span::styled(text, ctx.apply_bg(Style::default().fg(color))));
     }
 
     let right_spans = vec![Span::styled(

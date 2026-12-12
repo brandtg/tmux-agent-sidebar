@@ -475,6 +475,43 @@ fn snapshot_two_agents_same_window_ui() {
 }
 
 #[test]
+fn snapshot_unread_badge_and_pair_glyph_ui() {
+    // Inter-agent badges: an unread count renders in the accent next to
+    // the title, a pairing renders the muted ⇄ marker on both rows.
+    let mut pane1 = make_pane(AgentType::Claude, PaneStatus::Running);
+    pane1.pane_id = "%1".into();
+    pane1.pane_active = true;
+    pane1.msg_unread = 2;
+    pane1.pair_with = "%2".into();
+    let mut pane2 = make_pane(AgentType::Codex, PaneStatus::Idle);
+    pane2.pane_id = "%2".into();
+    pane2.pane_active = false;
+    pane2.pair_with = "%1".into();
+
+    let mut state = make_state(vec![SessionInfo {
+        session_name: "main".into(),
+        windows: vec![WindowInfo {
+            window_id: "@1".into(),
+            window_name: "project".into(),
+            window_active: true,
+            auto_rename: false,
+            panes: vec![pane1.clone(), pane2.clone()],
+        }],
+    }]);
+    state.repo_groups = vec![make_repo_group("project", vec![pane1, pane2])];
+    state.rebuild_row_targets();
+
+    let output = render_to_string(&mut state, 28, 25);
+    insta::assert_snapshot!(output, @"
+    ☰                        ⓘ ▾
+    ▾ project
+    ┃ ● claude ✉2 ⇄
+      ○ codex ⇄
+        Waiting for prompt…
+    ");
+}
+
+#[test]
 fn snapshot_two_windows_ui() {
     let pane1 = make_pane(AgentType::Claude, PaneStatus::Running);
     let mut pane2 = make_pane(AgentType::Codex, PaneStatus::Idle);

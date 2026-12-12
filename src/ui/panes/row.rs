@@ -215,6 +215,31 @@ pub(super) fn compact_row(
             leftover -= w;
         }
     }
+    // Inter-agent badges, same fit-or-drop rule as the permission badge:
+    // unread count in the accent, pair marker in muted.
+    if pane.msg_unread > 0 {
+        let text = format!(" ✉{}", pane.msg_unread);
+        let w = display_width(&text);
+        if leftover >= w {
+            left_spans.push(Span::styled(
+                text,
+                ctx.apply_bg(Style::default().fg(theme.accent)),
+            ));
+            left_width += w;
+            leftover -= w;
+        }
+    }
+    if !pane.pair_with.is_empty() {
+        let w = display_width(" ⇄");
+        if leftover >= w {
+            left_spans.push(Span::styled(
+                " ⇄".to_string(),
+                ctx.apply_bg(Style::default().fg(theme.text_muted)),
+            ));
+            left_width += w;
+            leftover -= w;
+        }
+    }
     let subagent_count = pane.subagents.len();
     if subagent_count > 0 {
         let text = format!(" +{}", subagent_count);
@@ -1881,6 +1906,65 @@ mod tests {
         assert!(
             !text.contains("permission required"),
             "wait-reason text must collapse into the glyph: {text}"
+        );
+    }
+
+    #[test]
+    fn compact_row_renders_msg_badges_when_they_fit() {
+        let theme = ColorTheme::default();
+        let mut p = pane(PermissionMode::Default, PaneStatus::Idle, "");
+        p.session_name = "fix-api".into();
+        p.msg_unread = 3;
+        p.pair_with = "%2".into();
+        let git = PaneGitInfo::default();
+        let lines = compact_row(
+            &p,
+            &git,
+            false,
+            false,
+            false,
+            40,
+            &StatusIcons::default(),
+            &theme,
+            0,
+            0,
+        );
+        let text = line_text(&lines[0]);
+        assert!(text.contains("✉3"), "unread badge must render: {text}");
+        assert!(text.contains("⇄"), "pair marker must render: {text}");
+    }
+
+    #[test]
+    fn compact_row_drops_msg_badges_before_the_title() {
+        // Priority rule: title > elapsed > badges. At 14 columns the
+        // badges no longer fit; the session name must stay intact rather
+        // than being truncated by the badges.
+        let theme = ColorTheme::default();
+        let mut p = pane(PermissionMode::Default, PaneStatus::Idle, "");
+        p.session_name = "fix-api-long-name".into();
+        p.msg_unread = 3;
+        p.pair_with = "%2".into();
+        let git = PaneGitInfo::default();
+        let lines = compact_row(
+            &p,
+            &git,
+            false,
+            false,
+            false,
+            14,
+            &StatusIcons::default(),
+            &theme,
+            0,
+            0,
+        );
+        let text = line_text(&lines[0]);
+        assert!(
+            !text.contains("✉3") && !text.contains("⇄"),
+            "badges must drop when they do not fit: {text}"
+        );
+        assert!(
+            text.contains("fix-api"),
+            "the title must keep rendering: {text}"
         );
     }
 
