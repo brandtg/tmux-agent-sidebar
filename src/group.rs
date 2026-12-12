@@ -29,6 +29,19 @@ pub struct PaneGitInfo {
     pub ahead_behind: Option<(usize, usize)>,
 }
 
+impl PaneGitInfo {
+    /// `true` when the entry carries any git info at all. Everything a
+    /// non-repo (or a failed probe) produces is empty; the git-info
+    /// worker stretches the re-probe TTL for these, and the shared
+    /// git-info store applies the same rule to its freshness check.
+    pub fn has_git_info(&self) -> bool {
+        self.repo_root.is_some()
+            || self.branch.is_some()
+            || self.is_worktree
+            || self.ahead_behind.is_some()
+    }
+}
+
 /// A group of panes working in the same repository (or directory).
 #[derive(Debug, Clone)]
 pub struct RepoGroup {

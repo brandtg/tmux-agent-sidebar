@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-12
 **Context:** the CIFS freeze fix landed on `fix/cifs-git-probe-freeze` (`6b893c2`): non-repo paths no longer get the `git status`/`rev-list` probe storm, no-git-info paths re-probe on a 60s negative TTL, a resolve that hits the git subprocess deadline backs its path off for 30s, and the render thread stopped touching the pane cwd every tick (chdir skip, throttled checklist discovery, cached-path `.git` walk skip).
-**Status:** note only — no action requested. Revisit on the triggers below.
+**Status:** Candidate 1 (the shared stamped store) is implemented on `fix/cifs-git-probe-freeze` — `src/git_info_store.rs` plus the git-info worker's adopt/persist hooks. The remaining candidates are fallbacks only; the other pollers (ps/lsof, SQLite titles, version fetch) still run per instance and revisit on the triggers below.
 
 ---
 
