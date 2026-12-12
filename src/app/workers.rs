@@ -5,6 +5,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use crate::desktop_notification;
+use crate::git_info_store::GitInfoStore;
 use crate::group::{PaneGitInfo, resolve_pane_git_info};
 use crate::port::{self, PaneProcessSnapshot, PaneScanTarget};
 use crate::session;
@@ -16,6 +17,28 @@ use crate::version::{self, UpdateNotice};
 /// spawn per path per TTL instead of per tick) and the staleness of the
 /// branch label shown for panes without hook-provided worktree metadata.
 const GIT_INFO_TTL: Duration = Duration::from_secs(10);
+
+/// Re-probe interval for paths that resolved to NO git info at all — a
+/// non-repo directory, or a filesystem too sick to answer. Re-probing
+/// these on the normal TTL was a probe storm against a slow mount: the
+/// 2026-12-12 CIFS freeze report showed four doomed git spawns per
+/// weights dir per cycle, forever, because nothing remembered that the
+/// answer was "not a repo". The staleness cost is invisible — a non-repo
+/// path renders the same default row whether its entry is 10s or 60s old
+/// — so the retry budget stretches six-fold. A path that becomes a repo
+/// (git init, a cd) is picked up on the next lapsed pass; a pane that
+/// moves to a new path is a new cache key and resolves immediately.
+const GIT_INFO_NEGATIVE_TTL: Duration = Duration::from_secs(60);
+
+/// Backoff for a path whose resolve spent at least one full subprocess
+/// deadline ([`crate::git::GIT_TIMEOUT`]) — evidence the path's filesystem
+/// is sick (hung CIFS/NFS mount, blocked index.lock). The resolver worker
+/// is serial: a hung spawn costs up to the deadline plus the kill/reap and
+/// drain waits, so one bad mount used to delay git info for every other
+/// pane. A path that hits a deadline is skipped for this long and the
+/// worker gets back to the healthy paths; the re-probe after the window
+/// picks the mount up once it answers again.
+const GIT_INFO_TIMEOUT_BACKOFF: Duration = Duration::from_secs(30);
 
 /// How much of the pane tail is inspected for an approval prompt. agy
 /// renders the prompt block at the bottom of the screen; restricting the
@@ -145,7 +168,12 @@ pub(super) fn spawn(_state: &crate::state::AppState) -> Workers {
         }
     });
     std::thread::spawn(move || {
-        git_info_poll_loop(&git_info_req_rx, &git_info_res_tx);
+        let mut store = GitInfoStore::new(
+            GitInfoStore::default_path(),
+            GIT_INFO_TTL,
+            GIT_INFO_NEGATIVE_TTL,
+        );
+        git_info_poll_loop(&git_info_req_rx, &git_info_res_tx, &mut store);
     });
     std::thread::spawn(move || {
         port_scan_loop(&port_scan_req_rx, &port_scan_res_tx);
@@ -225,36 +253,123 @@ pub(super) fn snapshot_poll_loop(
 /// Git-metadata resolver worker. Owns the path→[`PaneGitInfo`] cache that
 /// `group_panes_by_repo` consumes: each tick the event loop sends the
 /// distinct pane working directories, the worker refreshes entries that are
-/// missing or older than [`GIT_INFO_TTL`] (one `git rev-parse` per stale
-/// path — the spawn the render thread used to pay every tick) and returns
-/// only the entries it refreshed; the event loop merges them into its own
-/// copy. Round-tripping the full map used to clone every entry twice per
-/// tick even when nothing was stale (audit 2026-11-25 M-state-3). Entries
-/// for paths that dropped out of the snapshot are pruned.
+/// missing, older than their TTL, or past their timeout backoff (one
+/// `git rev-parse` per stale path — the spawn the render thread used to pay
+/// every tick) and returns only the entries it refreshed; the event loop
+/// merges them into its own copy. Round-tripping the full map used to clone
+/// every entry twice per tick even when nothing was stale (audit 2026-11-25
+/// M-state-3). Entries for paths that dropped out of the snapshot are
+/// pruned, backoffs included.
+///
+/// The [`GitInfoStore`] dedups the work across sidebar instances: before
+/// probing a stale path, the pass consults the shared store (reloaded each
+/// pass) for another instance's fresh entry, and every entry it probes is
+/// recorded back into the store. See
+/// `docs/followup-shared-polling-2026-12-12.md`.
 pub(super) fn git_info_poll_loop(
     rx: &mpsc::Receiver<Vec<String>>,
     tx: &mpsc::Sender<HashMap<String, PaneGitInfo>>,
+    store: &mut GitInfoStore,
 ) {
     let mut cache: HashMap<String, (PaneGitInfo, std::time::Instant)> = HashMap::new();
+    let mut backoff: HashMap<String, std::time::Instant> = HashMap::new();
     while let Ok(paths) = rx.recv() {
         let now = std::time::Instant::now();
-        let wanted: HashSet<&str> = paths.iter().map(|path| path.as_str()).collect();
-        cache.retain(|path, _| wanted.contains(path.as_str()));
-        let mut refreshed: HashMap<String, PaneGitInfo> = HashMap::new();
-        for path in &paths {
-            let fresh = cache
-                .get(path)
-                .is_some_and(|(_, resolved_at)| now.duration_since(*resolved_at) < GIT_INFO_TTL);
-            if !fresh {
+        store.reload();
+        let epoch = crate::time::now_epoch_secs();
+        // The pass borrows the store immutably (adopt); puts buffer here
+        // and apply after, so the store's mutation stays in one place.
+        let mut puts: Vec<(String, PaneGitInfo)> = Vec::new();
+        let refreshed = git_info_refresh_pass(
+            &mut cache,
+            &mut backoff,
+            &paths,
+            now,
+            |path| {
+                let start = std::time::Instant::now();
                 let info = resolve_pane_git_info(path);
-                cache.insert(path.clone(), (info.clone(), now));
-                refreshed.insert(path.clone(), info);
-            }
+                // A resolve that spent a full git deadline means at least one
+                // probe timed out — the path's filesystem is sick; back it off
+                // so the serial worker returns to the healthy panes.
+                (info, start.elapsed() >= crate::git::GIT_TIMEOUT)
+            },
+            |path| store.fresh_entry(path, epoch),
+            |path, info| puts.push((path.to_string(), info.clone())),
+        );
+        for (path, info) in puts {
+            store.put(&path, &info, epoch);
+        }
+        if store.dirty() {
+            store.flush(epoch);
         }
         if tx.send(refreshed).is_err() {
             return;
         }
     }
+}
+
+/// One resolver pass over the current anchor set: refreshes the entries
+/// that are missing, stale, or past their backoff, and returns only what
+/// it refreshed (the event loop merges). Split out of
+/// [`git_info_poll_loop`] so the TTL/backoff decisions are testable
+/// without real git or wall-clock waits — `resolve` is injected and
+/// returns the entry plus whether the resolve hit a subprocess deadline;
+/// `adopt` consults the shared cross-process store (a fresh entry from
+/// any instance suppresses the local probe); `persist` records every
+/// probed entry back into the store.
+fn git_info_refresh_pass<R, A, P>(
+    cache: &mut HashMap<String, (PaneGitInfo, std::time::Instant)>,
+    backoff: &mut HashMap<String, std::time::Instant>,
+    paths: &[String],
+    now: std::time::Instant,
+    mut resolve: R,
+    mut adopt: A,
+    mut persist: P,
+) -> HashMap<String, PaneGitInfo>
+where
+    R: FnMut(&str) -> (PaneGitInfo, bool),
+    A: FnMut(&str) -> Option<PaneGitInfo>,
+    P: FnMut(&str, &PaneGitInfo),
+{
+    let wanted: HashSet<&str> = paths.iter().map(|path| path.as_str()).collect();
+    cache.retain(|path, _| wanted.contains(path.as_str()));
+    backoff.retain(|path, _| wanted.contains(path.as_str()));
+    let mut refreshed: HashMap<String, PaneGitInfo> = HashMap::new();
+    for path in paths {
+        if backoff.get(path).is_some_and(|until| now < *until) {
+            continue;
+        }
+        let ttl = if cache
+            .get(path)
+            .is_some_and(|(info, _)| !info.has_git_info())
+        {
+            GIT_INFO_NEGATIVE_TTL
+        } else {
+            GIT_INFO_TTL
+        };
+        let fresh = cache
+            .get(path)
+            .is_some_and(|(_, resolved_at)| now.duration_since(*resolved_at) < ttl);
+        if fresh {
+            continue;
+        }
+        // Another instance may have probed this path already: a fresh
+        // shared entry suppresses the local probe (the store's contract is
+        // idempotent/eventually consistent — see git_info_store).
+        if let Some(info) = adopt(path) {
+            cache.insert(path.clone(), (info.clone(), now));
+            refreshed.insert(path.clone(), info);
+            continue;
+        }
+        let (info, hit_deadline) = resolve(path);
+        if hit_deadline {
+            backoff.insert(path.clone(), now + GIT_INFO_TIMEOUT_BACKOFF);
+        }
+        persist(path, &info);
+        cache.insert(path.clone(), (info.clone(), now));
+        refreshed.insert(path.clone(), info);
+    }
+    refreshed
 }
 
 /// Port-scan worker. Runs the `ps` snapshot plus the `lsof` listening-port
@@ -615,6 +730,14 @@ mod git_info_worker_tests {
         rx.recv_timeout(Duration::from_secs(5)).unwrap()
     }
 
+    /// The TTL/backoff tests exercise one dimension at a time: no shared
+    /// store adoption, no persistence.
+    fn no_adopt(_: &str) -> Option<PaneGitInfo> {
+        None
+    }
+
+    fn no_persist(_: &str, _: &PaneGitInfo) {}
+
     #[test]
     fn replies_carry_only_refreshed_entries_and_merge_into_a_full_cache() {
         // M-state-3: the worker used to round-trip the whole cache every
@@ -624,7 +747,15 @@ mod git_info_worker_tests {
         // exist: a failed git resolve still produces a (default) entry.
         let (req_tx, req_rx) = mpsc::channel::<Vec<String>>();
         let (res_tx, res_rx) = mpsc::channel::<HashMap<String, PaneGitInfo>>();
-        let handle = std::thread::spawn(move || git_info_poll_loop(&req_rx, &res_tx));
+        let handle = std::thread::spawn(move || {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut store = GitInfoStore::new(
+                tmp.path().join("git-info.tsv"),
+                GIT_INFO_TTL,
+                GIT_INFO_NEGATIVE_TTL,
+            );
+            git_info_poll_loop(&req_rx, &res_tx, &mut store);
+        });
 
         let a = "/nonexistent-phase6-gitinfo-a";
         let b = "/nonexistent-phase6-gitinfo-b";
@@ -657,6 +788,312 @@ mod git_info_worker_tests {
 
         drop(req_tx);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn negative_results_get_a_stretched_ttl() {
+        // A path that resolves to no git info (non-repo, sick mount) is
+        // re-probed on the negative TTL, not the normal one: the 2026-12-12
+        // CIFS freeze report's probe storm ran every 10s forever, and a
+        // non-repo row renders identically at any staleness.
+        let base = std::time::Instant::now();
+        let mut cache = HashMap::new();
+        let mut backoff = HashMap::new();
+        let paths = vec!["/mnt/nas/cache/models".to_string()];
+        let mut probes = 0;
+        let mut resolve = |_: &str| {
+            probes += 1;
+            (PaneGitInfo::default(), false)
+        };
+
+        let first = git_info_refresh_pass(
+            &mut cache,
+            &mut backoff,
+            &paths,
+            base,
+            &mut resolve,
+            no_adopt,
+            no_persist,
+        );
+        assert_eq!(first.len(), 1, "the cold path resolves");
+        // Past the normal TTL but inside the negative one: no re-probe.
+        let second = git_info_refresh_pass(
+            &mut cache,
+            &mut backoff,
+            &paths,
+            base + Duration::from_secs(30),
+            &mut resolve,
+            no_adopt,
+            no_persist,
+        );
+        assert!(
+            second.is_empty(),
+            "a negative entry must not re-probe at the normal TTL"
+        );
+        let third = git_info_refresh_pass(
+            &mut cache,
+            &mut backoff,
+            &paths,
+            base + Duration::from_secs(GIT_INFO_NEGATIVE_TTL.as_secs()),
+            &mut resolve,
+            no_adopt,
+            no_persist,
+        );
+        assert_eq!(third.len(), 1, "re-probed once the negative TTL lapses");
+        assert_eq!(probes, 2);
+    }
+
+    #[test]
+    fn resolved_entries_keep_the_normal_ttl() {
+        let base = std::time::Instant::now();
+        let mut cache = HashMap::new();
+        let mut backoff = HashMap::new();
+        let paths = vec!["/repo".to_string()];
+        let repo_info = PaneGitInfo {
+            repo_root: Some("/repo".into()),
+            branch: Some("main".into()),
+            ..Default::default()
+        };
+        let mut resolve = |_: &str| (repo_info.clone(), false);
+
+        let first = git_info_refresh_pass(
+            &mut cache,
+            &mut backoff,
+            &paths,
+            base,
+            &mut resolve,
+            no_adopt,
+            no_persist,
+        );
+        assert_eq!(first.len(), 1);
+        let second = git_info_refresh_pass(
+            &mut cache,
+            &mut backoff,
+            &paths,
+            base + Duration::from_secs(5),
+            &mut resolve,
+            no_adopt,
+            no_persist,
+        );
+        assert!(
+            second.is_empty(),
+            "a resolved entry is fresh at the normal TTL"
+        );
+        let third = git_info_refresh_pass(
+            &mut cache,
+            &mut backoff,
+            &paths,
+            base + Duration::from_secs(11),
+            &mut resolve,
+            no_adopt,
+            no_persist,
+        );
+        assert_eq!(third.len(), 1, "re-probed after the normal TTL lapses");
+    }
+
+    #[test]
+    fn a_deadline_hitting_resolve_backs_off_its_path() {
+        // The serial worker must not let one sick mount delay every other
+        // pane: a resolve that hit a subprocess deadline is skipped for
+        // the backoff window even when its TTL has lapsed.
+        let base = std::time::Instant::now();
+        let mut cache = HashMap::new();
+        let mut backoff = HashMap::new();
+        let paths = vec!["/mnt/nas/cache/models".to_string()];
+        let repo_info = PaneGitInfo {
+            repo_root: Some("/repo".into()),
+            ..Default::default()
+        };
+        let hit_deadline = std::cell::RefCell::new(true);
+        let mut resolve = |_: &str| (repo_info.clone(), *hit_deadline.borrow());
+
+        let first = git_info_refresh_pass(
+            &mut cache,
+            &mut backoff,
+            &paths,
+            base,
+            &mut resolve,
+            no_adopt,
+            no_persist,
+        );
+        assert_eq!(first.len(), 1);
+        // The TTL (10s) has lapsed but the backoff (30s) holds the path.
+        let second = git_info_refresh_pass(
+            &mut cache,
+            &mut backoff,
+            &paths,
+            base + Duration::from_secs(11),
+            &mut resolve,
+            no_adopt,
+            no_persist,
+        );
+        assert!(
+            second.is_empty(),
+            "a deadline hit must back the path off past its TTL"
+        );
+        // Once the window lapses the path is probed again — and this time
+        // answers fast, so no new backoff is armed.
+        *hit_deadline.borrow_mut() = false;
+        let third = git_info_refresh_pass(
+            &mut cache,
+            &mut backoff,
+            &paths,
+            base + Duration::from_secs(GIT_INFO_TIMEOUT_BACKOFF.as_secs()),
+            &mut resolve,
+            no_adopt,
+            no_persist,
+        );
+        assert_eq!(third.len(), 1, "re-probed once the backoff lapses");
+    }
+
+    #[test]
+    fn backoff_entries_are_pruned_with_their_paths() {
+        // A pane that leaves the snapshot drops its backoff with its cache
+        // entry, so a path that returns is probed instead of inheriting a
+        // stale skip.
+        let base = std::time::Instant::now();
+        let mut cache = HashMap::new();
+        let mut backoff = HashMap::new();
+        let a = "/mnt/a".to_string();
+        let paths = vec![a.clone()];
+        let repo_info = PaneGitInfo {
+            repo_root: Some("/repo".into()),
+            ..Default::default()
+        };
+        let mut resolve = |_: &str| (repo_info.clone(), true);
+
+        git_info_refresh_pass(
+            &mut cache,
+            &mut backoff,
+            &paths,
+            base,
+            &mut resolve,
+            no_adopt,
+            no_persist,
+        );
+        assert!(
+            !backoff.is_empty(),
+            "sanity: the deadline hit armed a backoff"
+        );
+        // The path drops out of the snapshot: both maps prune it.
+        let other = vec!["/mnt/b".to_string()];
+        let mut ok = |_: &str| (repo_info.clone(), false);
+        git_info_refresh_pass(
+            &mut cache,
+            &mut backoff,
+            &other,
+            base + Duration::from_secs(1),
+            &mut ok,
+            no_adopt,
+            no_persist,
+        );
+        assert!(backoff.is_empty(), "the dropped path's backoff is pruned");
+        // It returns: no stale skip — probed immediately.
+        let third = git_info_refresh_pass(
+            &mut cache,
+            &mut backoff,
+            &paths,
+            base + Duration::from_secs(2),
+            &mut ok,
+            no_adopt,
+            no_persist,
+        );
+        assert_eq!(
+            third.len(),
+            1,
+            "a returning path is probed, not skipped by a stale backoff"
+        );
+    }
+
+    #[test]
+    fn a_fresh_shared_entry_suppresses_the_probe() {
+        // The shared store's whole point: another instance already probed
+        // this path — the fresh shared entry lands in the cache without a
+        // local resolve, and nothing is persisted back (the entry is
+        // already in the store).
+        let base = std::time::Instant::now();
+        let mut cache = HashMap::new();
+        let mut backoff = HashMap::new();
+        let paths = vec!["/repo".to_string()];
+        let shared = PaneGitInfo {
+            repo_root: Some("/repo".into()),
+            branch: Some("main".into()),
+            ..Default::default()
+        };
+        let mut resolved = false;
+        let mut persisted = false;
+        let refreshed = git_info_refresh_pass(
+            &mut cache,
+            &mut backoff,
+            &paths,
+            base,
+            |_: &str| {
+                resolved = true;
+                (PaneGitInfo::default(), false)
+            },
+            |_: &str| Some(shared.clone()),
+            |_: &str, _| {
+                persisted = true;
+            },
+        );
+        assert_eq!(refreshed.get("/repo"), Some(&shared));
+        assert!(!resolved, "a shared hit must not spawn git");
+        assert!(!persisted, "an adopted entry is already in the store");
+        // The adopted entry seeds the local cache, so the next pass treats
+        // it as fresh without consulting the store again.
+        assert!(cache.contains_key("/repo"));
+        let second = git_info_refresh_pass(
+            &mut cache,
+            &mut backoff,
+            &paths,
+            base + Duration::from_secs(5),
+            |_: &str| panic!("the adopted entry is fresh locally"),
+            no_adopt,
+            no_persist,
+        );
+        assert!(second.is_empty());
+    }
+
+    #[test]
+    fn probed_entries_are_persisted_including_negatives() {
+        // Every probed entry goes back into the store — the negative
+        // results included, because their stamp is what lets the other
+        // instances apply the stretched TTL.
+        let base = std::time::Instant::now();
+        let mut cache = HashMap::new();
+        let mut backoff = HashMap::new();
+        let paths = vec!["/repo".to_string(), "/nonrepo".to_string()];
+        let info = PaneGitInfo {
+            repo_root: Some("/repo".into()),
+            ..Default::default()
+        };
+        let seen: std::cell::RefCell<Vec<String>> = Default::default();
+        let refreshed = git_info_refresh_pass(
+            &mut cache,
+            &mut backoff,
+            &paths,
+            base,
+            |p: &str| {
+                seen.borrow_mut().push(format!("probe:{p}"));
+                if p == "/repo" {
+                    (info.clone(), false)
+                } else {
+                    (PaneGitInfo::default(), false)
+                }
+            },
+            no_adopt,
+            |p: &str, i: &PaneGitInfo| {
+                seen.borrow_mut()
+                    .push(format!("put:{p}:{}", i.has_git_info()));
+            },
+        );
+        assert_eq!(refreshed.len(), 2);
+        let seen = seen.borrow();
+        assert!(seen.iter().any(|e| e == "put:/repo:true"));
+        assert!(
+            seen.iter().any(|e| e == "put:/nonrepo:false"),
+            "negative entries persist too (the stretched TTL needs their stamp)"
+        );
     }
 }
 

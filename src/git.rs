@@ -5,8 +5,10 @@ use crate::subprocess;
 
 /// Deadline for every git subprocess; a hung git (stale NFS mount, blocked
 /// index.lock, credential prompt) must not stall the TUI event loop or the
-/// git polling thread beyond this.
-const GIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// git polling thread beyond this. `pub(crate)`: the git-info resolver
+/// worker measures its resolves against the same deadline to detect a sick
+/// filesystem (see `git_info_poll_loop`).
+pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) fn run_git(path: &str, args: &[&str]) -> Option<String> {
     let mut cmd_args = vec!["-C", path];

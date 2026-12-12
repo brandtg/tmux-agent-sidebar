@@ -7,6 +7,7 @@ pub(crate) mod debug;
 pub mod desktop_notification;
 pub mod event;
 pub mod git;
+pub(crate) mod git_info_store;
 pub mod group;
 pub mod line_edit;
 pub mod park;
