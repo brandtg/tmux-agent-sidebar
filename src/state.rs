@@ -5,6 +5,7 @@ use crate::ui::colors::ColorTheme;
 use crate::ui::icons::StatusIcons;
 
 mod chyron;
+mod clients;
 mod filter;
 mod focus;
 mod global;
@@ -28,9 +29,9 @@ pub use filter::RepoFilter;
 pub use focus::{Focus, FocusState};
 pub use global::{GlobalState, GroupBy, TodoScope};
 pub use layout::{
-    FrameLayout, GroupHeaderTarget, GroupStart, OVERVIEW_BUTTON_WIDTH, REPO_MENU_FOOTER_ROWS,
-    RemoveConfirmTarget, RepoSpawnTarget, RowTarget, SpawnModalTarget, SpawnRemoveTarget,
-    TodoRowTarget, WindowHeaderTarget,
+    ConnectionClickTarget, FrameLayout, GroupHeaderTarget, GroupStart, OVERVIEW_BUTTON_WIDTH,
+    REPO_MENU_FOOTER_ROWS, RemoveConfirmTarget, RepoSpawnTarget, RowTarget, SpawnModalTarget,
+    SpawnRemoveTarget, TodoRowTarget, WindowHeaderTarget,
 };
 pub(crate) use notices::debug_forced_display;
 pub(crate) use notices::parse_enabled_agents;
@@ -135,6 +136,12 @@ pub struct AppState {
     pub notices: NoticesState,
     /// Update notice shown when a newer GitHub release is available.
     pub version_notice: Option<crate::version::UpdateNotice>,
+    /// Attached tmux clients, refreshed with every session snapshot
+    /// (one `list-clients` per tick in the snapshot worker). Drives the
+    /// header's mobile-client warning and the menu's Connections
+    /// section. A failed fetch keeps the last-known-good listing — a
+    /// failed call is not evidence that no clients are attached.
+    pub clients: Vec<crate::tmux::ClientInfo>,
     /// Shared state across sidebar instances, persisted to tmux global variables.
     pub global: GlobalState,
     /// Local text search over the agent list (`/`). Not shared across
@@ -255,6 +262,7 @@ impl AppState {
             popup_op_active: None,
             notices: NoticesState::default(),
             version_notice: None,
+            clients: Vec::new(),
             global,
             search: SearchState::default(),
             chyron: ChyronState::default(),

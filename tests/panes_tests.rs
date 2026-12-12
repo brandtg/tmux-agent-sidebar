@@ -541,6 +541,87 @@ fn repo_popup_renders_repo_names_when_open() {
     );
 }
 
+// The Connections section of the open menu: every client attached to
+// this tmux server gets a row, mobile (phone-width) clients read in the
+// warning hue and carry the `mobile` tag, and the section header carries
+// the detach-all-mobile action while any are attached.
+#[test]
+fn repo_popup_renders_connections_section_when_open() {
+    let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
+    let mut state = make_state(vec![SessionInfo {
+        session_name: "main".into(),
+        windows: vec![WindowInfo {
+            window_id: "@1".into(),
+            window_name: "frontend".into(),
+            window_active: true,
+            auto_rename: false,
+            panes: vec![pane.clone()],
+        }],
+    }]);
+    state.repo_groups = vec![
+        make_repo_group("frontend", vec![pane.clone()]),
+        make_repo_group("backend", vec![pane.clone()]),
+    ];
+    state.rebuild_row_targets();
+    state.clients = vec![
+        tmux_agent_sidebar::tmux::ClientInfo {
+            tty: "/dev/pts/35".into(),
+            width: 60,
+            height: 20,
+            session: "main".into(),
+            termname: "xterm-256color".into(),
+            control_mode: false,
+        },
+        tmux_agent_sidebar::tmux::ClientInfo {
+            tty: "/dev/pts/1".into(),
+            width: 200,
+            height: 50,
+            session: "main".into(),
+            termname: "foot-extra".into(),
+            control_mode: false,
+        },
+    ];
+    state.popup = tmux_agent_sidebar::state::PopupState::Repo {
+        scroll: 0,
+        repo_start: 0,
+        selected: 0,
+        area: None,
+    };
+
+    // The snapshot locks in the section's placement (between the notices
+    // and the repo list), the mobile tag, and the detach slots.
+    insta::assert_snapshot!(render_to_string(&mut state, 64, 30), @"
+    ☰                                                          ⚠ ⓘ ▾
+    ▾ f┌───────────────────────────────────────────────────────────┐
+    ┃ ○│   Missing hooks                                           │
+       │     claude                                                │
+       │     - Stop                                                │
+    ▾ b│                                                           │
+    ┃ ○│   Connections (2)                          [detach mobile]│
+       │     /dev/pts/35 · main · 60x20 · mobile           [detach]│
+       │     /dev/pts/1 · main · 200x50                    [detach]│
+       │ Repos                                                     │
+       │ All                                                       │
+       │ frontend                                                  │
+       │ backend                                                   │
+       │───────────────────────────────────────────────────────────│
+       │ Help                                                      │
+       └───────────────────────────────────────────────────────────┘
+    ");
+    // The detach click targets are hit-test geometry — non-visual state,
+    // so they stay as a direct assertion.
+    assert_eq!(
+        state.layout.connection_targets.len(),
+        3,
+        "detach-all-mobile + one [detach] per client"
+    );
+    assert!(state.layout.connection_targets[0].tty.is_none());
+    assert_eq!(
+        state.layout.connection_targets[1].tty.as_deref(),
+        Some("/dev/pts/35")
+    );
+}
+
 #[test]
 fn repo_popup_highlights_selected_entry_with_background() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);

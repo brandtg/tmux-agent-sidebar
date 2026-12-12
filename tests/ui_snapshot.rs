@@ -97,6 +97,43 @@ fn snapshot_secondary_header_without_notices() {
     ");
 }
 
+// The header warning while a mobile (phone-width) client is attached:
+// `⚠` sits left of the menu button, which keeps its column and its
+// action. One click on the glyph detaches every mobile client
+// (src/state/clients.rs).
+#[test]
+fn snapshot_header_shows_client_warning_when_mobile_attached() {
+    let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
+    let mut state = make_state(vec![SessionInfo {
+        session_name: "main".into(),
+        windows: vec![WindowInfo {
+            window_id: "@1".into(),
+            window_name: "project".into(),
+            window_active: true,
+            auto_rename: false,
+            panes: vec![pane.clone()],
+        }],
+    }]);
+    state.repo_groups = vec![make_repo_group("project", vec![pane])];
+    state.clients.push(tmux_agent_sidebar::tmux::ClientInfo {
+        tty: "/dev/pts/35".into(),
+        width: 60,
+        height: 20,
+        session: "main".into(),
+        termname: "xterm-256color".into(),
+        control_mode: false,
+    });
+    state.rebuild_row_targets();
+
+    let output = render_to_string(&mut state, 28, 25);
+    insta::assert_snapshot!(output, @"
+    ☰                      ⚠ ⓘ ▾
+    ▾ project
+    ┃ ○ claude
+        Waiting for prompt…
+    ");
+}
+
 // The chyron overlaying the toolbar while an event is alive. The
 // banner renders between the overview button's left columns and the
 // menu button's right corner, pads its whole area (so stale toolbar

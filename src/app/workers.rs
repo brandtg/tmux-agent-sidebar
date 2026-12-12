@@ -109,6 +109,10 @@ pub(super) struct SnapshotRequest {
 /// fold treats that exactly as the inline scan returning `None`.
 pub(super) struct SnapshotRaw {
     pub panes_output: Option<String>,
+    /// The same tick's `list-clients` listing. `None` when the spawn
+    /// failed — the caller holds its last-known-good client list and
+    /// retries next tick, exactly like `panes_output`.
+    pub clients_output: Option<String>,
     pub globals_requested: bool,
     pub global_options: Option<HashMap<String, String>>,
     pub fetched_at: std::time::Instant,
@@ -181,6 +185,11 @@ pub(super) fn snapshot_poll_loop(
         // focus write may be applied, anything older may not.
         let fetched_at = std::time::Instant::now();
         let panes_output = tmux::fetch_pane_listing();
+        // The attached-client listing rides the same tick: one cheap
+        // server-local query next to `list-panes`, so the mobile-client
+        // warning and the Connections section stay as fresh as the pane
+        // list without a second polling thread.
+        let clients_output = tmux::fetch_client_listing();
         // The process snapshot is armed by exactly the conditions the
         // parse-time scan used (`process_snapshot_for_panes` inspects the
         // listing), so the fold sees the same snapshot it would have
@@ -204,6 +213,7 @@ pub(super) fn snapshot_poll_loop(
             .flatten();
         let _ = tx.send(SnapshotRaw {
             panes_output,
+            clients_output,
             globals_requested: request.include_globals,
             global_options,
             fetched_at,

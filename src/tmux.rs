@@ -1,3 +1,4 @@
+mod clients;
 mod commands;
 mod options;
 mod panes;
@@ -5,6 +6,7 @@ mod query;
 mod signal;
 mod types;
 
+pub(crate) use clients::{fetch_client_listing, is_mobile_client, parse_client_listing};
 pub use commands::{
     display_message, enable_tmux_ipc, kill_window, new_window, pane_session_name, paste_to_pane,
     run_tmux, run_tmux_blocking, run_tmux_capture, run_tmux_capture_raw, select_pane, send_command,
@@ -59,9 +61,9 @@ pub(crate) use signal::broadcast_refresh;
 pub(crate) use signal::is_sidebar_process;
 pub(crate) use signal::signal_usr1;
 pub use types::{
-    AGY_BIN, ANTIGRAVITY_AGENT, AgentType, CLAUDE_AGENT, CODEX_AGENT, HERMES_AGENT, OPENCODE_AGENT,
-    OtherPane, PaneAttention, PaneInfo, PaneStatus, PermissionMode, SessionInfo, WindowInfo,
-    WindowStatus, WorktreeMetadata,
+    AGY_BIN, ANTIGRAVITY_AGENT, AgentType, CLAUDE_AGENT, CODEX_AGENT, ClientInfo, HERMES_AGENT,
+    OPENCODE_AGENT, OtherPane, PaneAttention, PaneInfo, PaneStatus, PermissionMode, SessionInfo,
+    WindowInfo, WindowStatus, WorktreeMetadata,
 };
 
 #[cfg(test)]

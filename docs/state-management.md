@@ -167,13 +167,14 @@ Per-pane file-based state:
 | `popup` | On user input / render | `PopupState` enum: `None` / `Repo` / `SpawnInput` / `Help` / `RemoveConfirm` / `TodoMoveList` (the list-mode move-to-list picker). Enforces "at most one popup open" via the type system. `Repo` carries a `scroll` the renderer owns: it clamps the value and keeps the selection inside the window each frame, so the popup scrolls todo-style (`N more ↓` indicator) instead of clipping the tail |
 | `popup_op_seq` / `popup_op_active` | On popup-op dispatch / apply | Monotonic dispatch counter and the id whose result may still mutate the popup. `start_popup_op` stamps each worker result with the next id; `apply_popup_op_result` drops stale results (popup closed or replaced) and flashes a stale success instead of dropping it silently. Closing or reopening the modal invalidates the id |
 | `flash` | On user feedback, cleared by expiry | Transient banner (`Flash`: severity + text + expiry) for spawn / remove / resume feedback. Severity travels with the message (`set_flash` = info, `set_flash_error` = error); the renderer colors by severity, never by substring-sniffing the text. The todo yank (`y`) deliberately does not use the banner — it would cover the sidebar's last row — and lights the yanked row's text in the accent instead (`todos.yank_flash`, a 1 s index+text-keyed stamp) |
-| `layout` | Every frame (render) | `FrameLayout` sub-struct bundling the ephemeral fields the UI rewrites every frame for click hit-testing: `pane_row_targets`, `group_starts` (visible group headers and their first row, used by `[` / `]`), `line_to_row`, `toolbar_row`, `banner_width`, `menu_button_col` (the merged `ⓘ` menu button in the header row), `repo_spawn_targets`, `spawn_remove_targets`, `group_header_targets` (fold toggles), `window_header_targets` (`index:name` rows jump the tmux client to that window), `todo_row_targets`, `todo_input_rect`, `todo_area`, `flash_rect` |
+| `layout` | Every frame (render) | `FrameLayout` sub-struct bundling the ephemeral fields the UI rewrites every frame for click hit-testing: `pane_row_targets`, `group_starts` (visible group headers and their first row, used by `[` / `]`), `line_to_row`, `toolbar_row`, `banner_width`, `menu_button_col` (the merged `ⓘ` menu button in the header row), `connection_targets` (the Connections section's detach actions: per-client `[detach]` rows plus the detach-all-mobile row), `repo_spawn_targets`, `spawn_remove_targets`, `group_header_targets` (fold toggles), `window_header_targets` (`index:name` rows jump the tmux client to that window), `todo_row_targets`, `todo_input_rect`, `todo_area`, `flash_rect` |
 | `notices` | Once at startup / on copy | `NoticesState` sub-struct: `missing_hook_groups`, `claude_plugin_status`, `claude_settings_has_residual_hooks`, `claude_plugin_notice`, `enabled_agents`, `copy_targets`, `copied_at`. The menu button's column lives in `layout.menu_button_col` |
 | `timers` | Refresh cycle | `RefreshTimers` sub-struct gating periodic work: `last_port_refresh`, `port_scan_initialized`, `last_bg_shell_sweep`, `last_approval_scan`, `approval_scan_initialized` |
 | `spinner_frame` | Every 200ms (animation) | Spinner animation frame counter |
 | `icons` | Once at startup | `StatusIcons` theme (overridable via tmux options) |
 | `tmux_pane` | Once at startup | This sidebar's own tmux pane ID |
 | `version_notice` | Once at startup (bg fetch) | GitHub release update notice, `None` when up-to-date |
+| `clients` | Every 1s (snapshot tick) | Attached tmux clients from one `list-clients` per tick (`ClientInfo`: tty, width/height, session, termname, control-mode flag), fetched by the snapshot worker next to `list-panes`; a failed fetch holds the last-known-good listing. Drives the header's `⚠` mobile-client warning (a client narrower than `global.popup_max_width` — the shared `@sidebar_popup_max_width` threshold — counts as mobile) and the menu's Connections section. `shows_client_warning` stays false in popup mode: the popup's own client is the narrow one |
 | `sessions.names` | Every 10s (background thread) | `session_id → session name` map; scanned by `session_poll_loop` in `app/workers.rs` so the TUI thread never blocks on filesystem/subprocess I/O. Covers Claude `/rename` labels (`~/.claude/sessions/*.json`), Hermes session titles (`~/.hermes/state.db`), Antigravity conversation titles (`~/.gemini/antigravity-cli/conversation_summaries.db`), and OpenCode session titles (`~/.local/share/opencode/opencode.db`) — the dbs via read-only `sqlite3` probes; Codex has no session-title store. Re-applied to every pane on every tick because the snapshot rebuild wipes labels |
 | `other_windows` | Every 1s (snapshot) | Non-agent windows sharing a repo with the listed agents, keyed by the same repo key as `repo_groups` (the `w`-mode window rows' data source) |
 | `git_info_cache` | 10s TTL per path (git-info resolver worker); primed synchronously by the first snapshot | Resolved git metadata per pane working directory (`PaneGitInfo`: repo root, branch, dirty, ahead/behind), consumed by `group_panes_by_repo` — after the synchronous prime the render thread never spawns git for grouping |
@@ -196,6 +197,7 @@ Per-pane file-based state:
 ├─────────────────────────────────────────────────────────────┤
 │  Every 1s (snapshot tick, worker-fed)                       │
 │  SnapshotRequest → snapshot_poll_loop → fetch_pane_listing, │
+│  fetch_client_listing → apply_client_listing (clients);     │
 │  apply_session_refresh / apply_snapshot: repo_groups,       │
 │  focus_state.focused_pane_id, proxy_focused_pane_id,        │
 │  layout.pane_row_targets, task_progress, chyron             │
@@ -242,7 +244,7 @@ Per-pane file-based state:
 │  layout.line_to_row, layout.menu_button_col,                │
 │  popup area (Repo/SpawnInput/Help/RemoveConfirm/            │
 │  TodoMoveList variants),                                    │
-│  notices.copy_targets                                       │
+│  notices.copy_targets, layout.connection_targets            │
 └─────────────────────────────────────────────────────────────┘
 ```
 

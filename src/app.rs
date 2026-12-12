@@ -400,6 +400,10 @@ pub fn run(
                     reconcile_group_by_change(&mut state);
                 }
             }
+            // The same tick's client listing (the header warning and the
+            // menu's Connections section). `None` — a failed fetch —
+            // holds the last-known-good list inside `apply_client_listing`.
+            state.apply_client_listing(raw.clients_output.as_deref());
             // Whether this tick's snapshot was applied (the fold ran and
             // rebuilt the targets). Captured before the match below
             // consumes `panes_output`.

@@ -151,6 +151,27 @@ plugin setup need attention). Notice lines are click-to-copy.
 | ----- | --------------- |
 | `Esc` | Close the popup |
 
+## Connections
+
+The repo filter popup also lists every client attached to this tmux server —
+the "Connections" section, between the notices and the repo list. Each row
+shows the client's tty, session, and terminal dimensions; phone-width
+clients (narrower than `@sidebar_popup_max_width`, the same threshold the
+popup layout uses) are tagged `mobile`.
+
+While a mobile client is attached, the sidebar header shows a `⚠` warning
+next to the menu button (desktop sidebars only — a popup sidebar is itself
+the mobile client). One click on the warning detaches every mobile client;
+inside the popup, `[detach mobile]` does the same, and each row's
+`[detach]` button detaches just that client. Detached clients disappear
+from the listing on the next refresh.
+
+| Click target        | Action                          |
+| ------------------- | ------------------------------- |
+| Header `⚠`          | Detach every mobile client      |
+| `[detach mobile]`   | Detach every mobile client      |
+| Row `[detach]`      | Detach that one client          |
+
 ## Help popup
 
 Opened with `?`; a keyboard reference for the shortcuts above.
