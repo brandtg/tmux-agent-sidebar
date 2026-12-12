@@ -665,6 +665,11 @@ impl AppState {
         // `@pane_session_title` permanently masked future titles and a
         // leaked `@pane_bg_pid` broke `discover_bg_shells` for the next
         // agent session in the same pane.
+        //
+        // The partner id must be read before this pane's own options
+        // are unset — the dead pane's `@pane_pair_with` is the only
+        // place it is recorded.
+        let partner = tmux::get_pane_option_value(pane_id, tmux::PANE_PAIR_WITH);
         let writes: Vec<tmux::PaneOptionWrite> = tmux::AGENT_PANE_META_KEYS
             .iter()
             .map(|key| tmux::PaneOptionWrite::Unset { key })
@@ -672,6 +677,29 @@ impl AppState {
         tmux::apply_pane_options(pane_id, &writes);
 
         let _ = std::fs::remove_file(activity::log_file_path(pane_id));
+        // The mailbox dies with the pane too: messages to an agent that
+        // is gone are dead, and a stale file would keep surfacing in
+        // `msg list` and the inbox popup.
+        let _ = std::fs::remove_file(crate::msg::mailbox_path_in(
+            &crate::paths::runtime_dir(),
+            pane_id,
+        ));
+        // Best-effort partner clear: the surviving side must not keep a
+        // pair glyph pointing at a dead pane. Empty/unset reads as
+        // unpaired; a failed write to an already-gone partner is fine.
+        if !partner.trim().is_empty() {
+            tmux::apply_pane_options(
+                partner.trim(),
+                &[
+                    tmux::PaneOptionWrite::Unset {
+                        key: tmux::PANE_PAIR_WITH,
+                    },
+                    tmux::PaneOptionWrite::Unset {
+                        key: tmux::PANE_PAIR_THREAD,
+                    },
+                ],
+            );
+        }
     }
 
     fn refresh_activity_data(&mut self) {

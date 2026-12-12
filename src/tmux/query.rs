@@ -849,6 +849,16 @@ fn clear_agent_pane_state(pane_id: &str) {
     apply_pane_options(pane_id, &writes);
     let log_path = crate::activity::log_file_path(pane_id);
     let _ = std::fs::remove_file(log_path);
+    // The mailbox dies with the pane as well: messages to an agent that
+    // dropped to shell are dead, and a stale file would keep surfacing
+    // in `msg list` and the inbox popup. (The partner's `@pane_pair_with`
+    // is cleared by the sidebar's dead-pane sweep, which reads the dead
+    // pane's pointer before unsetting it — this hook-side teardown does
+    // not pay that read.)
+    let _ = std::fs::remove_file(crate::msg::mailbox_path_in(
+        &crate::paths::runtime_dir(),
+        pane_id,
+    ));
 }
 
 /// Basenames that read as "a shell owns this pane". Shared by the
