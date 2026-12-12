@@ -285,9 +285,7 @@ model; state it plainly in the eventual help text rather than pretending.
 ## A possible phasing (spike-sized, not a plan)
 
 - Spike 1 — receipts: DONE 2026-12-12 (docs/agent-messaging-spike.md). GO.
-- Step 2 — courier: `msg send` CLI + mailbox files + the delivery ladder
-  with the shell and permission gates. Deliverable: two agents can
-  exchange one round trip under human supervision.
+- Step 2 — courier: detailed plan in docs/agent-messaging-plan.md (2026-12-12).
 - Step 3 — pairing + inbox UI: pair state, badges, chyron, inbox popup,
   hold-reason surfacing.
 - Step 4 — drive policy: mid-turn steering (if spike says it is real),
