@@ -256,6 +256,106 @@ fn auto_close_kills_sidebar_panes_individually_and_the_window_with_them() {
     );
 }
 
+/// M-07 2026-12-08: the auto-hide flow had no end-to-end coverage — the
+/// pipeline suite was wide-only by construction, and the hide/restore
+/// predicates were only pure-unit tested. A phone attaching (client
+/// width below the popup threshold) must close the split, replay the
+/// pre-sidebar arrangement, and leave the `@sidebar_auto_hidden` marker
+/// behind; a desktop client driving the window again must reopen the
+/// split and clear the marker.
+#[test]
+#[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
+fn narrow_client_auto_hides_the_split_and_a_wide_client_restores_it() {
+    let server = ScopedServer::spawn();
+    // A second base pane gives the window layout real structure, so the
+    // replay assertion (post-hide layout == pre-sidebar layout) is not
+    // trivially true.
+    let status = Command::new("tmux")
+        .args(["split-window", "-t", &server.window, "-h"])
+        .status()
+        .expect("seed second pane");
+    assert!(status.success(), "seeding the second pane failed");
+    let pane_path = Command::new("tmux")
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            &server.pane,
+            "#{pane_current_path}",
+        ])
+        .output()
+        .unwrap();
+    let pane_path = String::from_utf8_lossy(&pane_path.stdout)
+        .trim()
+        .to_string();
+    let window_layout = || {
+        let output = Command::new("tmux")
+            .args([
+                "display-message",
+                "-p",
+                "-t",
+                &server.window,
+                "#{window_layout}",
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+
+    // Create the split under a wide (desktop) client.
+    assert_eq!(server.pane_count(), 2, "fixture: two base panes");
+    let pre_sidebar_layout = window_layout();
+    let code = run_toggle(&["toggle", &server.window, &pane_path, "200"]);
+    assert_eq!(code, 0, "toggle create must exit 0");
+    assert!(server.sidebar_pane().is_some(), "sidebar split must appear");
+
+    // A narrow (phone) client drives the window: the split hides.
+    let code = run_toggle(&["maintain-width", &server.window, "60"]);
+    assert_eq!(code, 0, "maintain-width hide must exit 0");
+    assert!(
+        server.sidebar_pane().is_none(),
+        "a client below the popup threshold must hide the split"
+    );
+    assert_eq!(server.pane_count(), 2, "only the base panes remain");
+    assert_eq!(
+        window_layout(),
+        pre_sidebar_layout,
+        "the close must replay the pre-sidebar arrangement"
+    );
+    assert_eq!(
+        window_option(&server.window, "@sidebar_auto_hidden"),
+        "1",
+        "the close must be marked as the auto-hide's doing"
+    );
+
+    // The phone goes away, a desktop client drives the window again.
+    let code = run_toggle(&["maintain-width", &server.window, "200"]);
+    assert_eq!(code, 0, "maintain-width restore must exit 0");
+    assert!(
+        server.sidebar_pane().is_some(),
+        "a wide client must reopen the split via the marker"
+    );
+    assert_eq!(
+        window_option(&server.window, "@sidebar_auto_hidden"),
+        "",
+        "the marker must clear with the restore"
+    );
+}
+
+fn window_option(window_id: &str, option: &str) -> String {
+    let output = Command::new("tmux")
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            window_id,
+            &format!("#{{{}}}", option),
+        ])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
 fn window_exists(window_id: &str) -> bool {
     let output = Command::new("tmux")
         .args(["list-windows", "-a", "-F", "#{window_id}"])

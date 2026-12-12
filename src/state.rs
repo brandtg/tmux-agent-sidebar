@@ -28,15 +28,16 @@ pub use filter::RepoFilter;
 pub use focus::{Focus, FocusState};
 pub use global::{GlobalState, GroupBy, TodoScope};
 pub use layout::{
-    FrameLayout, GroupHeaderTarget, GroupStart, OVERVIEW_BUTTON_WIDTH, RepoSpawnTarget, RowTarget,
-    SpawnRemoveTarget, TodoRowTarget, WindowHeaderTarget,
+    FrameLayout, GroupHeaderTarget, GroupStart, OVERVIEW_BUTTON_WIDTH, REPO_MENU_FOOTER_ROWS,
+    RemoveConfirmTarget, RepoSpawnTarget, RowTarget, SpawnModalTarget, SpawnRemoveTarget,
+    TodoRowTarget, WindowHeaderTarget,
 };
 pub(crate) use notices::debug_forced_display;
 pub(crate) use notices::parse_enabled_agents;
 pub use notices::{ClaudePluginNotice, NoticesCopyTarget, NoticesMissingHookGroup, NoticesState};
 pub use pane_runtime::{PaneRuntimeMap, PaneRuntimeState, WindowFinished};
 pub(crate) use popup::HelpCachedLine;
-pub use popup::{PopupOpResult, PopupState, SpawnField};
+pub use popup::{PopupOpResult, PopupState, RemoveConfirmChoice, SpawnField, SpawnModalAction};
 pub use project_todo::ProjectTodoState;
 #[cfg(test)]
 pub(crate) use refresh::{TaskProgressDecision, classify_task_progress};
@@ -182,6 +183,16 @@ pub struct AppState {
     /// popup mode also forces window-active/focused semantics to keep the
     /// compact viewport readable.
     pub popup_mode: bool,
+    /// Popup-local compact-density override, set by the `c` key while
+    /// running in popup mode. `None` means "the popup default", which is
+    /// compact on (M-01 2026-12-08: a phone viewport spends its rows on
+    /// agents, not on three-line cards). The override deliberately never
+    /// touches the shared `@sidebar_compact` option: a popup-local
+    /// toggle must not broadcast to desktop sidebars, and the option
+    /// sync (`GlobalState::apply_options`) would otherwise overwrite the
+    /// forced default on the next frame. Desktop sidebars never read
+    /// this field.
+    pub popup_compact_override: Option<bool>,
     /// Whether the sidebar's window currently contains no pane other than
     /// the sidebar's own pane. Recomputed on every session snapshot;
     /// always false in popup mode (a popup has no pane of its own). The
@@ -252,10 +263,43 @@ impl AppState {
             project_todos: ProjectTodoState::default(),
             sessions: SessionNamesState::default(),
             popup_mode: false,
+            popup_compact_override: None,
             window_has_no_other_panes: false,
             own_pane_cwd: None,
             quit_requested: false,
             snapshot_now: false,
+        }
+    }
+
+    // ─── Row density ─────────────────────────────────────────────────
+
+    /// The density the agent list renders at: the shared compact flag
+    /// on the desktop; compact-on by default in popup mode, with the
+    /// popup-local `c` override on top (M-01 2026-12-08). Every density
+    /// branch — row collection and wheel-scroll granularity — reads
+    /// this instead of `global.compact`, so the secondary behaviors
+    /// (remove-marker placement, one-line scroll notch) follow the
+    /// rendered rows automatically.
+    pub fn effective_compact(&self) -> bool {
+        if self.popup_mode {
+            self.popup_compact_override.unwrap_or(true)
+        } else {
+            self.global.compact
+        }
+    }
+
+    /// The `c` key. On the desktop this flips and broadcasts the shared
+    /// `@sidebar_compact` option (`GlobalState::toggle_compact`). In
+    /// popup mode it flips only the popup-local override: the popup is
+    /// an ephemeral view, the shared option is server-global, and a
+    /// phone toggle must not leak to — or be reverted by the option
+    /// sync of — desktop sidebars.
+    pub fn toggle_compact_view(&mut self) {
+        if self.popup_mode {
+            let current = self.effective_compact();
+            self.popup_compact_override = Some(!current);
+        } else {
+            self.global.toggle_compact();
         }
     }
 
@@ -1549,7 +1593,9 @@ mod tests {
         state.popup = PopupState::Repo {
             scroll: 0,
             selected: 0,
-            area: Some(ratatui::layout::Rect::new(0, 3, 20, 5)),
+            // Inner height 5: three list rows, then the footer's divider
+            // and Help entry (M-03 2026-12-08).
+            area: Some(ratatui::layout::Rect::new(0, 3, 20, 7)),
             repo_start: 0,
         };
 
@@ -1699,5 +1745,56 @@ mod tests {
             },
         ];
         assert_eq!(state.repo_names(), vec!["All", "alpha", "beta"]);
+    }
+
+    #[test]
+    fn effective_compact_follows_the_shared_flag_on_the_desktop() {
+        let mut state = AppState::new("%99".into());
+        assert!(!state.effective_compact());
+        state.global.compact = true;
+        assert!(state.effective_compact());
+        // The popup override is never read off-popup.
+        state.popup_compact_override = Some(false);
+        assert!(state.effective_compact());
+    }
+
+    #[test]
+    fn popup_defaults_to_compact_rows() {
+        // M-01 2026-12-08: a phone viewport spends its rows on agents,
+        // not on three-line cards. The default is compact-on regardless
+        // of the shared flag, and the override starts unset.
+        let mut state = AppState::new("%99".into());
+        state.popup_mode = true;
+        assert!(!state.global.compact, "desktop flag untouched");
+        assert!(state.effective_compact());
+        assert!(state.popup_compact_override.is_none());
+    }
+
+    #[test]
+    fn c_in_popup_mode_flips_only_the_local_override() {
+        // The shared @sidebar_compact option is server-global; a
+        // popup-local toggle must not broadcast to (or be reverted by
+        // the option sync of) desktop sidebars.
+        let mut state = AppState::new("%99".into());
+        state.popup_mode = true;
+        assert!(state.effective_compact(), "popup default is compact");
+
+        state.toggle_compact_view();
+        assert_eq!(state.popup_compact_override, Some(false));
+        assert!(!state.effective_compact());
+        assert!(!state.global.compact, "shared flag untouched");
+
+        state.toggle_compact_view();
+        assert_eq!(state.popup_compact_override, Some(true));
+        assert!(state.effective_compact());
+    }
+
+    #[test]
+    fn c_on_the_desktop_still_broadcasts_the_shared_flag() {
+        let mut state = AppState::new("%99".into());
+        assert!(state.popup_compact_override.is_none());
+        state.toggle_compact_view();
+        assert!(state.global.compact);
+        assert!(state.popup_compact_override.is_none());
     }
 }

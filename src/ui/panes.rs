@@ -14,7 +14,10 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
 
-use crate::state::{AppState, Focus, PopupState, RepoFilter, SpawnField};
+use crate::state::{
+    AppState, Focus, PopupState, RemoveConfirmChoice, RemoveConfirmTarget, RepoFilter, SpawnField,
+    SpawnModalAction, SpawnModalTarget,
+};
 use crate::ui::paint_background;
 
 pub(super) const SPAWN_BUTTON: &str = "+";
@@ -148,16 +151,21 @@ const POPUP_BORDER_ROWS: u16 = 2;
 // Row offsets inside the inner area of the compact popup. REPO, MODE,
 // and AGENT always render; NAME only for worktree spawns, so the
 // folder layout is one row shorter and the error/status row moves up.
+// The tappable action row (M-03 2026-12-08) sits between the fields
+// and the status row in both orientations.
 const COMPACT_REPO_Y: u16 = 0;
 const COMPACT_MODE_Y: u16 = 1;
 const COMPACT_AGENT_Y: u16 = 2;
 const COMPACT_NAME_Y: u16 = 3;
-const COMPACT_ERROR_Y: u16 = 4;
-const COMPACT_ERROR_FOLDER_Y: u16 = 3;
+const COMPACT_ACTION_Y: u16 = 4;
+const COMPACT_ACTION_FOLDER_Y: u16 = 3;
+const COMPACT_ERROR_Y: u16 = 5;
+const COMPACT_ERROR_FOLDER_Y: u16 = 4;
 
 // Row offsets inside the inner area of the expanded Vercel popup.
 // Each section is label → value with a blank spacer between them.
-// Same conditional-NAME rule as the compact layout.
+// Same conditional-NAME rule as the compact layout; the action row
+// reuses the trailing blank spacer before the status row.
 const EXP_REPO_LABEL_Y: u16 = 1;
 const EXP_REPO_VALUE_Y: u16 = 2;
 const EXP_MODE_LABEL_Y: u16 = 4;
@@ -166,6 +174,8 @@ const EXP_AGENT_LABEL_Y: u16 = 7;
 const EXP_AGENT_VALUE_Y: u16 = 8;
 const EXP_NAME_LABEL_Y: u16 = 10;
 const EXP_NAME_VALUE_Y: u16 = 11;
+const EXP_ACTION_Y: u16 = 12;
+const EXP_ACTION_FOLDER_Y: u16 = 9;
 const EXP_ERROR_Y: u16 = 13;
 const EXP_ERROR_FOLDER_Y: u16 = 10;
 
@@ -206,7 +216,7 @@ pub(super) fn render_spawn_input_popup(frame: &mut Frame, state: &mut AppState, 
     // The NAME row exists only for worktree spawns; the folder layout
     // is one section shorter in both orientations.
     let content_rows: u16 = if compact {
-        if has_name { 5 } else { 4 }
+        if has_name { 6 } else { 5 }
     } else if has_name {
         13
     } else {
@@ -295,25 +305,97 @@ pub(super) fn render_spawn_input_popup(frame: &mut Frame, state: &mut AppState, 
         })
     };
 
+    // M-03 2026-12-08: tappable action row (the phone path to
+    // confirm/cancel, which on a keyboard are Enter/Esc) plus tap
+    // targets on the field rows (tap = focus, and on REPO/MODE/AGENT
+    // one tap cycles the value forward). Rewritten every frame; stale
+    // entries after a close are unreachable (routing is gated on
+    // `is_spawn_input_open`).
+    state.layout.spawn_modal_targets.clear();
+    let action_y = if compact {
+        if has_name {
+            COMPACT_ACTION_Y
+        } else {
+            COMPACT_ACTION_FOLDER_Y
+        }
+    } else if has_name {
+        EXP_ACTION_Y
+    } else {
+        EXP_ACTION_FOLDER_Y
+    };
+    let confirm_label = "[ Spawn ]";
+    let cancel_label = "[ Cancel ]";
+    let mut record_target = |rect: Rect, action: SpawnModalAction| {
+        state
+            .layout
+            .spawn_modal_targets
+            .push(SpawnModalTarget { rect, action });
+    };
+    let action_spans = vec![
+        Span::styled(
+            confirm_label,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(cancel_label, Style::default().fg(theme.text_muted)),
+    ];
+
     if compact {
         render_at(
             frame,
             COMPACT_REPO_Y,
             vec![Span::styled(repo_value, value_style(SpawnField::Repo))],
         );
+        record_target(
+            field_row_rect(inner, COMPACT_REPO_Y),
+            SpawnModalAction::Field(SpawnField::Repo),
+        );
         render_at(
             frame,
             COMPACT_MODE_Y,
             vec![Span::styled(kind_value, value_style(SpawnField::Mode))],
+        );
+        record_target(
+            field_row_rect(inner, COMPACT_MODE_Y),
+            SpawnModalAction::Field(SpawnField::Mode),
         );
         render_at(
             frame,
             COMPACT_AGENT_Y,
             vec![Span::styled(agent_value, value_style(SpawnField::Agent))],
         );
+        record_target(
+            field_row_rect(inner, COMPACT_AGENT_Y),
+            SpawnModalAction::Field(SpawnField::Agent),
+        );
         if has_name {
             render_at(frame, COMPACT_NAME_Y, name_spans);
+            record_target(
+                field_row_rect(inner, COMPACT_NAME_Y),
+                SpawnModalAction::Field(SpawnField::Name),
+            );
         }
+        render_at(frame, action_y, action_spans);
+        record_target(
+            Rect::new(
+                inner.x + 1,
+                inner.y + action_y,
+                confirm_label.len() as u16,
+                1,
+            ),
+            SpawnModalAction::Confirm,
+        );
+        record_target(
+            Rect::new(
+                inner.x + 1 + confirm_label.len() as u16 + 2,
+                inner.y + action_y,
+                cancel_label.len() as u16,
+                1,
+            ),
+            SpawnModalAction::Cancel,
+        );
         if let Some(status) = status_spans {
             let error_y = if has_name {
                 COMPACT_ERROR_Y
@@ -333,6 +415,10 @@ pub(super) fn render_spawn_input_popup(frame: &mut Frame, state: &mut AppState, 
             EXP_REPO_VALUE_Y,
             vec![Span::styled(repo_value, value_style(SpawnField::Repo))],
         );
+        record_target(
+            field_row_rect(inner, EXP_REPO_VALUE_Y),
+            SpawnModalAction::Field(SpawnField::Repo),
+        );
         render_at(
             frame,
             EXP_MODE_LABEL_Y,
@@ -342,6 +428,10 @@ pub(super) fn render_spawn_input_popup(frame: &mut Frame, state: &mut AppState, 
             frame,
             EXP_MODE_VALUE_Y,
             vec![Span::styled(kind_value, value_style(SpawnField::Mode))],
+        );
+        record_target(
+            field_row_rect(inner, EXP_MODE_VALUE_Y),
+            SpawnModalAction::Field(SpawnField::Mode),
         );
         render_at(
             frame,
@@ -353,6 +443,10 @@ pub(super) fn render_spawn_input_popup(frame: &mut Frame, state: &mut AppState, 
             EXP_AGENT_VALUE_Y,
             vec![Span::styled(agent_value, value_style(SpawnField::Agent))],
         );
+        record_target(
+            field_row_rect(inner, EXP_AGENT_VALUE_Y),
+            SpawnModalAction::Field(SpawnField::Agent),
+        );
         if has_name {
             render_at(
                 frame,
@@ -360,7 +454,30 @@ pub(super) fn render_spawn_input_popup(frame: &mut Frame, state: &mut AppState, 
                 vec![Span::styled("NAME", label_style(SpawnField::Name))],
             );
             render_at(frame, EXP_NAME_VALUE_Y, name_spans);
+            record_target(
+                field_row_rect(inner, EXP_NAME_VALUE_Y),
+                SpawnModalAction::Field(SpawnField::Name),
+            );
         }
+        render_at(frame, action_y, action_spans);
+        record_target(
+            Rect::new(
+                inner.x + 1,
+                inner.y + action_y,
+                confirm_label.len() as u16,
+                1,
+            ),
+            SpawnModalAction::Confirm,
+        );
+        record_target(
+            Rect::new(
+                inner.x + 1 + confirm_label.len() as u16 + 2,
+                inner.y + action_y,
+                cancel_label.len() as u16,
+                1,
+            ),
+            SpawnModalAction::Cancel,
+        );
         if let Some(status) = status_spans {
             let error_y = if has_name {
                 EXP_ERROR_Y
@@ -370,6 +487,14 @@ pub(super) fn render_spawn_input_popup(frame: &mut Frame, state: &mut AppState, 
             render_at(frame, error_y, status);
         }
     }
+}
+
+/// The padded content row at `y` inside a spawn modal's inner area —
+/// the tap target recorded for a field row (M-03 2026-12-08). Same
+/// geometry `render_at` draws at, so the tap lands on what the user
+/// sees.
+fn field_row_rect(inner: Rect, y: u16) -> Rect {
+    Rect::new(inner.x + 1, inner.y + y, inner.width.saturating_sub(2), 1)
 }
 
 /// Keep only the trailing `max_width` display cells of `text` so the
@@ -454,6 +579,23 @@ pub(super) fn render_remove_confirm_popup(frame: &mut Frame, state: &mut AppStat
         }
     };
 
+    // M-03 2026-12-08: the option rows are tappable with key parity —
+    // record each rendered row's rect for the click router. Rewritten
+    // every frame; stale entries after a close are unreachable (routing
+    // is gated on `is_remove_confirm_open`).
+    state.layout.remove_confirm_targets.clear();
+    let mut record_row = |y_offset: u16, choice: RemoveConfirmChoice| {
+        if y_offset < inner.height {
+            state
+                .layout
+                .remove_confirm_targets
+                .push(RemoveConfirmTarget {
+                    rect: Rect::new(inner.x, inner.y + y_offset, inner.width, 1),
+                    choice,
+                });
+        }
+    };
+
     if has_worktree {
         render_row(
             frame,
@@ -461,18 +603,21 @@ pub(super) fn render_remove_confirm_popup(frame: &mut Frame, state: &mut AppStat
             "[y] remove worktree",
             Style::default().fg(theme.status_error),
         );
+        record_row(0, RemoveConfirmChoice::WindowAndWorktree);
         render_row(
             frame,
             1,
             "[c] close window only",
             Style::default().fg(theme.text_active),
         );
+        record_row(1, RemoveConfirmChoice::WindowOnly);
         render_row(
             frame,
             2,
             "[n] cancel",
             Style::default().fg(theme.text_muted),
         );
+        record_row(2, RemoveConfirmChoice::Cancel);
     } else {
         render_row(
             frame,
@@ -480,12 +625,14 @@ pub(super) fn render_remove_confirm_popup(frame: &mut Frame, state: &mut AppStat
             "[y] close window",
             Style::default().fg(theme.status_error),
         );
+        record_row(0, RemoveConfirmChoice::WindowAndWorktree);
         render_row(
             frame,
             1,
             "[n] cancel",
             Style::default().fg(theme.text_muted),
         );
+        record_row(1, RemoveConfirmChoice::Cancel);
     }
     // Force-remove consequences (`worktree remove --force` + `branch -D`
     // run while the agent is still working) — the user must see what is
@@ -557,23 +704,25 @@ pub(super) fn render_repo_popup(frame: &mut Frame, state: &mut AppState, area: R
     let popup_width = (content_widest + 4).max(12).min(area.width as usize) as u16;
 
     // Height: section lines + a blank separator + optional "Repos"
-    // header + one row per repo + borders(2), anchored below the single
-    // header row and clamped to the space that remains.
+    // header + one row per repo + the footer (divider + Help entry,
+    // M-03 2026-12-08) + borders(2), anchored below the single header
+    // row and clamped to the space that remains.
     let repo_start_row = if show_notices {
         notices_count + 1 + 1
     } else {
         0
     };
-    let inner_rows = repo_start_row + repos.len();
+    let inner_rows = repo_start_row + repos.len() + crate::state::REPO_MENU_FOOTER_ROWS;
     let height_budget = area.height.saturating_sub(1);
-    let popup_height = ((inner_rows as u16) + 2).max(3).min(height_budget);
+    let popup_height = ((inner_rows as u16) + 2).min(height_budget);
 
-    if popup_height < 3 || popup_width < 2 {
-        // The viewport cannot fit the menu (a <=3-row sidebar): leaving
-        // the popup open-but-unrendered silently eats every key, and
-        // Enter applies a filter change the user never saw (audit
-        // 2026-11-19 B4). Refuse it instead — the popup closes and the
-        // user reopens once the sidebar has the rows for it.
+    if popup_height < 5 || popup_width < 2 {
+        // The viewport cannot fit the menu's minimum shape (borders +
+        // the Help footer + one list row): leaving the popup
+        // open-but-unrendered silently eats every key, and Enter applies
+        // a filter change the user never saw (audit 2026-11-19 B4).
+        // Refuse it instead — the popup closes and the user reopens once
+        // the sidebar has the rows for it.
         state.close_repo_popup();
         state.notices.copy_targets.clear();
         return;
@@ -634,10 +783,18 @@ pub(super) fn render_repo_popup(frame: &mut Frame, state: &mut AppState, area: R
         row += 1;
     }
 
-    // The repo list: selection index maps to `repo_start_row + i`.
+    // The repo list: selection index maps to `repo_start_row + i`. One
+    // past the list sits the footer's Help entry (`== repos.len()`, M-03
+    // 2026-12-08).
     let repo_start = row as u16;
     state.popup.set_repo_start(repo_start);
-    let visible_repo_rows = inner.height.saturating_sub(repo_start) as usize;
+    // The footer's fixed rows (divider + Help) come off the bottom of
+    // the list window: the list never renders into them and the
+    // `N more ↓` indicator stands just above the divider.
+    let visible_repo_rows = inner
+        .height
+        .saturating_sub(repo_start + crate::state::REPO_MENU_FOOTER_ROWS as u16)
+        as usize;
     // A list longer than the window scrolls todo-style: the last row
     // then carries the `N more ↓` indicator instead of a repo, so every
     // repo stays reachable on a short sidebar (audit 2026-11-25 M-UI-3).
@@ -656,14 +813,18 @@ pub(super) fn render_repo_popup(frame: &mut Frame, state: &mut AppState, area: R
     // The selection is clamped first: `repo_groups` can shrink on a
     // background snapshot while the popup is open, and an out-of-range
     // selected used to underflow the `N more ↓` math into a panic (debug)
-    // or `usize::MAX more ↓` garbage (release) — audit B-19.
-    let selected = state
-        .repo_popup_selected()
-        .min(repos.len().saturating_sub(1));
+    // or `usize::MAX more ↓` garbage (release) — audit B-19. One past the
+    // list is the footer's Help entry and stays selectable.
+    let selected = state.repo_popup_selected().min(repos.len());
     state.set_repo_popup_selected(selected);
     let max_scroll = repos.len().saturating_sub(list_rows);
     let mut scroll = state.repo_popup_scroll().min(max_scroll);
-    if selected < scroll {
+    if selected == repos.len() {
+        // The Help entry is the fixed footer: selecting it parks the
+        // list at its bottom so the last repos stay visible above the
+        // divider.
+        scroll = max_scroll;
+    } else if selected < scroll {
         scroll = selected;
     } else if list_rows > 0 && selected >= scroll + list_rows {
         scroll = selected + 1 - list_rows;
@@ -738,6 +899,46 @@ pub(super) fn render_repo_popup(frame: &mut Frame, state: &mut AppState, area: R
             line_rect,
         );
     }
+
+    // The menu's footer: a divider, then the Help entry (M-03
+    // 2026-12-08 — on a phone keyboard `?` is Shift+/, unreachable, so
+    // the dropdown is help's tappable path). Fixed rows at the popup's
+    // bottom: always visible and tappable even when the list overflows,
+    // which the wheel cannot scroll (popup-open wheel events stand
+    // down). Rendered last so it wins any overlap with a list the
+    // height clamp squeezed.
+    let footer_start = inner
+        .height
+        .saturating_sub(crate::state::REPO_MENU_FOOTER_ROWS as u16) as usize;
+    let divider_rect = Rect::new(inner.x, inner.y + footer_start as u16, inner.width, 1);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            // Border-inactive, not text: the divider separates, it does
+            // not read.
+            "─".repeat(inner.width as usize),
+            Style::default().fg(theme.border_inactive),
+        ))),
+        divider_rect,
+    );
+
+    let help_selected = selected == repos.len();
+    let help_label = " Help";
+    let help_pad = " ".repeat(inner_width.saturating_sub(display_width(help_label)));
+    let help_style = if help_selected {
+        Style::default()
+            .fg(theme.text_active)
+            .bg(theme.selection_bg)
+    } else {
+        Style::default().fg(theme.text_muted)
+    };
+    let help_rect = Rect::new(inner.x, inner.y + footer_start as u16 + 1, inner.width, 1);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!("{help_label}{help_pad}"),
+            help_style,
+        ))),
+        help_rect,
+    );
 }
 
 /// The "move to list" picker (`m` on a todo item): anchored just above

@@ -363,22 +363,24 @@ click drops the mode, and `u` stays inert under it.
 
 | Surface | Keys |
 | --- | --- |
-| Repo menu | `j`/`k`/arrows or `Ctrl-n`/`Ctrl-p` navigate; `Enter` confirm; `Esc` close |
+| Repo menu | `j`/`k`/arrows or `Ctrl-n`/`Ctrl-p` navigate (the footer's Help entry included); `Enter` confirm; `Esc` close |
 | Move-to-list picker | Same navigation; `Enter` moves; `Esc` cancels |
 | Spawn modal | Tab / Shift+Tab or ↑/↓ cycle fields; ←/→ cycle values; typing edits NAME; `Enter` confirm; `Esc` dismiss |
 | Remove confirm | `Enter`/`y` window + worktree; `c` window only; `n`/`Esc` cancel |
-| Help overlay | `j`/`k`, `PageUp`/`PageDown` scroll; `?` / `Esc` close |
+| Help overlay | `j`/`k`, `PageUp`/`PageDown` scroll; `?` / `Esc` close; any click closes |
 | Search line | Printable keys edit; ↑/↓ navigate results; `Enter` close (query stays); `Esc` clear + close; `Ctrl-u` clear in place; `Ctrl-w` delete word |
 
 ### Mouse
 
 Row clicks select and activate; todo checkbox clicks toggle, text clicks
 select, a second click on the selection opens the editor; popup rows click
-to confirm; the chyron row selects the event's pane; the toolbar's menu
-button opens the repo popup; the overview-grid button in the header opens
-the grid; a repo group's `+` opens the spawn modal; the `×` marker opens
-the remove confirm; group-header clicks fold / unfold; a window-header
-click jumps to that pane (persisting nothing); clicks on the flash banner
-are inert. The wheel scrolls offsets only — it never moves the selection
+to confirm; the repo menu's Help row opens the help overlay; the chyron
+row selects the event's pane; the toolbar's menu button opens the repo
+popup; the overview-grid button in the header opens the grid; a repo
+group's `+` opens the spawn modal; the `×` marker opens the remove
+confirm; group-header clicks fold / unfold; a window-header click jumps
+to that pane (persisting nothing); a click anywhere on the help overlay
+closes it; clicks on the flash banner are inert. The wheel scrolls
+offsets only — it never moves the selection
 (a deliberate B-17 fix: wheel = look around, selection stays put). No drag
 interactions.

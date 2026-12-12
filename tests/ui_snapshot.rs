@@ -218,7 +218,35 @@ fn snapshot_popup_mode_forces_focus_semantics() {
     ☰                                    ⓘ ▾
     ▾ project
     ┃ ○ claude
-        Waiting for prompt…
+    ");
+}
+
+// M-01 2026-12-08: the popup renders compact one-line rows by default.
+// 54x18 is the real phone geometry — a 60-col portrait client's 90%x90%
+// display-popup — where the desktop three-line cards would spend the
+// scarce vertical axis on structure instead of agents.
+#[test]
+fn snapshot_popup_mode_defaults_to_compact_rows() {
+    let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
+    let mut state = make_state(vec![SessionInfo {
+        session_name: "main".into(),
+        windows: vec![WindowInfo {
+            window_id: "@1".into(),
+            window_name: "project".into(),
+            window_active: true,
+            auto_rename: false,
+            panes: vec![pane.clone()],
+        }],
+    }]);
+    state.repo_groups = vec![make_repo_group("project", vec![pane])];
+    state.popup_mode = true;
+    state.rebuild_row_targets();
+
+    let output = render_to_string(&mut state, 54, 18);
+    insta::assert_snapshot!(output, @"
+    ☰                                                  ⓘ ▾
+    ▾ project
+    ┃ ○ claude
     ");
 }
 

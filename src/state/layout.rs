@@ -1,4 +1,4 @@
-use super::{AppState, Focus, RepoFilter};
+use super::{AppState, Focus, RemoveConfirmChoice, RepoFilter, SpawnField, SpawnModalAction};
 use crate::tmux::PaneAttention;
 // Shared with the render side so the animation gate and the `[copied]`
 // render window can never drift apart.
@@ -11,6 +11,13 @@ use crate::ui::notices::COPIED_FEEDBACK_DURATION;
 /// banner). See [`AppState::spawn_overview_popup`].
 pub const OVERVIEW_BUTTON_WIDTH: u16 = 3;
 
+/// Rows the repo popup's footer reserves at the bottom of its inner
+/// area: a divider, then the Help entry (M-03 2026-12-08: on a phone
+/// keyboard `?` — Shift+/ — is unreachable, so the dropdown is help's
+/// tappable path). Shared with the click mapping so the renderer and
+/// the hit-test can never disagree about where the list ends.
+pub const REPO_MENU_FOOTER_ROWS: usize = 2;
+
 #[derive(Debug, Clone)]
 pub struct RowTarget {
     pub pane_id: String,
@@ -18,6 +25,24 @@ pub struct RowTarget {
     /// pane. `pane_id` is the window's active pane either way. Used by
     /// activation to jump without summoning a sidebar into the window.
     pub is_window: bool,
+}
+
+/// One tappable option row inside the remove-confirm dialog (M-03
+/// 2026-12-08): the row's screen rect and the choice a tap fires, with
+/// key parity (`y` / `c` / `n`).
+#[derive(Debug, Clone)]
+pub struct RemoveConfirmTarget {
+    pub rect: ratatui::layout::Rect,
+    pub choice: RemoveConfirmChoice,
+}
+
+/// One tappable region inside the spawn modal (M-03 2026-12-08): an
+/// action-row button, or a field row (tap = focus, and on
+/// REPO/MODE/AGENT also cycle forward).
+#[derive(Debug, Clone)]
+pub struct SpawnModalTarget {
+    pub rect: ratatui::layout::Rect,
+    pub action: SpawnModalAction,
 }
 
 /// One visible group header in the rendered list: the group's name and
@@ -112,6 +137,16 @@ pub struct FrameLayout {
     /// X column of the merged menu button in the header row. `None`
     /// before the first render. Used for click hit-testing.
     pub menu_button_col: Option<u16>,
+    /// Tappable option rows inside the remove-confirm dialog (M-03
+    /// 2026-12-08), one per rendered `[y]`/`[c]`/`[n]` row. Rewritten
+    /// every frame the dialog renders; routing is gated on
+    /// `is_remove_confirm_open`, so stale entries after a close are
+    /// unreachable.
+    pub remove_confirm_targets: Vec<RemoveConfirmTarget>,
+    /// Tappable regions inside the spawn modal (M-03 2026-12-08): the
+    /// `[ Spawn ]` / `[ Cancel ]` action buttons plus one target per
+    /// field row. Same per-frame contract as `remove_confirm_targets`.
+    pub spawn_modal_targets: Vec<SpawnModalTarget>,
     /// Screen row of the single header row (toolbar, or the chyron
     /// while it overlays the toolbar). Defaults to 0 for callers that
     /// have not rendered a frame yet.
@@ -689,7 +724,7 @@ impl AppState {
             self.scrolls.todos.scroll(delta);
             return;
         }
-        let lines = if self.global.compact {
+        let lines = if self.effective_compact() {
             delta.signum()
         } else {
             delta
@@ -770,7 +805,10 @@ impl AppState {
             {
                 // Skip clicks on the popup chrome (top border). Rows in
                 // the notices section are click-to-copy via the copy
-                // targets; rows in the repo list select + confirm.
+                // targets; rows in the repo list select + confirm; the
+                // footer's Help row opens the help overlay (M-03
+                // 2026-12-08: the menu is help's tappable path now that
+                // the toolbar carries no `?`).
                 if let Some(agent) = self.notices_copy_target_at(row, col).map(str::to_string) {
                     self.copy_notices_prompt(&agent);
                     return;
@@ -778,6 +816,16 @@ impl AppState {
                 if row > area.y {
                     let repo_start = self.repo_popup_repo_start() as usize;
                     let inner_row = (row - area.y - 1) as usize;
+                    let inner_height = (area.height as usize).saturating_sub(2);
+                    // The footer owns the inner area's last rows: the
+                    // Help entry opens help, everything mapped into the
+                    // footer (the divider, the bottom border) is inert.
+                    if inner_row + REPO_MENU_FOOTER_ROWS >= inner_height {
+                        if inner_row == inner_height.saturating_sub(1) {
+                            self.open_help_popup();
+                        }
+                        return;
+                    }
                     if inner_row >= repo_start {
                         let item_index = inner_row - repo_start;
                         // Rows the renderer reserved for the `N more ↓`
@@ -785,10 +833,11 @@ impl AppState {
                         // 2026-11-25 M-UI-3); the mapping must mirror
                         // the render geometry exactly — including the
                         // one-row window where the list keeps its only
-                        // row and the indicator stands down (B-62).
-                        let visible_rows = (area.height as usize)
-                            .saturating_sub(2)
-                            .saturating_sub(repo_start);
+                        // row and the indicator stands down (B-62), and
+                        // the footer rows the list never renders into.
+                        let visible_rows = inner_height
+                            .saturating_sub(repo_start)
+                            .saturating_sub(REPO_MENU_FOOTER_ROWS);
                         let overflowing = self.repo_names().len() > visible_rows;
                         let repo_rows = if overflowing && visible_rows > 1 {
                             visible_rows - 1
@@ -810,11 +859,13 @@ impl AppState {
             return;
         }
         if self.is_help_open() {
-            if let Some(area) = self.help_popup_area()
-                && point_in_rect(row, col, area)
-            {
-                return;
-            }
+            // The overlay spans the whole sidebar, so every click lands
+            // "inside" it — and the old inside-is-inert rule made it
+            // unclosable by mouse (M-03 2026-12-08): the only exits were
+            // Esc and `?`, keys a phone does not have. It has no
+            // clickable content, so any tap dismisses it — the
+            // click-outside-to-close convention the other popups follow,
+            // with no outside left to click.
             self.close_help_popup();
             return;
         }
@@ -855,6 +906,36 @@ impl AppState {
             if let Some(area) = self.spawn_input_popup_area()
                 && point_in_rect(row, col, area)
             {
+                // Inside the modal only the recorded targets act — the
+                // action-row buttons and the field rows (M-03
+                // 2026-12-08); everything else stays inert. While the
+                // spawn runs on its worker thread the taps stand down,
+                // same contract as the keyboard path (only Esc passes).
+                if self.is_spawn_input_working() {
+                    return;
+                }
+                if let Some(action) = self
+                    .layout
+                    .spawn_modal_targets
+                    .iter()
+                    .find(|t| point_in_rect(row, col, t.rect))
+                    .map(|t| t.action)
+                {
+                    match action {
+                        SpawnModalAction::Confirm => self.confirm_spawn_input(),
+                        SpawnModalAction::Cancel => self.close_spawn_input(),
+                        SpawnModalAction::Field(field) => {
+                            self.spawn_input_select_field(field);
+                            if field != SpawnField::Name {
+                                // One tap = one `→`: focus the field and
+                                // advance its value. NAME is a text
+                                // input — the tap only moves the cursor
+                                // there.
+                                self.spawn_input_cycle(1);
+                            }
+                        }
+                    }
+                }
                 return;
             }
             self.close_spawn_input();
@@ -864,6 +945,30 @@ impl AppState {
             if let Some(area) = self.remove_confirm_popup_area()
                 && point_in_rect(row, col, area)
             {
+                // The option rows are tappable with key parity (M-03
+                // 2026-12-08); the rest of the dialog stays inert. While
+                // the removal runs the taps stand down, same contract as
+                // the keyboard path (only Esc passes).
+                if self.is_remove_confirm_working() {
+                    return;
+                }
+                if let Some(choice) = self
+                    .layout
+                    .remove_confirm_targets
+                    .iter()
+                    .find(|t| point_in_rect(row, col, t.rect))
+                    .map(|t| t.choice)
+                {
+                    match choice {
+                        RemoveConfirmChoice::WindowAndWorktree => {
+                            self.confirm_remove(crate::worktree::RemoveMode::WindowAndWorktree)
+                        }
+                        RemoveConfirmChoice::WindowOnly => {
+                            self.confirm_remove(crate::worktree::RemoveMode::WindowOnly)
+                        }
+                        RemoveConfirmChoice::Cancel => self.close_remove_confirm(),
+                    }
+                }
                 return;
             }
             self.close_remove_confirm();
@@ -1097,6 +1202,15 @@ impl AppState {
         let header_rows = self.layout.toolbar_row.saturating_add(1);
         let line_index = row.saturating_sub(header_rows) as usize + self.scrolls.panes.offset;
         if let Some(Some(agent_row)) = self.layout.line_to_row.get(line_index) {
+            // M-02 2026-12-08: in popup mode the first tap on a row only
+            // selects it. A mistap must not eject the user from the
+            // sidebar — inside a popup re-entry costs a key press, and
+            // the jump (a switch-client chain) closes the popup outright.
+            // Tapping the already-selected row, or pressing Enter, jumps.
+            // Desktop keeps the documented click-to-select-and-jump
+            // convention.
+            let already_selected = self.global.selected_pane_row == *agent_row
+                && self.focus_state.focus == Focus::Panes;
             self.global.selected_pane_row = *agent_row;
             self.global.queue_cursor_save();
             // The click acted inside the agents panel, so it takes the
@@ -1109,6 +1223,9 @@ impl AppState {
             // A click is a selection move: the render's auto-scroll
             // follows it again (audit B-17).
             self.scrolls.panes.follow_selection = true;
+            if self.popup_mode && !already_selected {
+                return;
+            }
             self.activate_selected_pane();
         }
     }
@@ -1416,6 +1533,76 @@ mod tests {
 
         assert_eq!(state.global.selected_pane_row, 0);
         assert_eq!(state.focus_state.focus, Focus::Panes);
+    }
+
+    #[test]
+    fn a_desktop_pane_row_click_jumps_immediately() {
+        // The documented convention: click to select and jump. Only
+        // popup mode defers the jump to a second tap (M-02 2026-12-08).
+        let mut state = two_group_state();
+        state.layout.toolbar_row = 0;
+        state.layout.line_to_row = vec![Some(0), Some(1)];
+        state.focus_state.focused_pane_id = None;
+
+        state.handle_mouse_click(2, 5);
+
+        assert_eq!(state.global.selected_pane_row, 1);
+        assert_eq!(
+            state.focus_state.focused_pane_id.as_deref(),
+            Some("%2"),
+            "the jump's optimistic focus update ran on the first click"
+        );
+    }
+
+    #[test]
+    fn a_popup_pane_row_click_selects_before_it_jumps() {
+        // M-02 2026-12-08: one tap on an agent row must not eject the
+        // user from the popup. First tap selects; tapping the
+        // already-selected row jumps.
+        let mut state = two_group_state();
+        state.popup_mode = true;
+        state.layout.toolbar_row = 0;
+        state.layout.line_to_row = vec![Some(0), Some(1)];
+        state.focus_state.focused_pane_id = None;
+
+        // First tap on a row that is not selected: select only.
+        state.handle_mouse_click(2, 5);
+        assert_eq!(state.global.selected_pane_row, 1);
+        assert_eq!(state.focus_state.focus, Focus::Panes);
+        assert_eq!(
+            state.focus_state.focused_pane_id, None,
+            "the first tap must not jump"
+        );
+
+        // Second tap on the now-selected row: jump.
+        state.handle_mouse_click(2, 5);
+        assert_eq!(
+            state.focus_state.focused_pane_id.as_deref(),
+            Some("%2"),
+            "the second tap jumps"
+        );
+    }
+
+    #[test]
+    fn a_popup_pane_row_click_after_a_focus_change_still_selects_first() {
+        // The already-selected guard requires Panes focus: after the
+        // keyboard moved focus to a TODO panel, the first tap re-selects
+        // (and re-takes focus) instead of jumping from a stale match.
+        let mut state = two_group_state();
+        state.popup_mode = true;
+        state.layout.toolbar_row = 0;
+        state.layout.line_to_row = vec![Some(0), Some(1)];
+        state.global.selected_pane_row = 1;
+        state.focus_state.focus = Focus::Todos;
+        state.focus_state.focused_pane_id = None;
+
+        state.handle_mouse_click(2, 5);
+
+        assert_eq!(state.focus_state.focus, Focus::Panes);
+        assert_eq!(
+            state.focus_state.focused_pane_id, None,
+            "no jump while the row was not selected under Panes focus"
+        );
     }
 
     #[test]
@@ -2030,12 +2217,13 @@ mod tests {
             panes: vec![],
         })
         .collect();
-        // A clamped popup: inner height 6, nine repos → the renderer
-        // would show five rows plus the indicator (M-UI-3 geometry).
+        // A clamped popup: inner height 8, nine repos → the renderer
+        // would show five rows (inner minus the footer's divider + Help,
+        // M-03 2026-12-08) plus the indicator (M-UI-3 geometry).
         state.popup = PopupState::Repo {
             scroll: 2,
             selected: 2,
-            area: Some(Rect::new(0, 1, 20, 8)),
+            area: Some(Rect::new(0, 1, 20, 10)),
             repo_start: 0,
         };
         state
@@ -2067,6 +2255,37 @@ mod tests {
         state.handle_mouse_click(1 + 1 + 5, 5); // item_index 5 = the indicator row
 
         assert!(state.is_repo_popup_open(), "nothing applied");
+        assert_eq!(state.global.repo_filter, crate::state::RepoFilter::All);
+    }
+
+    #[test]
+    fn clicking_the_repo_menu_help_row_opens_the_help_overlay() {
+        // The footer's Help entry is the menu's tappable path to the
+        // help overlay (M-03 2026-12-08 — the toolbar carries no `?`).
+        let mut state = repo_popup_click_state();
+
+        state.handle_mouse_click(1 + 1 + 7, 5); // inner row 7 = the Help row
+
+        assert!(state.is_help_open(), "the Help row opens the overlay");
+        assert!(
+            !state.is_repo_popup_open(),
+            "the menu does not stay open behind the overlay"
+        );
+        assert_eq!(
+            state.global.repo_filter,
+            crate::state::RepoFilter::All,
+            "no filter change fired"
+        );
+    }
+
+    #[test]
+    fn clicking_the_repo_menu_divider_is_inert() {
+        let mut state = repo_popup_click_state();
+
+        state.handle_mouse_click(1 + 1 + 6, 5); // inner row 6 = the divider
+
+        assert!(state.is_repo_popup_open(), "the divider closes nothing");
+        assert!(!state.is_help_open());
         assert_eq!(state.global.repo_filter, crate::state::RepoFilter::All);
     }
 }

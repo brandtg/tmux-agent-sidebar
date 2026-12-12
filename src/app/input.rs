@@ -344,7 +344,7 @@ pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
         // CONTROL, and the universal interrupt must not flip compact
         // mode (audit 2026-11-19 A3).
         KeyCode::Char('c') if !ctrl => {
-            state.global.toggle_compact();
+            state.toggle_compact_view();
         }
         KeyCode::Char('w') if !ctrl => {
             state.global.toggle_show_windows();
@@ -632,7 +632,7 @@ fn handle_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
         KeyCode::Char('w') if !ctrl => state.global.toggle_todo_wrap(),
         // Global keys stay available while the panel has focus. Same
         // Ctrl-C guard as the Panes-focus toggles (audit 2026-11-19 A3).
-        KeyCode::Char('c') if !ctrl => state.global.toggle_compact(),
+        KeyCode::Char('c') if !ctrl => state.toggle_compact_view(),
         KeyCode::Char('?') => state.toggle_help_popup(),
         KeyCode::Char('/') => state.open_search(),
         _ => return false,
@@ -687,7 +687,7 @@ fn handle_project_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
         KeyCode::Char('H') => state.toggle_todo_hide_completed(),
         // Global keys stay available, same Ctrl-C guard as elsewhere
         // (audit 2026-11-19 A3).
-        KeyCode::Char('c') if !ctrl => state.global.toggle_compact(),
+        KeyCode::Char('c') if !ctrl => state.toggle_compact_view(),
         // Same wrap toggle as the manual panel — one shared flag, so
         // both TODO views truncate or wrap alike.
         KeyCode::Char('w') if !ctrl => state.global.toggle_todo_wrap(),
@@ -752,7 +752,9 @@ fn pane_nav_up(state: &mut AppState) {
 }
 
 fn repo_popup_nav_down(state: &mut AppState) {
-    let count = state.repo_names().len();
+    // One past the repo list sits the footer's Help entry (M-03
+    // 2026-12-08): j/k reaches it, Enter opens the overlay.
+    let count = state.repo_names().len() + 1;
     let current = state.repo_popup_selected();
     if current + 1 < count {
         state.set_repo_popup_selected(current + 1);
@@ -1777,9 +1779,34 @@ mod tests {
         assert_eq!(state.repo_popup_selected(), 1);
         handle_key_event(ctrl_key('n'), &mut state);
         assert_eq!(state.repo_popup_selected(), 2);
-        // Past the last entry the popup nav helper is a no-op.
+        // One past the repo list sits the footer's Help entry (M-03
+        // 2026-12-08): the selection reaches it, then stops.
         handle_key_event(ctrl_key('n'), &mut state);
-        assert_eq!(state.repo_popup_selected(), 2);
+        assert_eq!(state.repo_popup_selected(), 3);
+        handle_key_event(ctrl_key('n'), &mut state);
+        assert_eq!(state.repo_popup_selected(), 3);
+    }
+
+    #[test]
+    fn enter_on_the_help_entry_opens_the_help_overlay() {
+        // Keyboard parity for the footer row the mouse taps (M-03
+        // 2026-12-08): Enter on the Help entry opens the overlay instead
+        // of writing a repo filter.
+        let mut state = state_with_repo_popup_open();
+        state.set_repo_popup_selected(state.repo_names().len());
+
+        handle_key_event(key(KeyCode::Enter), &mut state);
+
+        assert!(state.is_help_open(), "Enter on Help opens the overlay");
+        assert!(
+            !state.is_repo_popup_open(),
+            "the menu does not stay open behind the overlay"
+        );
+        assert_eq!(
+            state.global.repo_filter,
+            crate::state::RepoFilter::All,
+            "no filter change fired"
+        );
     }
 
     #[test]
@@ -1809,6 +1836,26 @@ mod tests {
         handle_key_event(key(KeyCode::Char('c')), &mut state);
         assert!(!state.global.compact);
         assert!(state.flash.is_none(), "toggles set no feedback flash");
+    }
+
+    #[test]
+    fn c_in_popup_mode_toggles_the_local_override() {
+        // M-01 2026-12-08: in popup mode `c` flips the popup-local
+        // density override instead of the shared @sidebar_compact
+        // option (which is server-global and would leak to desktop
+        // sidebars).
+        let mut state = state_with_three_panes();
+        state.popup_mode = true;
+        assert!(state.effective_compact(), "popup default is compact");
+
+        handle_key_event(key(KeyCode::Char('c')), &mut state);
+        assert!(!state.effective_compact());
+        assert!(!state.global.compact, "shared flag untouched");
+        assert!(state.flash.is_none(), "toggles set no feedback flash");
+
+        handle_key_event(key(KeyCode::Char('c')), &mut state);
+        assert!(state.effective_compact());
+        assert!(!state.global.compact, "shared flag still untouched");
     }
 
     #[test]

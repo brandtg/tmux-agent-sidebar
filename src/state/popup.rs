@@ -79,6 +79,35 @@ impl SpawnField {
     }
 }
 
+/// A tappable action inside the spawn modal (M-03 2026-12-08): the
+/// action row's buttons, or a tap on a field row. Click routing maps a
+/// hit [`crate::state::SpawnModalTarget`] to one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnModalAction {
+    /// `[ Spawn ]` — same as Enter.
+    Confirm,
+    /// `[ Cancel ]` — same as Esc.
+    Cancel,
+    /// Tap on a field row: focuses the field, and on REPO/MODE/AGENT
+    /// also cycles its value forward (one tap = one `→`).
+    Field(SpawnField),
+}
+
+/// A tappable choice in the remove-confirm dialog (M-03 2026-12-08):
+/// tap = key parity with the bracketed letters the rows already spell
+/// out. Click routing maps a hit
+/// [`crate::state::RemoveConfirmTarget`] to one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveConfirmChoice {
+    /// `[y]` — remove the worktree and close the window (folder spawns:
+    /// close the window).
+    WindowAndWorktree,
+    /// `[c]` — close the sidebar window only, keep the worktree.
+    WindowOnly,
+    /// `[n]` — cancel.
+    Cancel,
+}
+
 /// At-most-one popup state for the sidebar. The enum variant encodes
 /// both which popup is open and its per-popup data, so the "only one
 /// popup open at a time" invariant is checked by the type system.
@@ -351,6 +380,14 @@ impl AppState {
     pub fn confirm_repo_popup(&mut self) {
         let selected = self.repo_popup_selected();
         let names = self.repo_names();
+        // The footer's Help entry sits one past the repo list: Enter on
+        // it opens the help overlay instead of writing a filter (M-03
+        // 2026-12-08 — the menu is help's tappable path, and this is its
+        // keyboard parity).
+        if selected >= names.len() {
+            self.open_help_popup();
+            return;
+        }
         let new_filter = names.get(selected).map(|name| {
             if selected == 0 {
                 super::RepoFilter::All
@@ -453,17 +490,21 @@ impl AppState {
         }
     }
 
+    pub fn open_help_popup(&mut self) {
+        self.popup = PopupState::Help {
+            area: None,
+            scroll: 0,
+            content: 0,
+            viewport: 0,
+            cache: None,
+        };
+    }
+
     pub fn toggle_help_popup(&mut self) {
         if self.is_help_open() {
             self.close_help_popup();
         } else {
-            self.popup = PopupState::Help {
-                area: None,
-                scroll: 0,
-                content: 0,
-                viewport: 0,
-                cache: None,
-            };
+            self.open_help_popup();
         }
     }
 
@@ -740,6 +781,21 @@ impl AppState {
         let has_name = self.spawn_input_has_name();
         if let PopupState::SpawnInput { field, error, .. } = &mut self.popup {
             *field = field.prev(has_name);
+            *error = None;
+        }
+    }
+
+    /// Focus a specific field directly — a tap on a field row (M-03
+    /// 2026-12-08). Same error-clearing contract as the Tab/BackTab
+    /// moves.
+    pub fn spawn_input_select_field(&mut self, field: SpawnField) {
+        if let PopupState::SpawnInput {
+            field: current,
+            error,
+            ..
+        } = &mut self.popup
+        {
+            *current = field;
             *error = None;
         }
     }
@@ -1818,6 +1874,35 @@ mod tests {
         state.confirm_repo_popup();
 
         assert_eq!(state.global.repo_filter, RepoFilter::All);
+    }
+
+    #[test]
+    fn confirm_repo_popup_on_the_help_entry_opens_help() {
+        // The selection one past the repo list is the footer's Help
+        // entry (M-03 2026-12-08): Enter opens the overlay, and the
+        // active filter survives untouched.
+        let mut state = AppState::new("%99".into());
+        state.repo_groups = vec![RepoGroup {
+            name: "app".into(),
+            has_focus: true,
+            panes: vec![(test_pane("%1"), PaneGitInfo::default())],
+        }];
+        state.global.repo_filter = RepoFilter::Repo("app".into());
+        state.popup = PopupState::Repo {
+            scroll: 0,
+            // names = ["All", "app"] → the Help entry is index 2.
+            selected: 2,
+            area: None,
+            repo_start: 0,
+        };
+        state.confirm_repo_popup();
+
+        assert!(state.is_help_open(), "the Help entry opens the overlay");
+        assert_eq!(
+            state.global.repo_filter,
+            RepoFilter::Repo("app".into()),
+            "no filter change fired"
+        );
     }
 
     #[test]

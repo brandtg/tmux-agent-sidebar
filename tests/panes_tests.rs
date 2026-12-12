@@ -529,6 +529,8 @@ fn repo_popup_renders_repo_names_when_open() {
         Waiting for prom│ All              │
                         │ frontend         │
                         │ backend          │
+                        │──────────────────│
+                        │ Help             │
                         └──────────────────┘
     ");
     // The popup area is required for click hit-testing and is non-visual
@@ -578,6 +580,8 @@ fn repo_popup_highlights_selected_entry_with_background() {
        [fg:244] [fg:244]W[fg:244]a[fg:244]i[fg:244]t[fg:244]i[fg:244]n[fg:244]g[fg:244] [fg:244]f[fg:244]o[fg:244]r[fg:244] [fg:244]p[fg:244]r[fg:244]o[fg:244]m[fg:244]│[fg:153] [fg:255]A[fg:255]l[fg:255]l[fg:255] [fg:255] [fg:255] [fg:255] [fg:255] [fg:255] [fg:255] [fg:255] [fg:255] [fg:255] [fg:255] [fg:255] [fg:255] [fg:255] [fg:255]│[fg:153]
                         │[fg:153] [fg:252]f[fg:252]r[fg:252]o[fg:252]n[fg:252]t[fg:252]e[fg:252]n[fg:252]d[fg:252] [fg:252] [fg:252] [fg:252] [fg:252] [fg:252] [fg:252] [fg:252] [fg:252] [fg:252]│[fg:153]
                         │[fg:153] [fg:255,bg:239]b[fg:255,bg:239]a[fg:255,bg:239]c[fg:255,bg:239]k[fg:255,bg:239]e[fg:255,bg:239]n[fg:255,bg:239]d[fg:255,bg:239] [fg:255,bg:239] [fg:255,bg:239] [fg:255,bg:239] [fg:255,bg:239] [fg:255,bg:239] [fg:255,bg:239] [fg:255,bg:239] [fg:255,bg:239] [fg:255,bg:239] [fg:255,bg:239]│[fg:153]
+                        │[fg:153]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]│[fg:153]
+                        │[fg:153] [fg:252]H[fg:252]e[fg:252]l[fg:252]p[fg:252] [fg:252] [fg:252] [fg:252] [fg:252] [fg:252] [fg:252] [fg:252] [fg:252] [fg:252] [fg:252] [fg:252] [fg:252] [fg:252]│[fg:153]
                         └[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]┘[fg:153]
     ");
 }
@@ -628,9 +632,9 @@ fn repo_popup_scrolls_with_an_n_more_indicator_when_the_list_overflows() {
     ▾ bravo             │                  │
     ┃ ○ claude          │ Repos            │
         Waiting for prom│ All              │
-                        │ alpha            │
-    ▾ charlie           │ bravo            │
-    ┃ ○ claude          │ 6 more ↓         │
+                        │ 8 more ↓         │
+    ▾ charlie           │──────────────────│
+    ┃ ○ claude          │ Help             │
         Waiting for prom└──────────────────┘
     ");
     // The renderer wrote the geometry back for click hit-testing.
@@ -652,16 +656,17 @@ fn repo_popup_scrolls_to_keep_the_selection_visible() {
                         │     - Stop       │
     ▾ bravo             │                  │
     ┃ ○ claude          │ Repos            │
-        Waiting for prom│ foxtrot          │
-                        │ golf             │
-    ▾ charlie           │ hotel            │
-    ┃ ○ claude          │ ↑6               │
+        Waiting for prom│ hotel            │
+                        │ ↑8               │
+    ▾ charlie           │──────────────────│
+    ┃ ○ claude          │ Help             │
         Waiting for prom└──────────────────┘
     ");
     assert_eq!(
         state.repo_popup_scroll(),
-        6,
-        "the window moved so the selection renders"
+        8,
+        "the window moved so the selection renders (the footer's two \
+         rows come off the list window)"
     );
 }
 
@@ -901,6 +906,7 @@ fn snapshot_spawn_modal_folder_kind_hides_name_field() {
         │ default                      │
         │ AGENT                        │
         │ claude                       │
+        │ [ Spawn ]  [ Cancel ]        │
         ╰──────────────────────────────╯
     ");
 }
@@ -938,6 +944,7 @@ fn snapshot_spawn_modal_worktree_kind_shows_name_field() {
         │ claude                       │
         │ NAME                         │
         │ █                            │
+        │ [ Spawn ]  [ Cancel ]        │
         ╰──────────────────────────────╯
     ");
 }
@@ -962,6 +969,7 @@ fn snapshot_spawn_modal_compact_folder_kind() {
         │ project                      │
         │ default                      │
         │ claude                       │
+        │ [ Spawn ]  [ Cancel ]        │
         ╰──────────────────────────────╯
     ");
 }

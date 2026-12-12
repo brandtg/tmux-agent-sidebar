@@ -161,6 +161,8 @@ pub(super) fn menu_button_spans<'a>(state: &AppState) -> Vec<Span<'a>> {
 /// merged menu button right-aligned. This is the header's resting
 /// state — the chyron overlays the row only while an event is alive
 /// (see [`super::render_header_into`]).
+///
+/// Returns the line plus the click column of the merged menu button.
 pub(super) fn render_secondary_header<'a>(state: &AppState, width: u16) -> (Line<'a>, Option<u16>) {
     let gap = (width as usize)
         .saturating_sub(BUTTON_WIDTH)
@@ -483,10 +485,9 @@ mod tests {
         let (line, col) = render_secondary_header(&state, 30);
         let text = line_text(&line);
         insta::assert_snapshot!(text, @"☰                         — ▾");
-        // The button is the last three columns; its click column is
+        // The menu button is the last three columns; its click column is
         // width - 3.
         assert_eq!(col, Some(27));
-        assert!(text.ends_with("— ▾"));
     }
 
     #[test]

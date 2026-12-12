@@ -144,11 +144,14 @@ fn build_help_lines(inner_width: usize) -> Vec<HelpCachedLine> {
 }
 
 /// Read-only key reference rendered over the whole sidebar, opened with
-/// `?`. The sidebar is a narrow column: a centered box would truncate
-/// every description on the right, so the overlay spans the full width,
-/// wraps descriptions with a hanging indent, and scrolls (`j` / `k`,
-/// PgUp / PgDn) when the terminal is too short for all of it. No
-/// clickable content, so nothing besides the rendered rect is stored.
+/// `?` or the repo menu's Help entry (M-03 2026-12-08: on a phone
+/// keyboard `?` is Shift+/, so the dropdown is the tappable path). The
+/// sidebar is a narrow column: a centered box would truncate every
+/// description on the right, so the overlay spans the full width, wraps
+/// descriptions with a hanging indent, and scrolls (`j` / `k`, PgUp /
+/// PgDn) when the terminal is too short for all of it. No clickable
+/// content — any tap dismisses it, and nothing besides the rendered
+/// rect is stored.
 pub(in crate::ui) fn render_help_popup(frame: &mut Frame, state: &mut AppState, area: Rect) {
     // Copy the palette out of `state` first: the metrics write-back below
     // needs `&mut state` while the styles still reference the theme.
@@ -176,7 +179,7 @@ pub(in crate::ui) fn render_help_popup(frame: &mut Frame, state: &mut AppState, 
     let scrollable = content > viewport;
     let scroll = state.help_scroll();
 
-    let mut title = "shortcuts · esc to close".to_string();
+    let mut title = "shortcuts · tap to close".to_string();
     if scrollable {
         title.push_str(" · j/k scrolls");
     }
@@ -258,7 +261,7 @@ mod tests {
         state.toggle_help_popup();
         let output = render_help_text(&mut state, 44, 57);
         insta::assert_snapshot!(output, @"
-        ╭ shortcuts · esc to close ────────────────╮
+        ╭ shortcuts · tap to close ────────────────╮
         │ list                                     │
         │ j / k / ↑ / ↓  Move selection            │
         │ g / G          Jump to top / bottom      │
@@ -326,7 +329,7 @@ mod tests {
         state.toggle_help_popup();
         let output = render_help_text(&mut state, 26, 20);
         insta::assert_snapshot!(output, @"
-        ╭ shortcuts · esc to clos╮
+        ╭ shortcuts · tap to clos╮
         │ list                   │
         │ j / k / ↑ …  Move      │
         │              selection │
@@ -363,7 +366,7 @@ mod tests {
         state.scroll_help(100);
         let last = render_help_text(&mut state, 44, 12);
         insta::assert_snapshot!(last, @"
-        ╭ shortcuts · esc to close · j/k scrolls ──╮
+        ╭ shortcuts · tap to close · j/k scrolls ──╮
         │ w                Wrap / truncate text    │
         │ Esc              Save / back to list     │
         │                                          │
