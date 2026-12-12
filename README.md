@@ -98,6 +98,19 @@ tmux-agent-sidebar todo add "claude --resume f4ac0121-58e7-4d9c-a5c6-e0db65c6c49
 
 Kicking a task off right away is `p`: it opens the spawn modal with the item's text pre-filled as the task name, and confirming creates the agent (folder or worktree, new window) and types that text into the agent's input box — bracketed paste, no Enter, so you review it and press Enter yourself. The modal's REPO field (Shift+Tab, then ←/→) retargets the spawn to any repo the sidebar can see, and delivery waits for the agent's TUI to actually draw its input line before typing — no fixed delay. The todo itself is never touched.
 
+## Agent messaging
+
+Two agents in tmux panes can talk to each other, with you supervising. A message is pasted into the recipient's input box (never blind-Enter'd: if a permission dialog is up, the text waits or sits unsubmitted where you can see it), the recipient's row shows an unread badge, and every delivered message carries a one-line header telling the other agent exactly how to reply:
+
+```sh
+tmux-agent-sidebar msg send --to %3 "please rebase onto main"   # %3 is a pane id
+tmux-agent-sidebar msg send --to auth-refactor "ping"           # or an agent/session/window name
+tmux-agent-sidebar msg list                                     # your pane's messages, newest first
+tmux-agent-sidebar msg pair %3 %5                               # mark two agents as a pair
+```
+
+Messages that cannot be delivered yet (a shell is in the foreground, the agent is waiting on you, a dialog is up) stay queued and are delivered by the sidebar once the pane is free — nothing is dropped. A message sent from an agent pane (rather than by you) only lands if the recipient opted in: set `@pane_accept_msgs 1` on a pane, or `@sidebar_msg_accept 1` globally.
+
 ## Development
 
 ```sh
