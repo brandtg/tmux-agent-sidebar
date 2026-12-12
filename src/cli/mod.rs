@@ -4,6 +4,7 @@ pub mod capture;
 pub(crate) mod hook;
 mod label;
 pub(crate) mod layouts;
+mod msg;
 pub(crate) mod notify_focus;
 mod overview;
 pub mod plugin_state;
@@ -38,6 +39,7 @@ pub fn run(args: &[String]) -> Option<i32> {
         "set-status" => cmd_set_status(rest),
         "spawn" => spawn::cmd_spawn(rest),
         "todo" => todo::cmd_todo(rest),
+        "msg" => msg::cmd_msg(rest),
         "capture" => capture::cmd_capture(rest),
         "overview" => overview::cmd_overview(rest),
         "switch" => switch::cmd_switch(rest),
@@ -54,7 +56,7 @@ pub fn run(args: &[String]) -> Option<i32> {
             eprintln!(
                 "usage: tmux-agent-sidebar \
                  [setup|hook|toggle|toggle-all|auto-close|maintain-width|layouts|set-status|\
-                 spawn|todo|capture|overview|switch|notify-focus|version]"
+                 spawn|todo|msg|capture|overview|switch|notify-focus|version]"
             );
             2
         }

@@ -194,13 +194,9 @@ pub(crate) fn parse_line(line: &str) -> Option<MsgLine> {
 
 /// Per-pane mailbox path: the pane id with its leading `%` replaced by
 /// `_`, in the user's runtime dir — same encoding as the activity log
-/// (`activity::log_file_path`).
-pub(crate) fn mailbox_path(pane: &str) -> std::path::PathBuf {
-    mailbox_path_in(&crate::paths::runtime_dir(), pane)
-}
-
-/// [`mailbox_path`] against an explicit directory (test seam; production
-/// callers resolve the runtime dir).
+/// (`activity::log_file_path`). Callers resolve the runtime dir once via
+/// [`mailbox_path_in`]; the dir-injected seam is what keeps tests off
+/// the real filesystem.
 pub(crate) fn mailbox_path_in(dir: &Path, pane: &str) -> std::path::PathBuf {
     let encoded = pane.replace('%', "_");
     dir.join(format!("tmux-agent-msg-{encoded}.log"))
@@ -216,11 +212,6 @@ const MAILBOX_TRIM_THRESHOLD: usize = 210;
 /// Append one message to `pane`'s mailbox. `O_APPEND` keeps concurrent
 /// writers' lines intact even when the flock fails open; the lock makes
 /// the read-modify-write paths (rewrite, read-trim) safe against them.
-pub(crate) fn append_mailbox(pane: &str, msg: &MsgLine) {
-    append_mailbox_in(&crate::paths::runtime_dir(), pane, msg);
-}
-
-/// [`append_mailbox`] against an explicit directory (test seam).
 pub(crate) fn append_mailbox_in(dir: &Path, pane: &str, msg: &MsgLine) {
     let path = mailbox_path_in(dir, pane);
     crate::paths::with_pane_lock("msg", pane, || {
@@ -240,11 +231,6 @@ pub(crate) fn append_mailbox_in(dir: &Path, pane: &str, msg: &MsgLine) {
 /// reversed). Lines that fail to parse are skipped. When the file
 /// exceeds [`MAILBOX_TRIM_THRESHOLD`] lines it is rewritten in place
 /// under the lock keeping only the newest [`MAILBOX_KEEP`].
-pub(crate) fn read_mailbox(pane: &str) -> Vec<MsgLine> {
-    read_mailbox_in(&crate::paths::runtime_dir(), pane)
-}
-
-/// [`read_mailbox`] against an explicit directory (test seam).
 pub(crate) fn read_mailbox_in(dir: &Path, pane: &str) -> Vec<MsgLine> {
     crate::paths::with_pane_lock("msg", pane, || read_mailbox_locked(dir, pane))
 }
@@ -297,23 +283,11 @@ fn trim_locked(path: &Path, kept: &[&str]) {
     }
 }
 
-/// Transition one message's `state` (and `hold`) by id, rewriting the
-/// file in place. No-op with a debug trace when the id is gone — it was
-/// either drained by the courier between the append and this call, or
-/// trimmed away.
-pub(crate) fn rewrite_msg(pane: &str, id: &str, state: MsgState, hold: &str) {
-    rewrite_msg_in(&crate::paths::runtime_dir(), pane, id, state, hold);
-}
-
-/// [`rewrite_msg`] against an explicit directory (test seam).
-pub(crate) fn rewrite_msg_in(dir: &Path, pane: &str, id: &str, state: MsgState, hold: &str) {
-    crate::paths::with_pane_lock("msg", pane, || {
-        rewrite_msg_locked(dir, pane, id, state, hold)
-    })
-}
-
-/// Lock-free inner half of [`rewrite_msg_in`] — same nesting rationale
-/// as [`read_mailbox_locked`].
+/// Lock-free inner half of the mailbox rewrite: the executor's
+/// finalization rewrites and reads under one held lock (a nested
+/// `with_pane_lock` on the same scope would self-conflict — flock is
+/// per open file description, even in-process). Also used by tests via
+/// `with_pane_lock`.
 fn rewrite_msg_locked(dir: &Path, pane: &str, id: &str, state: MsgState, hold: &str) {
     let path = mailbox_path_in(dir, pane);
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -370,7 +344,7 @@ pub(crate) fn msg_id() -> String {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let n = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{now}{:04x}", n & 0xffff)
+    format!("{now}{:04x}", n)
 }
 
 /// The spike-proven provenance header pinned to every delivered
@@ -589,11 +563,8 @@ fn bump_unread(current: &str) -> String {
 
 /// Deliver one message to `to` through the ladder. Holds leave the
 /// mailbox line queued and mark the pane for the sidebar's courier.
-pub(crate) fn deliver(to: &str, msg: &MsgLine, tmux: &dyn MsgTmux) -> DeliveryOutcome {
-    deliver_in(&crate::paths::runtime_dir(), to, msg, tmux)
-}
-
-/// [`deliver`] against an explicit mailbox directory (test seam).
+/// Callers resolve the mailbox directory via [`deliver_in`]; the sidebar
+/// worker (phase 2) reuses the same seam.
 pub(crate) fn deliver_in(
     dir: &Path,
     to: &str,
@@ -807,19 +778,24 @@ mod tests {
     fn rewrite_transitions_only_the_matching_id() {
         let dir = scratch("rewrite");
         let pane = "%MSG_RW";
+        let rewrite = |id: &str, state: MsgState, hold: &str| {
+            crate::paths::with_pane_lock("msg", pane, || {
+                rewrite_msg_locked(&dir, pane, id, state, hold)
+            })
+        };
         append_mailbox_in(&dir, pane, &line("r1", "first", MsgState::Queued));
         append_mailbox_in(&dir, pane, &line("r2", "second", MsgState::Queued));
-        rewrite_msg_in(&dir, pane, "r2", MsgState::Delivered, "");
+        rewrite("r2", MsgState::Delivered, "");
         let msgs = read_mailbox_in(&dir, pane);
         assert_eq!(msgs[0].state, MsgState::Queued, "untouched line intact");
         assert_eq!(msgs[1].state, MsgState::Delivered);
         assert_eq!(msgs[1].hold, "");
-        rewrite_msg_in(&dir, pane, "r1", MsgState::Staged, "dialog");
+        rewrite("r1", MsgState::Staged, "dialog");
         let msgs = read_mailbox_in(&dir, pane);
         assert_eq!(msgs[0].state, MsgState::Staged);
         assert_eq!(msgs[0].hold, "dialog");
         // Unknown id: no rewrite, no corruption.
-        rewrite_msg_in(&dir, pane, "missing", MsgState::Seen, "");
+        rewrite("missing", MsgState::Seen, "");
         assert_eq!(read_mailbox_in(&dir, pane).len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -837,11 +813,7 @@ mod tests {
         }
         let msgs = read_mailbox_in(&dir, pane);
         assert_eq!(msgs.len(), MAILBOX_KEEP);
-        assert_eq!(
-            msgs[0].id,
-            format!("t20"),
-            "oldest kept line is the first survivor"
-        );
+        assert_eq!(msgs[0].id, "t20", "oldest kept line is the first survivor");
         assert_eq!(
             msgs.last().unwrap().id,
             format!("t{}", MAILBOX_TRIM_THRESHOLD + 9)

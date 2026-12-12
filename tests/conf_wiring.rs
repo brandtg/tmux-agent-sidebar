@@ -30,6 +30,23 @@ fn maintain_width_is_dispatched_by_the_binary() {
 }
 
 #[test]
+fn msg_is_dispatched_by_the_binary() {
+    // Delivered provenance headers tell agents to reply via
+    // `tmux-agent-sidebar msg send` — the subcommand must ship with the
+    // courier (spike receipt: agents reach for it the moment the header
+    // names it). Pin the dispatch arm so a rename is caught here.
+    assert!(
+        CLI_DISPATCH.contains("\"msg\" => msg::cmd_msg(rest)"),
+        "src/cli/mod.rs no longer dispatches `msg`; delivered headers name \
+         it as the reply path"
+    );
+    assert!(
+        CLI_DISPATCH.contains("spawn|todo|msg|capture"),
+        "the top-level usage string must list msg"
+    );
+}
+
+#[test]
 fn maintain_width_is_registered_for_client_and_layout_events() {
     // All four events carry the same idempotent command, forwarding the
     // triggering client's width as the second argument; the

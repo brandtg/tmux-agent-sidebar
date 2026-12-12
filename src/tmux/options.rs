@@ -445,6 +445,13 @@ pub const SIDEBAR_COLOR_ACTIVITY_TIMESTAMP: &str = "@sidebar_color_activity_time
 /// `ui::colors::ColorTheme::from_options` at startup.
 pub const SIDEBAR_COLOR_BACKGROUND: &str = "@sidebar_color_background";
 
+/// Global consent default for agent-initiated inter-agent messages
+/// (`1` = every pane accepts them). Per-pane consent is
+/// [`PANE_ACCEPT_MSGS`]; a pane that has not opted in falls back to this
+/// global. Unset means opt-in per pane. Written by the user in
+/// tmux.conf; read by `msg send`'s consent gate.
+pub const SIDEBAR_MSG_ACCEPT: &str = "@sidebar_msg_accept";
+
 pub const SIDEBAR_ICON_SET: &str = "@sidebar_icon_set";
 pub const SIDEBAR_ICON_RUNNING: &str = "@sidebar_icon_running";
 pub const SIDEBAR_ICON_BACKGROUND: &str = "@sidebar_icon_background";
