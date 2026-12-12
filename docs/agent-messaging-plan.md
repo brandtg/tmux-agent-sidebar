@@ -1,7 +1,7 @@
 # Inter-agent messaging: implementation plan
 
 - Date: 2026-12-12
-- Status: planned — not started. Detailed plan for Step 2 + Step 3 of the phasing in docs/agent-messaging-exploration.md; spike receipts in docs/agent-messaging-spike.md.
+- Status: planned — not started. Steps are broken down fine-grained for implementation (each step ends green and commits). Phasing per docs/agent-messaging-exploration.md; spike receipts in docs/agent-messaging-spike.md.
 - Ground truth: 7b9b143 (docs/agent-messaging). Line refs against main d222678 unless noted.
 
 ## Goal
@@ -20,7 +20,7 @@ Non-goals: cross-machine delivery, A2A/HTTP endpoints, per-harness native fast p
 
    Body newlines are escaped as literal `\n` (the todo CLI folds newlines for the same reason, src/cli/todo.rs:56-66); body_len is the decoded byte length so a truncated write is detectable on read. state is `queued | staged | delivered | seen | replied | refused`; hold is the hold reason (empty once delivered).
 4. Delivery is paste + Enter, and the Enter is its own decision. paste_to_pane (bracketed paste, per-pid buffer; src/tmux/commands.rs:235) then send_key Enter (src/tmux/commands.rs:257) as separate steps with a fresh capture-frame check between them — the spike proved the Enter alone can approve a permission dialog (spike §P3), so the frame is re-verified after the paste and immediately before the Enter. If a dialog appeared mid-sequence, the message is marked `staged` (text sits unsubmitted in the composer, visible to the human) and never Enter'd by the courier.
-5. The delivery ladder is a pure decision plus an executor. `LadderInput {status, wait_reason, foreground_cmd, frame}` → `Deliver | Staged | Hold(reason)` is a pure function (unit-testable); the executor polls readiness and applies the decision. Gates in order: pane exists → foreground shell (is_shell_command, src/tmux/query.rs:842 — the generalized drive_refusal) → waiting with permission-class reason (is_permission_wait_reason, src/cli/hook/handlers/status_priority.rs:17) → dialog frame (generalized prompt_refusal patterns) → readiness (glyph fast path / stable frame) → paste → frame re-check → Enter.
+5. The delivery ladder is a pure decision plus an executor. `LadderInput {status, wait_reason, foreground_cmd, frame, prev_frame, agent}` → `Deliver | Hold(reason)` is a pure function (unit-testable); the executor polls readiness and applies the decision. `Staged` is an executor-only outcome (it requires the post-paste frame) and never comes from the decision function. Gates in order: pane exists → foreground shell (is_shell_command, src/tmux/query.rs:842 — the generalized drive_refusal) → waiting with permission-class reason (is_permission_wait_reason, src/cli/hook/handlers/status_priority.rs:17) → dialog frame (generalized prompt_refusal patterns) → readiness (glyph fast path / stable frame; a `running` recipient skips readiness entirely — spike P2 proved mid-turn queueing is the mechanism on all four harnesses) → paste → frame re-check → Enter.
 6. Consent for agent-initiated sends; humans unrestricted. Sender context comes from $TMUX_PANE: if set and that pane carries a non-empty @pane_agent, the send is agent-initiated and requires recipient consent (@pane_accept_msgs=1 on the recipient, or a global @sidebar_msg_accept=1 default). Consent refusal is a hard error (exit 1, stderr), not a queued hold — refusing consent means do not write to my pane; hold semantics are reserved for deliverability. Human-invoked sends (no agent sender) skip the consent gate: the human is the authority.
 7. Provenance header is pinned and ships in every delivered message (spike-proven format):
 
@@ -89,31 +89,233 @@ Hold outcomes append nothing new (the line is already queued from step 4 of send
 
 Sender-side flow in cmd_msg_send: resolve target → consent gate (decision 6) → body cap → append queued line under with_pane_lock("msg", to) → run the ladder once → rewrite state → exit 0 (queued) / 0 (delivered) / 1 (consent refused, no pane) / 2 (usage).
 
-## Phases
+## Ground rules for every step
 
-### Phase 1 — courier (CLI only, sidebar unaware)
+- Read the referenced file and lines before editing. If the code has drifted from a line ref, re-derive the anchor by searching for the quoted symbol and note the drift in the commit message.
+- Every step ends green: `cargo fmt`, `cargo clippy`, `cargo test` pass, then commit with the suggested conventional prefix. Do not batch debugging across steps.
+- Unit tests never touch tmux: the IPC gate (src/tmux/commands.rs:20-28) fails every tmux call under `cargo test` unless a scoped server is running. Integration tests use the ScopedServer fixture and MUST run with `--test-threads=1` (they mutate process-global env). Never target the user's live tmux server.
+- Any rendered frame a test asserts must use `insta::assert_snapshot!` inline snapshots — never substring checks (AGENTS.md UI test rule).
+- Comments and docs in English, no emojis; match the surrounding comment style (module docs explain why, not what).
 
-Shippable alone: two agents exchange a round trip from a shell while the human supervises by watching panes.
+## Phase 1 — courier (fine-grained steps)
 
-1. Extract composer readiness: new src/composer.rs holding PROMPT_POLL, PROMPT_MAX_WAIT, READY_GLYPHS, PROMPT_REFUSALS, ready_glyph, prompt_refused, prompt_ready (moved verbatim from src/worktree/env.rs:61-105); env.rs imports from it; extend READY_GLYPHS with ("hermes", "❯") and ("agy", ">"), PROMPT_REFUSALS with agy's trust-dialog string. Keep the existing env.rs unit tests passing (they move with the fns); add glyph cases per spike.
-2. New src/msg.rs: MsgLine struct + parse/serialize (escape/unescape, body_len validation), mailbox path helper, append_mailbox / read_mailbox (trim like read_activity_log, newest-first), state-transition rewrites (rewrite_state(id, state, hold) — read under lock, rewrite file in place, the activity-log writer's in-place pattern), msg_id generation, provenance header builder, LadderInput/Decision/decide (pure), deliver() executor. Unit tests: format round-trips, truncation detection, escape folding, decide() truth table (shell / permission / dialog / ready / pane-gone / staged-transition), header format pinned to the spike string.
-3. New src/cli/msg.rs with cmd_msg + cmd_msg_in (inject: runtime dir + a tmux executor trait so tests can script outcomes without a server — the SpawnEnv pattern, src/worktree/env.rs:6-59): send/list/pair/unpair/id per the CLI surface above.
-4. Wire dispatch in src/cli/mod.rs (match arm + usage string).
-5. Integration tests, tests/msg_courier_tests.rs, ScopedServer pattern (tests/hook_pipeline_tests.rs:17-87; --test-threads=1): idle→idle delivery into a sleep-200 pane (set @pane_agent + @pane_status by hand; paste lands in pane via capture-pane assertion), hold on shell foreground (pane running zsh), hold on waiting+permission reason, consent refusal (agent-pane sender via TMUX_PANE env + @pane_agent, recipient without @pane_accept_msgs), human send skips consent, msg list round-trip, pair/unpair option writes, staged-on-dialog (fake executor feeding a frame with the trust string after paste).
+Shippable alone: two agents exchange a round trip from a shell while the human supervises by watching panes. Steps in order:
 
-### Phase 2 — sidebar integration
+### 1.1 Extract composer readiness (feat(msg): extract composer readiness leaf)
 
-1. Snapshot: add the four fields to the format string, FieldIndex, MIN_FIELDS, parse_pane_line, PaneInfo (src/tmux/query.rs as itemized above).
-2. Courier worker in src/app/workers.rs: on-demand single-in-flight worker (git/port worker pattern) triggered when the snapshot shows any pane with @pane_msg_queued=1 and PaneStatus::Idle — run the ladder for its queued messages (oldest first), stop at the first hold. The TUI renders while this runs; delivery uses the same src/msg.rs executor (composable because Phase 1 kept it out of the CLI layer).
-3. State: unread badge on agent rows (row body / badge slot next to PermissionMode::badge, src/ui/panes/row.rs); pair indicator (small ⇄ glyph) when @pane_pair_with is set; clear @pane_msg_unread when the user focuses the pane — the attention-clear path (attention clears on focus today, src/tmux/types.rs:10-14 doctrine; hook the same site).
-4. Chyron: observe @pane_msg_last change per tick in the transition differ (src/state/chyron.rs observe_chyron_transitions) → ChyronKind::Info flash "msg from <agent> (<title>)" (Info exists, src/state/chyron.rs:75).
-5. Inbox popup: PopupState::Mailbox variant (src/state/popup.rs:115, one-popup invariant holds by construction), render arm in src/ui/panes/popups.rs, input routing at the top of src/app/input.rs (help/repo/todo-move arms are the pattern), click targets (src/ui/panes/click_targets.rs). Minimal keys: j/k move, Enter jump to sender pane (select_pane), d mark-read, esc close. Read receipts: worker stamps seen when a delivered message's recipient transitions Idle→Running (snapshot diff, same machinery as chyron); replied when a message arrives from that pane with --thread matching.
-6. Keybinding: the letter budget is nearly spent (docs/hotkey-mnemonics.md) — pick at implementation time from that doc's conventions; candidates are a chord or the popup-menu path, not a fresh letter. Update docs/hotkey-mnemonics.md with whatever lands.
-7. UI tests: insta inline snapshots for the inbox popup and the badge row (house rule: every rendered frame is a snapshot); PaneInfo parse tests for the new fields; drift test for the format-string/MIN_FIELDS pairing.
+Files: new src/composer.rs; edit src/worktree/env.rs; edit src/main.rs (module list).
 
-### Phase 3 — polish (explicitly deferred)
+- Move verbatim from src/worktree/env.rs:61-105 into src/composer.rs: the consts PROMPT_POLL, PROMPT_MAX_WAIT, READY_GLYPHS, PROMPT_REFUSALS and the fns ready_glyph, prompt_refused, prompt_ready. Make them pub(crate).
+- In env.rs delete the moved items and add `use crate::composer::{prompt_ready, prompt_refused, PROMPT_MAX_WAIT, PROMPT_POLL};`.
+- Declare `mod composer;` in src/main.rs next to the other top-level modules (match the existing ordering style).
+- Move the three env.rs tests that cover these fns (glyph_agents_are_ready_the_moment_the_input_line_draws, other_agents_wait_for_a_stable_frame, the_trust_dialog_refuses_delivery) into a tests module in composer.rs.
 
-Rate limiting (per-pair sliding window with a chattiness hold), native fast paths (Claude's messaging socket as an opportunistic envelope behind the same mailbox state), MCP egress wrapper, codex probe (untested harness; its app-server turn/steer may deserve a native adapter), cross-machine via SSH.
+Verify: `cargo test composer` and `cargo test worktree` green; fmt, clippy; commit.
+
+### 1.2 Spike extensions to the composer signatures (feat(msg): add hermes/agy composer signatures)
+
+Files: src/composer.rs only.
+
+- READY_GLYPHS: add ("hermes", "❯") and ("agy", ">") — spike-verified idle composers (spike §probe matrix).
+- PROMPT_REFUSALS: add "Do you trust the contents of this project?" (agy first-run trust dialog) and "Requesting permission for:" (agy permission-dialog header). Both strings appear verbatim in the spike captures.
+- In the composer.rs module doc, state the ordering invariant: the refusal check must run before the readiness glyph everywhere (claude's trust dialog renders the same ❯ the input line uses — that is why PROMPT_REFUSALS predates the glyph check in env.rs today).
+- Tests: prompt_ready true for ("hermes", "❯ ", None) and ("agy", "> ", None); prompt_refused true for both new strings.
+
+Verify: `cargo test composer`; fmt, clippy; commit.
+
+### 1.3 Register the six pane options (feat(msg): register msg pane options)
+
+Files: src/tmux/options.rs, src/tmux/query.rs.
+
+- Add after the existing PANE_* consts (options.rs:15-146 block):
+
+  pub const PANE_MSG_UNREAD: &str = "@pane_msg_unread";
+  pub const PANE_MSG_QUEUED: &str = "@pane_msg_queued";
+  pub const PANE_MSG_LAST: &str = "@pane_msg_last";
+  pub const PANE_PAIR_WITH: &str = "@pane_pair_with";
+  pub const PANE_PAIR_THREAD: &str = "@pane_pair_thread";
+  pub const PANE_ACCEPT_MSGS: &str = "@pane_accept_msgs";
+
+- Append all six to AGENT_PANE_META_KEYS (options.rs:168-195).
+- In clear_agent_pane_state (query.rs:770-794): hoist the local KEYS const to a pub(crate) const CLEAR_AGENT_PANE_KEYS at module level (same contents), append all six msg keys, and have clear_agent_pane_state reference it. Rationale: the KEYS list is currently invisible to tests; hoisting makes the parity enforceable.
+- New parity test (options.rs or query.rs tests): for every entry in AGENT_PANE_META_KEYS assert it also appears in CLEAR_AGENT_PANE_KEYS. This turns the manual duty documented at options.rs:166-167 into a failing test.
+- Do NOT touch the list-panes format string in this step — that is step 2.1.
+
+Verify: `cargo test tmux`; `grep -c PANE_MSG src/tmux/options.rs` shows the constants; fmt, clippy; commit.
+
+### 1.4 Message format and mailbox storage (feat(msg): mailbox format and storage)
+
+Files: new src/msg.rs; src/main.rs (`mod msg;`).
+
+- MsgState enum {Queued, Staged, Delivered, Seen, Replied, Refused} with as_str/from_str (from_str unknown → None; callers drop the line with a debug::log).
+- MsgLine struct: epoch: u64, id: String, from_pane: String, from_agent: String, kind: String, thread: String, state: MsgState, hold: String, body: String.
+- serialize: fields 0-8 pipe-joined, body last. Escape the body: `\` → `\\`, `\n` → literal `\n` two chars, `\r` dropped. Parse with splitn(10, '|'); fewer than 10 fields → reject; decode the body; reject the line when decoded byte length != field 8 (truncated write detection) — debug::log and skip.
+- mailbox_path(pane) — read src/activity.rs:19-22 first and mirror its encoding exactly (pane % → _ under runtime_dir).
+- append_mailbox(pane, line) and read_mailbox(pane) -> Vec<MsgLine> in file order (oldest first; list prints reversed), with in-place trim keeping the newest 200 lines — copy the pattern from read_activity_log (src/activity.rs:68-97).
+- rewrite_msg(pane, id, state, hold): read all lines under the lock, replace the matching id, rewrite the file in place via open_read_write_private + seek(0) + set_len — mirror the activity-log writer's in-place pattern.
+- Every file op wrapped in with_pane_lock("msg", pane) (src/paths.rs:133); opens only via the paths.rs helpers (open_append_private / open_read / open_read_write_private).
+- msg_id(): epoch millis + 4 hex chars from a process-local AtomicU16 counter. Comment the honest caveat: unique per process; cross-process collisions resolve by append order, and ids only need uniqueness within one mailbox.
+- provenance_header(agent, title, pane, thread): the exact spike format `[message from {agent} ({title}, pane {pane}) - reply via: tmux-agent-sidebar msg send --to {pane} --thread {thread} "<text>"]`; drop the parenthetical when title is empty; run agent and title through crate::cli::sanitize_tmux_value.
+- Unit tests: round-trip; body containing pipes and newlines; truncated-body rejection; rewrite transitions; header exact-string for known inputs (with and without title).
+
+Verify: `cargo test msg`; fmt, clippy; commit.
+
+### 1.5 Delivery ladder decision (feat(msg): delivery ladder decision)
+
+Files: src/msg.rs; src/cli/hook/handlers/status_priority.rs (one visibility change).
+
+- Widen is_permission_wait_reason from pub(in crate::cli::hook) to pub(crate) in status_priority.rs:17. Pure function, no behavior change.
+- In msg.rs: LadderInput { pane: &str, status: &str, wait_reason: &str, foreground_cmd: &str, frame: &str, prev_frame: Option<&str>, agent: &str }; Decision enum { Deliver, Hold(&'static str) }; hold-reason constants with stable string values (mailbox contract, never rename): HOLD_SHELL="shell", HOLD_WAITING="waiting", HOLD_DIALOG="dialog", HOLD_NOT_READY="not-ready", HOLD_PANE_GONE="pane-gone".
+- decide(input) -> Decision, gates in order:
+  1. is_shell_command(foreground_cmd) → Hold(HOLD_SHELL). Empty foreground_cmd → proceed (tmux unset; agent TUIs report their own process name).
+  2. status == "waiting" && is_permission_wait_reason(wait_reason) → Hold(HOLD_WAITING).
+  3. prompt_refused(frame) → Hold(HOLD_DIALOG).
+  4. status == "running" → Deliver — skip readiness entirely; spike P2 proved mid-turn queueing on all four harnesses.
+  5. prompt_ready(agent, frame, prev_frame) → Deliver, else Hold(HOLD_NOT_READY).
+- Truth-table unit tests: each hold; running-skips-readiness; empty-foreground proceeds; ready-by-glyph; ready-by-stable-frame.
+
+Verify: `cargo test msg`; fmt, clippy; commit.
+
+### 1.6 Delivery executor (feat(msg): delivery executor)
+
+Files: src/msg.rs.
+
+- MsgTmux trait: pane_exists(&str) -> bool; current_command(&str) -> String; pane_options(&str) -> (String, String) (status, wait_reason); capture(&str) -> String; paste(&str, &str) -> Result<(), String>; enter(&str) -> Result<(), String>; set_msg_options(&str, delivered_id: &str, queue_empty: bool). RealMsgTmux implements it over tmux:: fns: display_message("#{pane_current_command}"), get_pane_options, run_tmux_capture_raw(["capture-pane", "-p", "-t", pane]), paste_to_pane, send_key(pane, "Enter"), apply_pane_options.
+- deliver(to, msg, tmux: &dyn MsgTmux) -> DeliveryOutcome {Delivered, Staged, Held(&'static str)}:
+  1. pane_exists false → Held(HOLD_PANE_GONE).
+  2. Poll loop (PROMPT_POLL interval, 8s cap = PROMPT_MAX_WAIT): each iteration builds LadderInput from fresh display_message + pane_options + capture (with prev frame); a Hold returns immediately; Deliver exits the loop. Poll timeout → Held(HOLD_NOT_READY).
+  3. paste(to, header + "\n" + body).
+  4. Re-capture; prompt_refused now → rewrite_msg(state Staged, hold dialog), return Staged. DO NOT Enter. This is the spike P3 / TOCTOU backstop.
+  5. enter(to); rewrite_msg(state Delivered, hold ""); set_msg_options (unread+1 under the same with_pane_lock("msg", pane) section as the rewrite; @pane_msg_last = id; @pane_msg_queued unset when no queued lines remain); return Delivered.
+- Fake MsgTmux (in the tests module) records calls; unit tests: staged-on-dialog (paste ok, post-paste capture contains the trust string, enter never called, state Staged); each hold path; unread increment and queue-empty unset.
+
+Verify: `cargo test msg`; fmt, clippy; commit.
+
+### 1.7 The msg CLI (feat(msg): msg send/list/pair/unpair/id)
+
+Files: new src/cli/msg.rs; src/cli/mod.rs.
+
+- cmd_msg(args) -> i32 resolves the runtime dir then delegates to cmd_msg_in(dir, args) — the cmd_todo_in pattern (src/cli/todo.rs:28-52). Usage const in the todo style.
+- Subcommand send --to <pane> [--thread <id>] [--kind note|task|reply] [--stdin] <text...>:
+  - Resolve --to: starts with '%' → literal pane id; otherwise fetch one list-panes -a listing (tmux::fetch_pane_listing) and match rows on @pane_agent (case-insensitive), @pane_session_title substring, or window name. Zero matches → exit 1; more than one → exit 2 listing the candidates.
+  - Body: remaining args joined with spaces, or stdin when --stdin (read_stdin_json's isatty discipline does not apply here — read raw). Cap 4096 bytes → exit 2.
+  - Consent: when TMUX_PANE is set AND that pane's @pane_agent is non-empty, this is an agent-initiated send: require recipient @pane_accept_msgs == "1" or global @sidebar_msg_accept == "1", else exit 1 with "recipient has not consented" on stderr. Human sends (no TMUX_PANE) skip the gate.
+  - Append the queued line (thread defaults to the msg's own id), run deliver() once, rewrite the state, print "delivered" or "queued (hold: <reason>)", exit 0 in both cases (queued is not an error).
+- list [--pane <id>] [--state <state>] [--since <epoch>]: defaults to TMUX_PANE's mailbox when set, else every tmux-agent-msg-*.log in the runtime dir (read_dir). Prints `<id>\t<state>\t<from_agent>\t<kind>\t<first line of body>` newest first.
+- pair <a> <b> / unpair <a>: resolve both panes (same resolution), apply_pane_options Set/Unset of PANE_PAIR_WITH and PANE_PAIR_THREAD on both sides in one call each, then notify_sidebars_of_pane for both. Thread id: --thread value or a fresh msg id.
+- id: prints a fresh msg_id.
+- Dispatch: `"msg" => msg::cmd_msg(rest),` in the match (src/cli/mod.rs:30-63), `|msg` appended to the usage string (:52-59), `mod msg;` at the top. tests/conf_wiring.rs include_str!s src/cli/mod.rs — read it and extend whatever it pins to include the new arm.
+
+Verify: `cargo test conf_wiring`; a manual smoke on a scoped server (the next step automates it); fmt, clippy; commit.
+
+### 1.8 Integration suite (test(msg): courier integration suite)
+
+Files: new tests/msg_courier_tests.rs.
+
+- Copy ScopedServer verbatim from tests/hook_pipeline_tests.rs:17-87 (Drop kill-server, TMUX_TMPDIR pinning, TMUX/TMUX_PANE removal, -f /dev/null). Add the file doc comment explaining --test-threads=1.
+- Invoke the real binary via env!("CARGO_BIN_EXE_tmux-agent-sidebar") with the fixture's TMUX_TMPDIR inherited and TMUX/TMUX_PANE removed — the same resolution path the hook tests rely on.
+- Cases:
+  a. delivered_idle_to_idle: new-window running `sleep 200`; set @pane_agent=spike-agent (deliberately NOT in READY_GLYPHS so the stable-frame path runs — the sleep pane's frame is stable) and @pane_status=idle; msg send --to <pane> hello → exit 0, stdout "delivered"; capture-pane contains "hello"; the mailbox line reads state=delivered.
+  b. hold_on_shell: send --to the default zsh pane → exit 0, "queued (hold: shell)"; mailbox state=queued hold=shell.
+  c. hold_on_waiting: set @pane_status=waiting + @pane_wait_reason=permission on a pane → "queued (hold: waiting)".
+  d. consent_refused: sender pane has @pane_agent set and TMUX_PANE env pointing at it; recipient without @pane_accept_msgs → exit 1, no mailbox file created.
+  e. human_skips_consent: same recipient, no TMUX_PANE in the sender env → delivered.
+  f. list_round_trip: after (a), msg list --pane <pane> prints the id and body.
+  g. pair_unpair: msg pair %a %b → both panes carry @pane_pair_with; msg unpair %a clears both.
+  h. body_cap: a 5 KB body → exit 2.
+  i. ambiguous_target: two panes with the same @pane_agent → exit 2.
+
+Verify: `cargo test --test msg_courier_tests --test-threads=1`; fmt, clippy; commit.
+
+### 1.9 Phase 1 docs and final gates (docs: document the msg subcommand)
+
+- AGENTS.md: add msg to the CLI subcommand list; one-line entries in Key Modules for src/msg.rs (mailbox + delivery ladder) and src/cli/msg.rs.
+- README: a short non-technical "Agent messaging" section — what it does, the consent option, one send/list example.
+- Final gates: cargo fmt; cargo clippy; cargo test (courier suite single-threaded); cargo build --release. Push the branch.
+
+## Phase 2 — sidebar integration (fine-grained steps)
+
+### 2.1 Snapshot fields (feat(msg): expose msg state in the snapshot)
+
+Files: src/tmux/query.rs; test pane-line builders.
+
+- Append q(PANE_MSG_UNREAD), q(PANE_MSG_QUEUED), q(PANE_MSG_LAST), q(PANE_PAIR_WITH) after q(PANE_FLAGGED) in the format builder (query.rs:100-121).
+- FieldIndex: add MSG_UNREAD=30, MSG_QUEUED=31, MSG_LAST=32, PAIR_WITH=33 (absolute 36-39); MIN_FIELDS 32 → 36 (:34).
+- PaneInfo gains msg_unread: u32, msg_queued: bool, msg_last: String, pair_with: String; parse_pane_line fills them following the existing tail-optional pattern (u32 parse failure → 0; queued is "1").
+- Update every synthetic pane-line builder in tests/ (the compiler and failing parse tests point at them — test_helpers.rs and panes_tests.rs build these lines). Parse tests: a full 40-field line; the MIN_FIELDS boundary.
+
+Verify: `cargo test tmux` and `cargo test panes_tests`; fmt, clippy; commit.
+
+### 2.2 Courier worker (feat(msg): sidebar drains queued messages)
+
+Files: src/msg.rs, src/app/workers.rs.
+
+- drain_due(to, tmux: &dyn MsgTmux) -> usize in src/msg.rs: read the mailbox, for each queued message oldest-first run deliver(); stop at the first Held; return the delivered count.
+- workers.rs: a single-in-flight AtomicBool (the git/port worker pattern); in the snapshot-apply path, when any pane has msg_queued && status idle, spawn the drain thread. Doc comment the pacing: the delivered message flips the recipient to running, so the next queued message waits for the next idle window — desired behavior.
+- Unit test: drain_due with the fake executor delivers the first message, stops on the second's hold.
+
+Verify: `cargo test msg workers`; fmt, clippy; commit.
+
+### 2.3 Row badge and pair glyph (feat(msg): unread badge and pair glyph on rows)
+
+Files: src/ui/panes/row.rs (+ row body submodule as needed), src/ui/icons.rs.
+
+- Unread badge (e.g. ✉ + count) in the badge slot next to PermissionMode::badge; pair indicator when pair_with is non-empty. Pick glyphs consistent with icons.rs conventions.
+- Run the affected insta tests, eyeball every diff, then cargo insta accept. Never accept unreviewed.
+
+Verify: `cargo test ui_snapshot`; fmt, clippy; commit.
+
+### 2.4 Mark-read on focus (feat(msg): focus clears unread)
+
+- Find where user focus clears PANE_ATTENTION (search state/refresh.rs and app/input.rs for the unset); clear PANE_MSG_UNREAD at the same site via apply_pane_options.
+- Comment the benign race: a concurrent courier increment can be clobbered by the focus clear — user-focused means the user saw it.
+
+Verify: `cargo test state`; fmt, clippy; commit.
+
+### 2.5 Chyron flash (feat(msg): chyron flash on message delivery)
+
+Files: src/state/chyron.rs.
+
+- Track per-pane msg_last the same way attention transitions are diffed; on change, emit a ChyronKind::Info banner "msg from <agent> (<title>)" using the snapshot row's fields.
+- Test in chyron's existing test style.
+
+Verify: `cargo test chyron`; fmt, clippy; commit.
+
+### 2.6 Inbox popup (feat(msg): inbox popup)
+
+Files: src/state/popup.rs, src/ui/panes/popups.rs, src/app/input.rs, src/ui/panes/click_targets.rs, src/ui/help.rs.
+
+- PopupState::Mailbox { pane: String, selected: usize } + open/close accessors — the one-popup invariant holds by construction (src/state/popup.rs:111-221).
+- Render arm: read the mailbox fresh each frame (cheap runtime file), rows in the msg list format, selected row highlighted.
+- Input routing at the top of app/input.rs (copy the help/repo popup arm shape): j/k move, Enter jumps (tmux::select_pane to the message's from_pane, then close), d rewrites that message to seen, esc closes.
+- Click targets: row → jump.
+- Opening keybinding: consult docs/hotkey-mnemonics.md — the letter budget is nearly spent, so prefer a chord or the popup-menu path over a fresh letter. Add the key to help.rs HELP_SECTIONS and hotkey-mnemonics.md.
+- insta snapshots: empty mailbox, filled mailbox, selection moved.
+
+Verify: `cargo test ui_snapshot`; fmt, clippy; commit.
+
+### 2.7 Seen and replied stamps (feat(msg): read receipts)
+
+- seen: during each courier pass, mailbox messages with state=delivered whose recipient status == running are rewritten to seen (passive upgrade on the pass, no extra memory).
+- replied: in cmd_msg send, when --thread t is given, set any message with id == t in the recipient's mailbox to replied.
+- Fake-executor unit tests for both.
+
+Verify: `cargo test msg`; fmt, clippy; commit.
+
+### 2.8 Phase 2 docs (docs: sidebar messaging surfaces)
+
+- docs/state-management.md: the six @pane_* rows in the per-pane table with update triggers (msg CLI / courier worker / focus clear).
+- AGENTS.md: Core Data Flow note for the courier worker.
+- README: one line on the badge and inbox.
+- docs/hotkey-mnemonics.md: the chosen key and rationale (if not already done in 2.6).
+
+### 2.9 Phase 2 gates
+
+- cargo fmt; cargo clippy; cargo test (courier suite single-threaded; reviewed snapshot diffs); cargo build --release. Push.
+
+## Phase 3 — polish (deferred, no steps yet)
+
+Each item needs its own spike/plan before implementation; do not start them until Phase 1/2 have shipped and the flows are real: rate limiting (per-pair sliding window with a chattiness hold), native fast paths (Claude's messaging socket as an opportunistic envelope behind the same mailbox state), MCP egress wrapper, codex probe (untested harness; its app-server turn/steer may deserve a native adapter), cross-machine via SSH.
 
 ## Risks and open items
 
