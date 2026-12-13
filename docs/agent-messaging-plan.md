@@ -361,3 +361,32 @@ Each item needs its own spike/plan before implementation; do not start them unti
 - Integration (scoped server, single-threaded, ScopedServer + scopeguard kill): the full ladder against real tmux panes, consent end-to-end, pairing, mailbox persistence across sends, staged-on-dialog recovery.
 - UI: insta snapshots for badge rows and the inbox popup; parse tests for PaneInfo fields.
 - Drift: cli/mod.rs usage/dispatch (extend tests/conf_wiring.rs); AGENT_PANE_META_KEYS vs clear_agent_pane_state parity is the documented manual duty (options.rs:166-167) — add a parity unit test asserting every msg key in AGENT_PANE_META_KEYS appears in the clear path, so the duty is enforced instead of remembered.
+
+## Manual smoke test (phase 2, hand-run)
+
+What changed: agents in tmux panes can exchange messages, delivered by pasting into the recipient's composer; the sidebar shows unread badges, flashes the chyron, drains queued messages once the pane frees up, and has an inbox popup (`i`) with seen/replied stamps.
+
+Setup:
+
+```sh
+cargo build --release
+cp target/release/tmux-agent-sidebar ~/.tmux/plugins/tmux-agent-sidebar/bin/tmux-agent-sidebar
+```
+
+Then toggle the sidebar off → on with prefix + e in a scratch window (no conf changed, so a binary copy is enough; versions match, so no wizard). Sidebar renders and lists panes. In that window: split a second pane and run `claude` in one pane, leave the other at the zsh prompt; get the pane ids with `tmux list-panes -F '#{pane_id} #{pane_current_command}'` — call the claude pane %A, the zsh pane %B below. Leaveovers: the two claude sessions you start, plus @pane_msg_* options and mailbox files that die with the panes when you close them.
+
+Journey:
+
+1. From any shell: `tmux-agent-sidebar msg send --to %A "please check the failing test"`. Prints `delivered`; the text plus a `[message from human ...]` header appear in claude's input box and submit.
+2. Look at the sidebar: claude's row shows a ✉1 badge, and the chyron flashed "msg from human (...)".
+3. Jump into claude's pane, then come back: the ✉ badge is gone.
+4. Select claude's row and press `i`: the inbox popup lists "delivered · human: please check...". Press `d`: the row flips to a dimmed "seen". `Esc` closes.
+5. From %B's zsh prompt: `tmux-agent-sidebar msg send --to %B "note to self"`. Prints `queued (hold: shell)` — a shell is in the foreground, so nothing was pasted.
+6. Still in %B: `tmux-agent-sidebar msg list` (defaults to this pane). The "note to self" line shows state `queued`.
+7. From %B: `tmux-agent-sidebar msg send --to %A --thread <id-from-step-6> "on it"`. Prints `delivered` into claude; `msg list` in %B now shows the "note to self" line as `replied`.
+8. In %B run `claude`; once its composer is up, within a few seconds the sidebar's courier pastes "note to self" (+ header) into it and submits, and %B's row shows ✉1.
+9. From any shell: `tmux-agent-sidebar msg pair %A %B` — both rows gain a muted ⇄ glyph. `tmux-agent-sidebar msg unpair %A` — both glyphs gone.
+
+Report back: pass/fail per step; for a failure, the step number, what happened vs. expected, and a screenshot or the terminal output.
+
+The step most likely to leak is 8 — it is the only place the new courier worker runs against the live server (pacing, glyph readiness, the unresolved freeze report); if tmux freezes, kill the sidebar and report, and the deployed binary can be reverted by rebuilding main and copying it over the same path.
