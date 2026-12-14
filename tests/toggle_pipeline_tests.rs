@@ -80,7 +80,16 @@ impl ScopedServer {
     }
 
     fn window_exists(&self) -> bool {
-        self.tmux_ok(&["list-windows", "-a", "-F", "#{window_id}"])
+        // After auto-close tears down the window's last pane, the
+        // session goes with it and the throwaway server exits entirely
+        // (`exit-empty` on, no clients attached) — "no server running"
+        // is the expected shape of "window gone" here, not a fixture
+        // failure. Only a live server's listing decides existence.
+        let out = self.tmux(&["list-windows", "-a", "-F", "#{window_id}"]);
+        if !out.status.success() {
+            return false;
+        }
+        String::from_utf8_lossy(&out.stdout)
             .lines()
             .any(|line| line == self.window)
     }
