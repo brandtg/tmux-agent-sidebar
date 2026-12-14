@@ -26,16 +26,17 @@
 //! done/waiting state) overrides with its own ramp, so a finished turn
 //! flashes in the popup exactly as it does in the sidebar.
 //!
-//! Every entry wraps across as many lines as its content needs: the status
-//! icon and the agent identity (agent label, repo/worktree, and the last
-//! prompt — the session title standing in when no prompt was captured) run
-//! on the left and word-wrap at the content edge, while the tmux session
-//! name stays right-aligned at the top of the block in the muted gray. A
-//! long prompt reads in full instead of being cut to one line; the location
-//! only truncates when the popup is too narrow to keep it. A
-//! left click on a row jumps straight to its pane — the sidebar's
-//! one-click agent-row convention (click = activate; the popup closes
-//! either way) — and the wheel steps the selection like the arrows.
+//! Every entry is two blocks: the identity line — the status icon, the
+//! agent label, and the repo/worktree on the left, the tmux session name
+//! right-aligned in the muted gray — and the message content (the last
+//! prompt, the session title standing in when none was captured) starting
+//! on the line below, indented under the agent label and word-wrapped
+//! across as many lines as it needs. A long prompt reads in full instead
+//! of being cut to one line; the location only truncates when the popup
+//! is too narrow to keep it. A left click on a row jumps straight to its
+//! pane — the sidebar's one-click agent-row convention (click = activate;
+//! the popup closes either way) — and the wheel steps the selection like
+//! the arrows.
 //!
 //! Ordering puts the agents that need attention first: a `@pane_attention`
 //! flag (done / waiting) outranks recency, so opening the switcher and
@@ -106,11 +107,6 @@ const SESSION_NAMES_REFRESH: Duration = Duration::from_secs(5);
 /// path; the snapshot spawn keeps the [`REFRESH`] cadence.
 const PULSE_TICK: Duration = Duration::from_millis(200);
 
-/// Minimum columns between the content and the right-aligned location —
-/// the two never touch, and the breathing room keeps a full-width row
-/// from reading as one unbroken wall of text.
-const LOCATION_GAP: usize = 4;
-
 /// Popup geometry defaults: compact and centered (tmux centers when -x/-y
 /// are omitted). A quick switcher is a dialog, not a dashboard — the
 /// overview owns the fullscreen end of the spectrum, and a dialog that
@@ -164,9 +160,9 @@ struct SwitchEntry {
     /// out, so the title never has to stand in for it.
     title: String,
     /// Last prompt/response text the hook layer captured, whitespace-
-    /// collapsed to one line. It is the row's content text (the session
-    /// title standing in when none was captured), and the part that wraps
-    /// across the entry's lines.
+    /// collapsed to one line. It is the row's message content (the session
+    /// title standing in when none was captured), rendered on the line
+    /// below the identity and wrapped across as many lines as it needs.
     prompt: String,
     /// Everything searchable as one char sequence: exactly the row's
     /// visible vocabulary — agent label, repo/worktree label, the tmux
@@ -1050,14 +1046,13 @@ fn visible_layout(
     layout
 }
 
-/// The lines one entry renders: the status icon and the agent identity
-/// (agent label, repo/worktree) lead on the left, the content text (the
-/// last prompt, or the session title standing in when none was captured)
-/// word-wraps across as many lines as it needs, and the tmux session name
-/// stays right-aligned at the top of the block in the muted gray. Wrapped
-/// continuation lines indent under the content's start so the entry reads
-/// as one block with a quiet right edge. The selection bar is a per-line
-/// background, so every line pads out to the full width.
+/// The lines one entry renders: the identity line — the status icon, the
+/// agent label, and the repo/worktree on the left, the tmux session name
+/// right-aligned in the muted gray — then the message content (the last
+/// prompt, or the session title standing in when none was captured) on
+/// the line below, indented under the agent label and word-wrapped across
+/// as many lines as it needs. The selection bar is a per-line background,
+/// so every line pads out to the full width.
 fn entry_lines(
     entry: &SwitchEntry,
     width: usize,
@@ -1071,25 +1066,28 @@ fn entry_lines(
         line_style = line_style.bg(bg);
     }
 
-    // The content text: the last prompt when one was captured, the session
-    // title standing in when none was — in the inactive gray so the preview
-    // recedes behind the agent label and repo. This is the part that wraps.
-    let content_text = if entry.prompt.is_empty() {
-        entry.title.as_str()
-    } else {
-        entry.prompt.as_str()
-    };
-
-    // The prefix spans: the status icon leads (color mirrors the sidebar's
+    // The identity line: the status icon leads (color mirrors the sidebar's
     // status row, ui::panes::row::status: a Running entry rides the spinner
     // pulse, an attention flag overrides with its own ramp, the plain status
-    // color is the fallback), then the agent label and repo/worktree.
+    // color is the fallback), then the agent label and repo/worktree, padded
+    // out to the location's slot, then the location.
     let running_pulse = (entry.status == PaneStatus::Running)
         .then(|| Color::Indexed(SPINNER_PULSE[spinner_frame % SPINNER_PULSE.len()]));
     let icon_color = running_pulse
         .or_else(|| theme.attention_color(entry.attention, spinner_frame))
         .unwrap_or_else(|| theme.status_color(&entry.status));
-    let mut prefix_spans = vec![
+    let identity_width = display_width(icons.status_icon(&entry.status))
+        + 2
+        + display_width(entry.agent.label())
+        + 2
+        + display_width(&entry.repo_label);
+    // The session name: right-aligned at the end of the identity line in
+    // the muted gray — one step below the sidebar's window-header gray so
+    // the right edge recedes — truncated only when the popup is too narrow
+    // to keep it after the identity.
+    let location = fit_field(&entry.location, width.saturating_sub(identity_width));
+    let location_w = display_width(&location);
+    let mut spans = vec![
         Span::styled(
             icons.status_icon(&entry.status).to_string(),
             Style::default().fg(icon_color),
@@ -1105,41 +1103,9 @@ fn entry_lines(
             Style::default().fg(theme.text_active),
         ),
     ];
-    if !content_text.is_empty() {
-        prefix_spans.push(Span::styled("  ", Style::default()));
-    }
-    let prefix_width = identity_width(entry, icons);
-
-    // The session name: right-aligned at the top of the block in the muted
-    // gray — one step below the sidebar's window-header gray so the right
-    // edge recedes and the content leads — truncated only when the popup is
-    // too narrow to keep it and the minimum gap.
-    let location = fit_field(&entry.location, width.saturating_sub(LOCATION_GAP));
-    let location_w = display_width(&location);
-    let (first_width, rest_width) = content_budgets(width, prefix_width, location_w);
-    let content_lines = if content_text.is_empty() {
-        Vec::new()
-    } else {
-        wrap_flow(content_text, first_width, rest_width)
-    };
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    // Line 1: the prefix, the first content chunk (when the first line has
-    // room for it), pad out to the location's slot, then the location.
-    let mut spans = prefix_spans;
-    let mut used = prefix_width;
-    if first_width > 0 {
-        if let Some(first) = content_lines.first() {
-            spans.push(Span::styled(
-                first.clone(),
-                Style::default().fg(theme.text_inactive),
-            ));
-            used += display_width(first);
-        }
-    }
-    if used < width.saturating_sub(location_w) {
+    if identity_width < width.saturating_sub(location_w) {
         spans.push(Span::styled(
-            " ".repeat(width.saturating_sub(location_w) - used),
+            " ".repeat(width - identity_width - location_w),
             Style::default(),
         ));
     }
@@ -1149,18 +1115,18 @@ fn entry_lines(
             Style::default().fg(theme.text_inactive),
         ));
     }
-    lines.push(Line::from(spans).style(line_style));
+    let mut lines = vec![Line::from(spans).style(line_style)];
 
-    // Continuation lines: indent under the content's start, then the chunk,
-    // padded to the full width so the selection bar stays solid. When the
-    // first line had no room for content (first_width == 0), every chunk is
-    // a continuation line.
-    let start = if first_width > 0 { 1 } else { 0 };
-    for chunk in content_lines.iter().skip(start) {
-        let used = prefix_width + display_width(chunk);
+    // The message content: indented under the agent label — the status
+    // icon plus its spacer — so the entry reads as identity on top with
+    // the message below it, each line padded to the full width so the
+    // selection bar stays solid.
+    let indent = content_indent(entry, icons);
+    for chunk in content_lines(entry, width, icons) {
+        let used = indent + display_width(&chunk);
         let mut spans = vec![
-            Span::styled(" ".repeat(prefix_width), Style::default()),
-            Span::styled(chunk.clone(), Style::default().fg(theme.text_inactive)),
+            Span::styled(" ".repeat(indent), Style::default()),
+            Span::styled(chunk, Style::default().fg(theme.text_inactive)),
         ];
         if used < width {
             spans.push(Span::styled(" ".repeat(width - used), Style::default()));
@@ -1171,52 +1137,36 @@ fn entry_lines(
     lines
 }
 
-/// The entry's leading identity width: the status icon, agent label, and
-/// repo/worktree with their spacers, plus the spacer before the content
-/// when there is content to wrap. Shared by the renderer and the height
-/// counter so the two can never drift.
-fn identity_width(entry: &SwitchEntry, icons: &StatusIcons) -> usize {
-    let has_content = !(entry.prompt.is_empty() && entry.title.is_empty());
-    display_width(icons.status_icon(&entry.status))
-        + 2
-        + display_width(entry.agent.label())
-        + 2
-        + display_width(&entry.repo_label)
-        + if has_content { 2 } else { 0 }
+/// The indent the message content sits at: the status icon plus its
+/// spacer, so the content starts under the agent label — the entry reads
+/// as identity on top with the message below it.
+fn content_indent(entry: &SwitchEntry, icons: &StatusIcons) -> usize {
+    display_width(icons.status_icon(&entry.status)) + 2
 }
 
-/// The content's line budgets at `width`: the first line shares with the
-/// prefix and the right-aligned location; wrapped continuation lines indent
-/// under the content's start and use the rest of the width.
-fn content_budgets(width: usize, prefix_width: usize, location_w: usize) -> (usize, usize) {
-    (
-        width.saturating_sub(prefix_width + location_w + LOCATION_GAP),
-        width.saturating_sub(prefix_width),
-    )
-}
-
-/// How many lines the entry occupies at `width` — the same wrap arithmetic
-/// [`entry_lines`] runs, counted without styling. The results layout and
-/// the click mapping use this to stack entries of varying height.
-fn entry_height(entry: &SwitchEntry, width: usize, icons: &StatusIcons) -> usize {
-    let content_text = if entry.prompt.is_empty() {
+/// The message content of an entry at `width`: the last prompt when one
+/// was captured, the session title standing in when none was — word-wrapped
+/// at the content's indent across as many lines as it needs. The renderer
+/// and the height counter share this so the two can never drift.
+fn content_lines(entry: &SwitchEntry, width: usize, icons: &StatusIcons) -> Vec<String> {
+    let text = if entry.prompt.is_empty() {
         entry.title.as_str()
     } else {
         entry.prompt.as_str()
     };
-    if content_text.is_empty() {
-        return 1;
+    if text.is_empty() {
+        return Vec::new();
     }
-    let prefix_width = identity_width(entry, icons);
-    let location = fit_field(&entry.location, width.saturating_sub(LOCATION_GAP));
-    let location_w = display_width(&location);
-    let (first_width, rest_width) = content_budgets(width, prefix_width, location_w);
-    let content_lines = wrap_flow(content_text, first_width, rest_width);
-    if first_width > 0 {
-        content_lines.len().max(1)
-    } else {
-        1 + content_lines.len()
-    }
+    let budget = width.saturating_sub(content_indent(entry, icons));
+    wrap_flow(text, budget, budget)
+}
+
+/// How many lines the entry occupies at `width` — the identity line plus
+/// the wrapped content (the identity alone when there is no content). The
+/// results layout and the click mapping use this to stack entries of
+/// varying height.
+fn entry_height(entry: &SwitchEntry, width: usize, icons: &StatusIcons) -> usize {
+    1 + content_lines(entry, width, icons).len()
 }
 
 /// Cut `text` to at most `room` display columns, ending in an ellipsis,
@@ -2316,10 +2266,10 @@ mod tests {
         let state = state(vec![entry_from_info(&claude), entry_from_info(&codex)]);
         assert_snapshot!(render_frame(&state, 80, 10), @"
         >
-        ●  claude  project  add a quick switcher                                  sess
-        ○  codex  other-repo (wt)  build                                          sess
-
-
+        ●  claude  project                                                        sess
+           add a quick switcher
+        ○  codex  other-repo (wt)                                                 sess
+           build
 
 
 
@@ -2339,8 +2289,8 @@ mod tests {
         state.query_changed();
         assert_snapshot!(render_frame(&state, 80, 10), @"
         > swi
-        ●  claude  project  fix the switcher                                      sess
-
+        ●  claude  project                                                        sess
+           fix the switcher
 
 
 
@@ -2380,18 +2330,20 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_long_prompt_wraps_under_a_top_right_location() {
+    fn snapshot_long_prompt_wraps_below_the_identity_line() {
         let mut claude = make_info(AgentType::Claude, PaneStatus::Running, "%1");
         claude.session_name = "a very long session title that keeps going".into();
-        // The prompt wraps across lines instead of truncating; the session
-        // name stays right-aligned at the top of the block.
-        claude.prompt = "and a very long prompt that keeps going and going".into();
+        // The prompt wraps across lines on its own row below the identity
+        // instead of truncating; the session name stays right-aligned on
+        // the identity line.
+        claude.prompt =
+            "and a very long prompt that keeps going and going and going and going".into();
         let state = state(vec![entry_from_info(&claude)]);
         assert_snapshot!(render_frame(&state, 60, 6), @"
         >
-        ●  claude  project  and a very long prompt that       sess
-                            keeps going and going
-
+        ●  claude  project                                    sess
+           and a very long prompt that keeps going and going and
+           going and going
 
         ↑↓ select · click/enter jump · esc close
         ");
@@ -2476,10 +2428,10 @@ mod tests {
         let state = state(vec![entry_from_info(&done), entry_from_info(&waiting)]);
         assert_snapshot!(render_frame(&state, 80, 10), @"
         >
-        ○  claude  project  wrote the docs                                        sess
-        ◐  codex  project  needs input                                            sess
-
-
+        ○  claude  project                                                        sess
+           wrote the docs
+        ◐  codex  project                                                         sess
+           needs input
 
 
 
@@ -2488,28 +2440,33 @@ mod tests {
         ");
     }
 
-    // ─── wrapping rows ───────────────────────────────────────────────
+    // ─── the identity line and the content line ─────────────────────
 
     #[test]
-    fn long_prompts_wrap_and_short_entries_stay_one_line() {
+    fn content_sits_on_its_own_line_below_the_identity() {
         let theme = ColorTheme::default();
         let icons = StatusIcons::default();
-        // A long prompt wraps across lines instead of truncating, and the
-        // height counter agrees with the renderer.
+        // A long prompt wraps across lines below the identity instead of
+        // truncating, and the height counter agrees with the renderer.
         let mut info = make_info(AgentType::Claude, PaneStatus::Running, "%1");
         info.prompt = "word ".repeat(60);
         let agent = entry_from_info(&info);
         let lines = entry_lines(&agent, 80, &theme, &icons, None, 0);
         assert!(
-            lines.len() > 1,
-            "a long prompt must wrap onto multiple lines"
+            lines.len() > 2,
+            "a long prompt must wrap onto multiple content lines"
         );
         assert_eq!(lines.len(), entry_height(&agent, 80, &icons));
-        // The session name stays right-aligned on the first line.
+        // The identity line carries everything but the message content:
+        // the session name ends it, and the content never joins it.
         let first: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(
             first.ends_with("sess"),
-            "the session name must end the first line"
+            "the session name must end the identity line"
+        );
+        assert!(
+            !first.contains("word"),
+            "the message content must stay off the identity line"
         );
         // Wrapping keeps the full prompt — no ellipsis cut, every word
         // intact — and no rendered line exceeds the width.
@@ -2525,10 +2482,17 @@ mod tests {
             assert!(width <= 80, "a rendered line must fit the width");
         }
 
-        // A short entry stays one line.
-        let short = entry("%1");
-        assert_eq!(entry_lines(&short, 80, &theme, &icons, None, 0).len(), 1);
-        assert_eq!(entry_height(&short, 80, &icons), 1);
+        // An entry with content takes exactly two lines: the identity,
+        // then the message. An entry with no content at all stays one
+        // line.
+        let mut short_info = make_info(AgentType::Claude, PaneStatus::Running, "%1");
+        short_info.prompt = "short".into();
+        let short = entry_from_info(&short_info);
+        assert_eq!(entry_lines(&short, 80, &theme, &icons, None, 0).len(), 2);
+        assert_eq!(entry_height(&short, 80, &icons), 2);
+        let bare = entry("%1");
+        assert_eq!(entry_lines(&bare, 80, &theme, &icons, None, 0).len(), 1);
+        assert_eq!(entry_height(&bare, 80, &icons), 1);
     }
 
     #[test]
@@ -2558,13 +2522,22 @@ mod tests {
         b.prompt = "second prompt".into();
         let mut s = state(vec![entry_from_info(&a), entry_from_info(&b)]);
         // At 80x10 the results window is rows 1..8; both prompts are short,
-        // so every entry is one line — %1 owns row 1 and %2 row 2.
+        // so every entry is two lines — %1 owns rows 1-2 and %2 rows 3-4,
+        // the content line belonging to its entry's block.
         assert_eq!(
             handle_click(&mut s, &icons, 80, 10, 5, 1),
             KeyOutcome::Jump("%1".into())
         );
         assert_eq!(
             handle_click(&mut s, &icons, 80, 10, 5, 2),
+            KeyOutcome::Jump("%1".into())
+        );
+        assert_eq!(
+            handle_click(&mut s, &icons, 80, 10, 5, 3),
+            KeyOutcome::Jump("%2".into())
+        );
+        assert_eq!(
+            handle_click(&mut s, &icons, 80, 10, 5, 4),
             KeyOutcome::Jump("%2".into())
         );
         // Query line, hints row, an empty results row, and the padding
@@ -2648,18 +2621,18 @@ mod tests {
     #[test]
     fn snapshot_prompt_wraps_across_lines() {
         // A prompt wider than the popup wraps onto continuation lines
-        // indented under the content, with the session name held at the
-        // top right.
+        // under the content indent, below the identity line — the session
+        // name stays held at its top-right corner.
         let mut claude = make_info(AgentType::Claude, PaneStatus::Running, "%1");
         claude.session_name = "long turn".into();
         claude.prompt = "alpha beta gamma delta epsilon zeta eta theta iota kappa".into();
         let state = state(vec![entry_from_info(&claude)]);
         assert_snapshot!(render_frame(&state, 40, 8), @"
         >
-        ●  claude  project  alpha         sess
-                            beta gamma delta
-                            epsilon zeta eta
-                            theta iota kappa
+        ●  claude  project                sess
+           alpha beta gamma delta epsilon
+           zeta eta theta iota kappa
+
 
 
         ↑↓ select · enter jump · esc close
@@ -2838,10 +2811,11 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_preview_wraps_while_location_stays_a_block() {
-        // The claude row's preview (the published title) wraps when the
-        // popup narrows, while the right-aligned session name keeps its
-        // block at the top.
+    fn snapshot_preview_sits_below_the_identity_line() {
+        // The claude row's preview (the published title, standing in for
+        // a prompt) sits on its own line below the identity, wrapping when
+        // the popup narrows, while the right-aligned session name keeps
+        // its place on the identity line.
         let claude_row = |pane_title: &str| {
             let mut info = make_info(AgentType::Claude, PaneStatus::Running, "%1");
             info.session_id = Some("sid".into());
@@ -2859,17 +2833,17 @@ mod tests {
         ));
         assert_snapshot!(render_frame(&wide, 80, 6), @"
         >
-        ●  claude  project  a long preview title that keeps going and going       sess
-
+        ●  claude  project                                                        sess
+           a long preview title that keeps going and going
 
 
         ↑↓ select · click/enter jump · esc close
         ");
         assert_snapshot!(render_frame(&narrow, 46, 6), @"
         >
-        ●  claude  project  a long preview      sess
-                            title that keeps going
-                            and going
+        ●  claude  project                      sess
+           a long preview title that keeps going
+           and going
 
         ↑↓ select · click/enter jump · esc close
         ");

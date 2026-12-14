@@ -90,15 +90,15 @@ bindable by hand too:
 `tmux-agent-sidebar switch --popup --popup-client "#{client_name}"` — or run
 `tmux-agent-sidebar switch` full-screen from a shell. The list holds agent
 panes only — it is an alt-tab between agents, so the sidebar's process
-windows do not join it. Each entry wraps across as many lines as its content
-needs: the status icon and the agent identity (agent, repo/worktree, and
-last prompt — with the session title standing in when no prompt was
-captured) on the left, and the tmux session name right-aligned at the top
-of the block in the muted gray the sidebar's window headers wear. The window
+windows do not join it. Each entry is two blocks: the identity line — the
+status icon, the agent, the repo/worktree, and the tmux session name
+right-aligned in the muted gray the sidebar's window headers wear — and the
+message content below it (the last prompt, with the session title standing
+in when no prompt was captured), indented under the agent label and
+word-wrapped across as many lines as it needs. The window
 level is deliberately absent: once the jump lands you see the agent in
 place, and a window index is a tmux-internal position, not an identity. A
-long prompt reads in full instead of being cut to one line; wrapped
-continuation lines indent under the content. Status icons flash the same
+long prompt reads in full instead of being cut to one line. Status icons flash the same
 done/waiting attention colors as the sidebar rows — the frame redraws every
 200ms so a finished turn reads as flashing, not static. The pane list itself
 still refreshes once a second while open. Typing narrows the list: every
