@@ -6,7 +6,7 @@ ARGS ?=
 part ?=
 
 .DEFAULT_GOAL := build
-.PHONY: build test test-ignored clippy lint-shell fmt fmt-check ci check insta-accept bump tag install clean
+.PHONY: build test test-ignored test-servers clippy lint-shell fmt fmt-check ci check insta-accept bump tag install clean
 
 build: ## Build the release binary tmux loads (strip + lto)
 	cargo build --release
@@ -19,9 +19,19 @@ clippy: ## Lint with CI's enforcement flags
 
 lint-shell: ## Shellcheck the shell layer (same command CI runs)
 	shellcheck --severity=style hook.sh install-wizard.sh shell-exit.sh tmux-agent-sidebar.tmux scripts/build-assets.sh fixtures/scenarios/common/_lib.sh
+	scripts/lint-test-isolation.sh
 
 test-ignored: ## Run the #[ignore]d tmux integration tests (need a local tmux; isolated via TMUX_TMPDIR)
-	cargo test -- --ignored --test-threads=1
+	# `env -u` keeps TMUX/TMUX_PANE out of the whole test process tree:
+	# fixtures ran their scoped kills via ambient env resolution, and a
+	# `make test-ignored` from inside tmux (TMUX set) could therefore
+	# reach the live server (2026-12-13). The fixtures now kill via
+	# explicit `-S <socket>` too — this is the second belt on the same
+	# brace.
+	env -u TMUX -u TMUX_PANE cargo test -- --ignored --test-threads=1
+
+test-servers: ## List (default) or clean up leaked test tmux servers: make test-servers [kill <pid>...]
+	@scripts/tmux-test-servers $(filter-out $@,$(MAKECMDGOALS))
 
 fmt: ## Auto-format all source (run first, before fmt-check)
 	cargo fmt
