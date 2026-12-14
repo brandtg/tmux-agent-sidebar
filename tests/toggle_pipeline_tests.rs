@@ -3,121 +3,86 @@
 //! outermost integration seam — entry-point arg parsing, the tmux probe
 //! chain, split-window creation, role tagging, and teardown.
 //!
-//! Same isolation rules as the other pipeline tests: throwaway server via
-//! `TMUX_TMPDIR`, serial execution. Popups are not covered here — the
-//! narrow-viewport popup path hosts a blocking TUI in `display-popup -E`,
-//! which has no non-interactive invocation from a test.
+//! Isolation: the shared scoped-server fixture (tests/support/
+//! scoped_server.rs) — a throwaway server whose socket is captured at
+//! spawn and used explicitly (`-S`) for every tmux call the test makes,
+//! so kills can never mis-target the user's live server, env races or
+//! not. Popups are not covered here — the narrow-viewport popup path
+//! hosts a blocking TUI in `display-popup -E`, which has no
+//! non-interactive invocation from a test.
 
+#[path = "support/scoped_server.rs"]
+mod scoped_server;
+
+use scoped_server::ScopedServer;
 use std::process::Command;
 
-struct ScopedServer {
-    _dir: tempfile::TempDir,
-    window: String,
-    pane: String,
-}
-
-impl Drop for ScopedServer {
-    fn drop(&mut self) {
-        // Same fixture-ownership rule as hook_pipeline_tests: the scoped
-        // server dies with this struct, or every run leaks a server
-        // process. Safe because TMUX is unset and TMUX_TMPDIR is the
-        // throwaway dir.
-        let _ = Command::new("tmux").args(["kill-server"]).status();
-    }
-}
-
 impl ScopedServer {
-    /// Wide window: above the popup threshold (default 100), so toggle takes
-    /// the split-pane path.
-    fn spawn() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        // SAFETY: integration tests run under `--test-threads=1` (the
-        // Makefile's test-ignored target); all tmux calls below inherit
-        // this env and land on the throwaway server.
-        unsafe {
-            std::env::set_var("TMUX_TMPDIR", dir.path());
-            std::env::remove_var("TMUX");
-            std::env::remove_var("TMUX_PANE");
-        }
-        //
-        // `-f /dev/null` matters: a tmux server sources ~/.tmux.conf at
-        // startup, TPM plugins included, so a "scoped" server otherwise
-        // inherits the user's whole tmux environment (hooks, plugin
-        // binaries, @sidebar_* settings). With an empty config the test
-        // seeds exactly the options it needs — deterministic on this
-        // machine and on a CI runner with no ~/.tmux.conf at all.
-        let status = Command::new("tmux")
-            .args([
-                "-f",
-                "/dev/null",
-                "new-session",
-                "-d",
-                "-s",
-                "togglee2e",
-                "-x",
-                "160",
-                "-y",
-                "40",
-            ])
-            .status()
-            .expect("tmux new-session");
-        assert!(status.success(), "tmux new-session failed");
-        // Seed the global settings the toggle path probes, mirroring the
-        // plugin conf's defaults (@sidebar_auto_create is user-settable;
-        // the conf seeds "on" when unset).
+    /// Wide window: above the popup threshold (default 100), so toggle
+    /// takes the split-pane path. Seeds the global settings the toggle
+    /// path probes, mirroring the plugin conf's defaults
+    /// (@sidebar_auto_create is user-settable; the conf seeds "on" when
+    /// unset).
+    fn spawn_seeded() -> Self {
+        let server = ScopedServer::spawn("togglee2e", 160, 40, None);
         for (key, value) in [
             ("@sidebar_auto_create", "on"),
             ("@sidebar_width", "44"),
             ("@sidebar_position", "left"),
             ("@sidebar_popup_max_width", "100"),
         ] {
-            let status = Command::new("tmux")
-                .args(["set", "-g", key, value])
-                .status()
-                .expect("tmux set");
-            assert!(status.success(), "seeding {key} failed");
+            server.tmux_ok(&["set", "-g", key, value]);
         }
-        let window = Command::new("tmux")
-            .args(["list-windows", "-a", "-F", "#{window_id}"])
-            .output()
-            .unwrap();
-        let window = String::from_utf8_lossy(&window.stdout).trim().to_string();
-        assert!(window.starts_with('@'), "unexpected window id: {window:?}");
-        let pane = Command::new("tmux")
-            .args(["list-panes", "-a", "-F", "#{pane_id}"])
-            .output()
-            .unwrap();
-        let pane = String::from_utf8_lossy(&pane.stdout).trim().to_string();
-        Self {
-            _dir: dir,
-            window,
-            pane,
-        }
+        server
     }
 
     fn pane_count(&self) -> usize {
-        let output = Command::new("tmux")
-            .args(["list-panes", "-t", &self.window, "-F", "#{pane_id}"])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&output.stdout).lines().count()
+        self.tmux_ok(&["list-panes", "-t", &self.window, "-F", "#{pane_id}"])
+            .lines()
+            .count()
     }
 
     fn sidebar_pane(&self) -> Option<String> {
-        let output = Command::new("tmux")
-            .args([
-                "list-panes",
-                "-t",
-                &self.window,
-                "-F",
-                "#{pane_id}|#{@pane_role}",
-            ])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&output.stdout)
+        self.tmux_ok(&[
+            "list-panes",
+            "-t",
+            &self.window,
+            "-F",
+            "#{pane_id}|#{@pane_role}",
+        ])
+        .lines()
+        .find(|line| line.ends_with("|sidebar"))
+        .map(|line| line.trim_end_matches("|sidebar").to_string())
+    }
+
+    fn pane_path(&self) -> String {
+        self.tmux_ok(&[
+            "display-message",
+            "-p",
+            "-t",
+            &self.pane,
+            "#{pane_current_path}",
+        ])
+    }
+
+    fn active_pane(&self) -> String {
+        self.tmux_ok(&["display-message", "-p", "-t", &self.window, "#{pane_id}"])
+    }
+
+    fn window_option(&self, option: &str) -> String {
+        self.tmux_ok(&[
+            "display-message",
+            "-p",
+            "-t",
+            &self.window,
+            &format!("#{{{}}}", option),
+        ])
+    }
+
+    fn window_exists(&self) -> bool {
+        self.tmux_ok(&["list-windows", "-a", "-F", "#{window_id}"])
             .lines()
-            .find(|line| line.ends_with("|sidebar"))
-            .map(|line| line.trim_end_matches("|sidebar").to_string())
+            .any(|line| line == self.window)
     }
 }
 
@@ -136,20 +101,8 @@ fn run_toggle(args: &[&str]) -> i32 {
 #[test]
 #[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
 fn toggle_creates_and_closes_the_sidebar_split() {
-    let server = ScopedServer::spawn();
-    let pane_path = Command::new("tmux")
-        .args([
-            "display-message",
-            "-p",
-            "-t",
-            &server.pane,
-            "#{pane_current_path}",
-        ])
-        .output()
-        .unwrap();
-    let pane_path = String::from_utf8_lossy(&pane_path.stdout)
-        .trim()
-        .to_string();
+    let server = ScopedServer::spawn_seeded();
+    let pane_path = server.pane_path();
 
     let code = run_toggle(&["toggle", &server.window, &pane_path, "200"]);
     assert_eq!(code, 0, "toggle create must exit 0");
@@ -171,20 +124,8 @@ fn toggle_creates_and_closes_the_sidebar_split() {
 #[test]
 #[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
 fn toggle_create_only_renders_without_opening() {
-    let server = ScopedServer::spawn();
-    let pane_path = Command::new("tmux")
-        .args([
-            "display-message",
-            "-p",
-            "-t",
-            &server.pane,
-            "#{pane_current_path}",
-        ])
-        .output()
-        .unwrap();
-    let pane_path = String::from_utf8_lossy(&pane_path.stdout)
-        .trim()
-        .to_string();
+    let server = ScopedServer::spawn_seeded();
+    let pane_path = server.pane_path();
 
     // The auto-create hook path (--create-only) must not steal focus from
     // the pane the user is working in: after creation, the original pane
@@ -192,11 +133,7 @@ fn toggle_create_only_renders_without_opening() {
     let code = run_toggle(&["toggle", "--create-only", &server.window, &pane_path]);
     assert_eq!(code, 0, "--create-only must exit 0");
     let sidebar = server.sidebar_pane().expect("sidebar created");
-    let active = Command::new("tmux")
-        .args(["display-message", "-p", "-t", &server.window, "#{pane_id}"])
-        .output()
-        .unwrap();
-    let active = String::from_utf8_lossy(&active.stdout).trim().to_string();
+    let active = server.active_pane();
     assert_eq!(
         active, server.pane,
         "--create-only must leave focus on the original pane"
@@ -207,20 +144,8 @@ fn toggle_create_only_renders_without_opening() {
 #[test]
 #[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
 fn auto_close_kills_sidebar_panes_individually_and_the_window_with_them() {
-    let server = ScopedServer::spawn();
-    let pane_path = Command::new("tmux")
-        .args([
-            "display-message",
-            "-p",
-            "-t",
-            &server.pane,
-            "#{pane_current_path}",
-        ])
-        .output()
-        .unwrap();
-    let pane_path = String::from_utf8_lossy(&pane_path.stdout)
-        .trim()
-        .to_string();
+    let server = ScopedServer::spawn_seeded();
+    let pane_path = server.pane_path();
 
     let code = run_toggle(&["toggle", &server.window, &pane_path, "200"]);
     assert_eq!(code, 0, "toggle create must exit 0");
@@ -233,7 +158,7 @@ fn auto_close_kills_sidebar_panes_individually_and_the_window_with_them() {
     let code = run_toggle(&["auto-close", &server.window]);
     assert_eq!(code, 0);
     assert!(
-        window_exists(&server.window),
+        server.window_exists(),
         "auto-close must not kill a window with a non-sidebar pane"
     );
     assert_eq!(server.sidebar_pane().as_deref(), Some(sidebar.as_str()));
@@ -242,16 +167,14 @@ fn auto_close_kills_sidebar_panes_individually_and_the_window_with_them() {
     // pane-exited hook hands auto-close. The kill must go to the pane
     // itself; killing the last pane destroys the window exactly like
     // `kill-window` did (M-cli-4: minus the raced-in-pane collateral).
-    let status = Command::new("tmux")
-        .args(["kill-pane", "-t", &server.pane])
-        .status()
-        .expect("kill base pane");
-    assert!(status.success(), "killing the base pane failed");
+    // Socket-scoped: this kills a pane on the throwaway server only.
+    let out = server.tmux(&["kill-pane", "-t", &server.pane]);
+    assert!(out.status.success(), "kill base pane failed");
 
     let code = run_toggle(&["auto-close", &server.window]);
     assert_eq!(code, 0);
     assert!(
-        !window_exists(&server.window),
+        !server.window_exists(),
         "auto-close must remove the window once only sidebar panes remain"
     );
 }
@@ -266,41 +189,14 @@ fn auto_close_kills_sidebar_panes_individually_and_the_window_with_them() {
 #[test]
 #[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
 fn narrow_client_auto_hides_the_split_and_a_wide_client_restores_it() {
-    let server = ScopedServer::spawn();
+    let server = ScopedServer::spawn_seeded();
     // A second base pane gives the window layout real structure, so the
     // replay assertion (post-hide layout == pre-sidebar layout) is not
     // trivially true.
-    let status = Command::new("tmux")
-        .args(["split-window", "-t", &server.window, "-h"])
-        .status()
-        .expect("seed second pane");
-    assert!(status.success(), "seeding the second pane failed");
-    let pane_path = Command::new("tmux")
-        .args([
-            "display-message",
-            "-p",
-            "-t",
-            &server.pane,
-            "#{pane_current_path}",
-        ])
-        .output()
-        .unwrap();
-    let pane_path = String::from_utf8_lossy(&pane_path.stdout)
-        .trim()
-        .to_string();
-    let window_layout = || {
-        let output = Command::new("tmux")
-            .args([
-                "display-message",
-                "-p",
-                "-t",
-                &server.window,
-                "#{window_layout}",
-            ])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    };
+    let out = server.tmux(&["split-window", "-t", &server.window, "-h"]);
+    assert!(out.status.success(), "seeding the second pane failed");
+    let pane_path = server.pane_path();
+    let window_layout = || server.window_option("window_layout");
 
     // Create the split under a wide (desktop) client.
     assert_eq!(server.pane_count(), 2, "fixture: two base panes");
@@ -323,7 +219,7 @@ fn narrow_client_auto_hides_the_split_and_a_wide_client_restores_it() {
         "the close must replay the pre-sidebar arrangement"
     );
     assert_eq!(
-        window_option(&server.window, "@sidebar_auto_hidden"),
+        server.window_option("@sidebar_auto_hidden"),
         "1",
         "the close must be marked as the auto-hide's doing"
     );
@@ -336,32 +232,8 @@ fn narrow_client_auto_hides_the_split_and_a_wide_client_restores_it() {
         "a wide client must reopen the split via the marker"
     );
     assert_eq!(
-        window_option(&server.window, "@sidebar_auto_hidden"),
+        server.window_option("@sidebar_auto_hidden"),
         "",
         "the marker must clear with the restore"
     );
-}
-
-fn window_option(window_id: &str, option: &str) -> String {
-    let output = Command::new("tmux")
-        .args([
-            "display-message",
-            "-p",
-            "-t",
-            window_id,
-            &format!("#{{{}}}", option),
-        ])
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
-fn window_exists(window_id: &str) -> bool {
-    let output = Command::new("tmux")
-        .args(["list-windows", "-a", "-F", "#{window_id}"])
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .any(|line| line.trim() == window_id)
 }

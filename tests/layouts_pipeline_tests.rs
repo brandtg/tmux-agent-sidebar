@@ -1,175 +1,92 @@
-//! End-to-end tests for the sidebar-aware builtin layouts: the real
-//! binary rebuilds tmux's builtin arrangements (prefix+M-1..M-5) with
-//! the sidebar pane pinned to its edge and width, replays the window's
-//! recorded arrangement proportionally when the window changes size
-//! (the maintain-width hook's arrangement replay), and restores the
-//! recorded base builtin when the sidebar closes. Same integration seam
-//! as toggle_pipeline_tests — real scoped tmux server, real binary,
-//! real geometry.
-//!
-//! Same isolation rules as the other pipeline tests: throwaway server
-//! via `TMUX_TMPDIR`, serial execution (`make test-ignored`). The
-//! smart-layout paths need tmux 3.8+ (JSON layout trees); on older
-//! tmux the binary correctly falls back to the stock command, so the
-//! tests asserting that geometry skip via [`json_layouts_available`].
+//! Same isolation rules as the other pipeline tests: the shared
+//! scoped-server fixture (tests/support/scoped_server.rs), socket-explicit
+//! calls, serial execution (`make test-ignored`). The smart-layout paths
+//! need tmux 3.8+ (JSON layout trees); on older tmux the binary correctly
+//! falls back to the stock command, so the tests asserting that geometry
+//! skip via [`json_layouts_available`].
 
+#[path = "support/scoped_server.rs"]
+mod scoped_server;
+
+use scoped_server::ScopedServer;
 use std::process::Command;
-
-struct ScopedServer {
-    _dir: tempfile::TempDir,
-    window: String,
-    pane: String,
-}
-
-impl Drop for ScopedServer {
-    fn drop(&mut self) {
-        // Same fixture-ownership rule as the other pipeline tests: the
-        // scoped server dies with this struct, or every run leaks a
-        // server process. Safe because TMUX is unset and TMUX_TMPDIR is
-        // the throwaway dir.
-        let _ = Command::new("tmux").args(["kill-server"]).status();
-    }
-}
 
 impl ScopedServer {
     /// Wide window: above the popup threshold (default 100), so toggle
     /// takes the split-pane path. Two base panes, seeded with the
     /// options the toggle/layout paths probe.
-    fn spawn() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        // SAFETY: integration tests run under `--test-threads=1` (the
-        // Makefile's test-ignored target); all tmux calls below inherit
-        // this env and land on the throwaway server.
-        unsafe {
-            std::env::set_var("TMUX_TMPDIR", dir.path());
-            std::env::remove_var("TMUX");
-            std::env::remove_var("TMUX_PANE");
-        }
-        // `-f /dev/null` matters: a tmux server sources ~/.tmux.conf at
-        // startup, TPM plugins included. With an empty config the test
-        // seeds exactly the options it needs.
-        let status = Command::new("tmux")
-            .args([
-                "-f",
-                "/dev/null",
-                "new-session",
-                "-d",
-                "-s",
-                "layoutse2e",
-                "-x",
-                "160",
-                "-y",
-                "40",
-                "sleep",
-                "300",
-            ])
-            .status()
-            .expect("tmux new-session");
-        assert!(status.success(), "tmux new-session failed");
+    fn spawn_seeded() -> Self {
+        let server = ScopedServer::spawn("layoutse2e", 160, 40, Some(&["sleep", "300"]));
         for (key, value) in [
             ("@sidebar_auto_create", "on"),
             ("@sidebar_width", "30"),
             ("@sidebar_position", "left"),
             ("@sidebar_popup_max_width", "100"),
         ] {
-            let status = Command::new("tmux")
-                .args(["set", "-g", key, value])
-                .status()
-                .expect("tmux set");
-            assert!(status.success(), "seeding {key} failed");
+            server.tmux_ok(&["set", "-g", key, value]);
         }
-        let window = Command::new("tmux")
-            .args(["list-windows", "-a", "-F", "#{window_id}"])
-            .output()
-            .unwrap();
-        let window = String::from_utf8_lossy(&window.stdout).trim().to_string();
-        assert!(window.starts_with('@'), "unexpected window id: {window:?}");
-        let pane = Command::new("tmux")
-            .args(["list-panes", "-a", "-F", "#{pane_id}"])
-            .output()
-            .unwrap();
-        let pane = String::from_utf8_lossy(&pane.stdout).trim().to_string();
         // A second base pane so the builtins have something to arrange.
-        let status = Command::new("tmux")
-            .args([
-                "split-window",
-                "-v",
-                "-t",
-                &pane,
-                "-p",
-                "50",
-                "sleep",
-                "300",
-            ])
-            .status()
-            .expect("tmux split-window");
-        assert!(status.success(), "tmux split-window failed");
-        Self {
-            _dir: dir,
-            window,
-            pane,
-        }
+        let out = server.tmux(&[
+            "split-window",
+            "-v",
+            "-t",
+            &server.pane,
+            "-p",
+            "50",
+            "sleep",
+            "300",
+        ]);
+        assert!(out.status.success(), "tmux split-window failed");
+        server
     }
 
     /// `(pane_id, left, top, width, height)` for every pane in the
     /// window, in tmux's own listing order.
     fn geometry(&self) -> Vec<(String, u32, u32, u32, u32)> {
-        let output = Command::new("tmux")
-            .args([
-                "list-panes",
-                "-t",
-                &self.window,
-                "-F",
-                "#{pane_id} #{pane_left} #{pane_top} #{pane_width} #{pane_height}",
-            ])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(|line| {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                (
-                    parts[0].to_string(),
-                    parts[1].parse().unwrap(),
-                    parts[2].parse().unwrap(),
-                    parts[3].parse().unwrap(),
-                    parts[4].parse().unwrap(),
-                )
-            })
-            .collect()
-    }
-
-    fn pane_geometry(&self, pane_id: &str) -> (u32, u32, u32, u32) {
-        self.geometry()
-            .iter()
-            .find(|(id, ..)| id == pane_id)
-            .map(|(_, l, t, w, h)| (*l, *t, *w, *h))
-            .unwrap_or_else(|| panic!("pane {pane_id} not in window"))
+        self.tmux_ok(&[
+            "list-panes",
+            "-t",
+            &self.window,
+            "-F",
+            "#{pane_id} #{pane_left} #{pane_top} #{pane_width} #{pane_height}",
+        ])
+        .lines()
+        .map(|line| {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            (
+                parts[0].to_string(),
+                parts[1].parse().unwrap(),
+                parts[2].parse().unwrap(),
+                parts[3].parse().unwrap(),
+                parts[4].parse().unwrap(),
+            )
+        })
+        .collect()
     }
 
     fn sidebar_pane(&self) -> Option<String> {
-        let output = Command::new("tmux")
-            .args([
-                "list-panes",
-                "-t",
-                &self.window,
-                "-F",
-                "#{pane_id}|#{@pane_role}",
-            ])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .find(|line| line.ends_with("|sidebar"))
-            .map(|line| line.trim_end_matches("|sidebar").to_string())
+        self.tmux_ok(&[
+            "list-panes",
+            "-t",
+            &self.window,
+            "-F",
+            "#{pane_id}|#{@pane_role}",
+        ])
+        .lines()
+        .find(|line| line.ends_with("|sidebar"))
+        .map(|line| line.trim_end_matches("|sidebar").to_string())
     }
 
-    fn window_option(&self, key: &str) -> String {
-        let output = Command::new("tmux")
-            .args(["display-message", "-t", &self.window, "-p", key])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    fn window_option(&self, format: &str) -> String {
+        self.tmux_ok(&["display-message", "-p", "-t", &self.window, format])
+    }
+
+    fn pane_geometry(&self, pane: &str) -> (u32, u32, u32, u32) {
+        self.geometry()
+            .into_iter()
+            .find(|(id, ..)| id == pane)
+            .map(|(_, l, t, w, h)| (l, t, w, h))
+            .unwrap_or_else(|| panic!("pane {pane} not in window {:?}", self.window))
     }
 }
 
@@ -238,19 +155,13 @@ fn skip_without_json_layouts() -> bool {
 /// Create the sidebar split via the auto-create path (`--create-only`),
 /// mirroring what the after-new-window hook does.
 fn create_sidebar(server: &ScopedServer) -> String {
-    let pane_path = Command::new("tmux")
-        .args([
-            "display-message",
-            "-p",
-            "-t",
-            &server.pane,
-            "#{pane_current_path}",
-        ])
-        .output()
-        .unwrap();
-    let pane_path = String::from_utf8_lossy(&pane_path.stdout)
-        .trim()
-        .to_string();
+    let pane_path = server.tmux_ok(&[
+        "display-message",
+        "-p",
+        "-t",
+        &server.pane,
+        "#{pane_current_path}",
+    ]);
     let code = run_toggle(&["toggle", "--create-only", &server.window, &pane_path]);
     assert_eq!(code, 0, "--create-only must exit 0");
     server
@@ -264,7 +175,7 @@ fn layouts_even_vertical_keeps_the_sidebar_at_the_left_edge() {
     if skip_without_json_layouts() {
         return;
     }
-    let server = ScopedServer::spawn();
+    let server = ScopedServer::spawn_seeded();
     let sidebar = create_sidebar(&server);
 
     let code = run_layouts(&["layouts", "even-vertical", &server.window]);
@@ -299,7 +210,7 @@ fn layouts_main_vertical_gives_the_main_pane_its_width_next_to_the_sidebar() {
     if skip_without_json_layouts() {
         return;
     }
-    let server = ScopedServer::spawn();
+    let server = ScopedServer::spawn_seeded();
     let sidebar = create_sidebar(&server);
 
     let code = run_layouts(&["layouts", "main-vertical", &server.window]);
@@ -325,7 +236,7 @@ fn maintain_width_replays_proportions_after_a_window_resize() {
     if skip_without_json_layouts() {
         return;
     }
-    let server = ScopedServer::spawn();
+    let server = ScopedServer::spawn_seeded();
     let sidebar = create_sidebar(&server);
 
     // Snapshot the even arrangement (first maintain-width run records
@@ -334,11 +245,8 @@ fn maintain_width_replays_proportions_after_a_window_resize() {
     // (constant-size layout change).
     let code = run_toggle(&["maintain-width", &server.window]);
     assert_eq!(code, 0);
-    let status = Command::new("tmux")
-        .args(["resize-pane", "-t", &server.pane, "-y", "24"])
-        .status()
-        .expect("tmux resize-pane");
-    assert!(status.success());
+    let out = server.tmux(&["resize-pane", "-t", &server.pane, "-y", "24"]);
+    assert!(out.status.success(), "tmux resize-pane failed");
     let code = run_toggle(&["maintain-width", &server.window]);
     assert_eq!(code, 0);
     assert_eq!(server.pane_geometry(&server.pane), (31, 0, 129, 24));
@@ -347,11 +255,8 @@ fn maintain_width_replays_proportions_after_a_window_resize() {
     // switch into a stale-sized window. tmux's redistribution drifts
     // every pane (the sidebar grabs a share of the delta), so the
     // sidebar is no longer at its configured width.
-    let status = Command::new("tmux")
-        .args(["resize-window", "-t", &server.window, "-x", "253"])
-        .status()
-        .expect("tmux resize-window");
-    assert!(status.success());
+    let out = server.tmux(&["resize-window", "-t", &server.window, "-x", "253"]);
+    assert!(out.status.success(), "tmux resize-window failed");
     assert_ne!(
         server.pane_geometry(&sidebar).2,
         30,
@@ -399,18 +304,15 @@ fn maintain_width_adopts_constant_size_changes_and_never_fights_them() {
     if skip_without_json_layouts() {
         return;
     }
-    let server = ScopedServer::spawn();
+    let server = ScopedServer::spawn_seeded();
     let sidebar = create_sidebar(&server);
     let code = run_toggle(&["maintain-width", &server.window]);
     assert_eq!(code, 0);
 
     // A manual sidebar widening is a constant-size layout change: the
     // replay must adopt it as the new baseline, not revert it.
-    let status = Command::new("tmux")
-        .args(["resize-pane", "-t", &sidebar, "-x", "50"])
-        .status()
-        .expect("tmux resize-pane");
-    assert!(status.success());
+    let out = server.tmux(&["resize-pane", "-t", &sidebar, "-x", "50"]);
+    assert!(out.status.success(), "tmux resize-pane failed");
     let code = run_toggle(&["maintain-width", &server.window]);
     assert_eq!(code, 0);
     assert_eq!(
@@ -422,11 +324,8 @@ fn maintain_width_adopts_constant_size_changes_and_never_fights_them() {
     // A later window resize replays from the widened baseline: the
     // sidebar is pinned back to its configured width (that policy is
     // unchanged), and the base panes keep their proportions.
-    let status = Command::new("tmux")
-        .args(["resize-window", "-t", &server.window, "-x", "253"])
-        .status()
-        .expect("tmux resize-window");
-    assert!(status.success());
+    let out = server.tmux(&["resize-window", "-t", &server.window, "-x", "253"]);
+    assert!(out.status.success(), "tmux resize-window failed");
     let code = run_toggle(&["maintain-width", &server.window]);
     assert_eq!(code, 0);
     assert_eq!(server.pane_geometry(&sidebar), (0, 0, 30, 40));
@@ -444,7 +343,7 @@ fn maintain_width_self_heals_when_panes_change_then_replays() {
     if skip_without_json_layouts() {
         return;
     }
-    let server = ScopedServer::spawn();
+    let server = ScopedServer::spawn_seeded();
     let sidebar = create_sidebar(&server);
     let code = run_toggle(&["maintain-width", &server.window]);
     assert_eq!(code, 0);
@@ -452,25 +351,19 @@ fn maintain_width_self_heals_when_panes_change_then_replays() {
     // A new base pane after the snapshot: the recorded arrangement no
     // longer describes the window. A resize must NOT force the stale
     // three-pane tree onto four panes.
-    let status = Command::new("tmux")
-        .args([
-            "split-window",
-            "-v",
-            "-p",
-            "50",
-            "-t",
-            &server.pane,
-            "sleep",
-            "300",
-        ])
-        .status()
-        .expect("tmux split-window");
-    assert!(status.success());
-    let status = Command::new("tmux")
-        .args(["resize-window", "-t", &server.window, "-x", "253"])
-        .status()
-        .expect("tmux resize-window");
-    assert!(status.success());
+    let out = server.tmux(&[
+        "split-window",
+        "-v",
+        "-p",
+        "50",
+        "-t",
+        &server.pane,
+        "sleep",
+        "300",
+    ]);
+    assert!(out.status.success(), "tmux split-window failed");
+    let out = server.tmux(&["resize-window", "-t", &server.window, "-x", "253"]);
+    assert!(out.status.success(), "tmux resize-window failed");
     let code = run_toggle(&["maintain-width", &server.window]);
     assert_eq!(code, 0);
     assert_ne!(
@@ -482,11 +375,8 @@ fn maintain_width_self_heals_when_panes_change_then_replays() {
     // The skipped replay baselined the drifted four-pane layout; a
     // further resize now replays proportionally with the sidebar
     // pinned and all four panes tiled edge to edge.
-    let status = Command::new("tmux")
-        .args(["resize-window", "-t", &server.window, "-x", "200"])
-        .status()
-        .expect("tmux resize-window");
-    assert!(status.success());
+    let out = server.tmux(&["resize-window", "-t", &server.window, "-x", "200"]);
+    assert!(out.status.success(), "tmux resize-window failed");
     let code = run_toggle(&["maintain-width", &server.window]);
     assert_eq!(code, 0);
     assert_eq!(server.pane_geometry(&sidebar), (0, 0, 30, 40));
@@ -511,24 +401,18 @@ fn closing_the_sidebar_restores_the_recorded_base_builtin() {
     if skip_without_json_layouts() {
         return;
     }
-    let server = ScopedServer::spawn();
+    let server = ScopedServer::spawn_seeded();
     create_sidebar(&server);
     let code = run_layouts(&["layouts", "even-vertical", &server.window]);
     assert_eq!(code, 0);
 
-    let pane_path = Command::new("tmux")
-        .args([
-            "display-message",
-            "-p",
-            "-t",
-            &server.pane,
-            "#{pane_current_path}",
-        ])
-        .output()
-        .unwrap();
-    let pane_path = String::from_utf8_lossy(&pane_path.stdout)
-        .trim()
-        .to_string();
+    let pane_path = server.tmux_ok(&[
+        "display-message",
+        "-p",
+        "-t",
+        &server.pane,
+        "#{pane_current_path}",
+    ]);
     let code = run_toggle(&["toggle", &server.window, &pane_path, "200"]);
     assert_eq!(code, 0, "toggle close must exit 0");
     assert!(server.sidebar_pane().is_none(), "sidebar gone");
@@ -552,7 +436,7 @@ fn closing_the_sidebar_restores_the_recorded_base_builtin() {
 #[test]
 #[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
 fn layouts_without_a_sidebar_applies_the_plain_builtin() {
-    let server = ScopedServer::spawn();
+    let server = ScopedServer::spawn_seeded();
     let code = run_layouts(&["layouts", "even-horizontal", &server.window]);
     assert_eq!(code, 0);
 

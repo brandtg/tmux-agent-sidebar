@@ -1,6 +1,11 @@
 use tmux_agent_sidebar::cli::capture::ansi::parse_ansi;
 use tmux_agent_sidebar::cli::capture::tmux_probe::PaneGeom;
 
+#[path = "support/scoped_server.rs"]
+mod scoped_server;
+
+use scoped_server::ScopedServer;
+
 #[test]
 fn pane_geom_parses_tmux_format_line() {
     let line = "%1,0,0,80,40,1";
@@ -194,53 +199,19 @@ fn render_html_emits_pre_with_per_cell_spans() {
 #[test]
 #[ignore = "requires local tmux"]
 fn capture_frames_sequence_integration() {
-    use std::process::Command;
     use tmux_agent_sidebar::cli;
 
     // Run every `tmux` invocation on an isolated server so the test can't
     // touch the user's live tmux (it would otherwise steal focus and
     // create a `cap-seq` session on their daily driver).
-    let tmux_root = tempfile::tempdir().unwrap();
-    // SAFETY: this #[ignore]-d integration test runs single-threaded per
-    // `cargo test -- --ignored --test-threads=1` (see the comment on
-    // `cleanup` below); all `Command::new("tmux")` calls below inherit
-    // this env so they land on the throwaway server.
-    unsafe {
-        std::env::set_var("TMUX_TMPDIR", tmux_root.path());
-        std::env::remove_var("TMUX");
-        std::env::remove_var("TMUX_PANE");
-    }
+    let server = ScopedServer::spawn("cap-seq", 40, 10, None);
     // The `capture` CLI spawns tmux through the shared IPC-gated exec
     // path; this test is the sanctioned live-tmux caller (see
-    // `enable_tmux_ipc`), and the gate must open after TMUX_TMPDIR points
-    // at the throwaway server.
+    // `enable_tmux_ipc`), and the gate must open after the scoped
+    // server owns the process env.
     tmux_agent_sidebar::tmux::enable_tmux_ipc();
 
-    Command::new("tmux")
-        .args([
-            "-f",
-            "/dev/null",
-            "new-session",
-            "-d",
-            "-s",
-            "cap-seq",
-            "-x",
-            "40",
-            "-y",
-            "10",
-        ])
-        .status()
-        .expect("tmux new-session");
-    let _cleanup = scopeguard::guard((), |_| {
-        // `kill-server` (not just kill-session) so the isolated server
-        // exits cleanly when the temp dir drops.
-        let _ = Command::new("tmux").args(["kill-server"]).status();
-    });
-
-    Command::new("tmux")
-        .args(["send-keys", "-t", "cap-seq", "printf 'hi\\n'", "Enter"])
-        .status()
-        .ok();
+    server.tmux(&["send-keys", "-t", "cap-seq", "printf 'hi\\n'", "Enter"]);
     std::thread::sleep(std::time::Duration::from_millis(100));
 
     let tmp = tempfile::tempdir().unwrap();
@@ -273,50 +244,22 @@ fn capture_frames_sequence_integration() {
 #[test]
 #[ignore = "requires local tmux"]
 fn capture_single_frame_integration() {
-    use std::process::Command;
     use tmux_agent_sidebar::cli;
 
     // Same isolation as capture_frames_sequence_integration — don't
     // touch the user's live tmux server.
-    let tmux_root = tempfile::tempdir().unwrap();
-    unsafe {
-        std::env::set_var("TMUX_TMPDIR", tmux_root.path());
-        std::env::remove_var("TMUX");
-        std::env::remove_var("TMUX_PANE");
-    }
+    let server = ScopedServer::spawn("cap-it", 40, 10, None);
     // Open the IPC gate for the sanctioned live-tmux caller (see the
     // sibling test's comment).
     tmux_agent_sidebar::tmux::enable_tmux_ipc();
 
-    Command::new("tmux")
-        .args([
-            "-f",
-            "/dev/null",
-            "new-session",
-            "-d",
-            "-s",
-            "cap-it",
-            "-x",
-            "40",
-            "-y",
-            "10",
-        ])
-        .status()
-        .expect("tmux new-session");
-    let _cleanup = scopeguard::guard((), |_| {
-        let _ = Command::new("tmux").args(["kill-server"]).status();
-    });
-
-    Command::new("tmux")
-        .args([
-            "send-keys",
-            "-t",
-            "cap-it",
-            "printf '\\033[38;5;117mhi\\n'",
-            "Enter",
-        ])
-        .status()
-        .ok();
+    server.tmux(&[
+        "send-keys",
+        "-t",
+        "cap-it",
+        "printf '\\033[38;5;117mhi\\n'",
+        "Enter",
+    ]);
     std::thread::sleep(std::time::Duration::from_millis(200));
 
     let tmp = tempfile::tempdir().unwrap();

@@ -3041,8 +3041,45 @@ mod tests {
         }
         crate::tmux::enable_tmux_ipc();
 
+        Command::new("tmux")
+            .args([
+                "-f",
+                "/dev/null",
+                "new-session",
+                "-d",
+                "-s",
+                "zoom-life",
+                "-x",
+                "60",
+                "-y",
+                "20",
+            ])
+            .status()
+            .expect("tmux new-session");
+        // Capture the scoped server's socket and pin every later call —
+        // the kill included — to it with an explicit `-S`. `-S` overrides
+        // the ambient `TMUX` variable, so the teardown can never reach
+        // the user's live server even if the env mutations above raced
+        // (ambient-env scoping is what destroyed a live server on
+        // 2026-12-13).
+        let socket_out = Command::new("tmux")
+            .args(["display-message", "-p", "#{socket_path}"])
+            .output()
+            .expect("query #{socket_path}");
+        assert!(socket_out.status.success(), "socket_path query failed");
+        let socket = String::from_utf8_lossy(&socket_out.stdout)
+            .trim()
+            .to_string();
+        assert!(!socket.is_empty(), "empty socket_path");
+        assert!(
+            std::path::Path::new(&socket).starts_with(tmux_root.path()),
+            "scoped server socket {socket:?} escaped its tempdir {:?}",
+            tmux_root.path()
+        );
         let run = |args: &[&str]| {
-            let out = Command::new("tmux").args(args).output().unwrap();
+            let mut argv: Vec<&str> = vec!["-S", &socket];
+            argv.extend_from_slice(args);
+            let out = Command::new("tmux").args(&argv).output().unwrap();
             assert!(
                 out.status.success(),
                 "tmux {args:?} failed: {}",
@@ -3050,21 +3087,10 @@ mod tests {
             );
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
-
-        run(&[
-            "-f",
-            "/dev/null",
-            "new-session",
-            "-d",
-            "-s",
-            "zoom-life",
-            "-x",
-            "60",
-            "-y",
-            "20",
-        ]);
         let _cleanup = scopeguard::guard((), |_| {
-            let _ = Command::new("tmux").args(["kill-server"]).status();
+            let _ = Command::new("tmux")
+                .args(["-S", &socket, "kill-server"])
+                .status();
         });
         // 66% to the new pane: an asymmetric 20/40 split, so restoring the
         // exact layout is observable.

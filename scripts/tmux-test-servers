@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# List or clean up leaked scoped tmux test servers, by exact verified pid.
+#
+# Test fixtures own their servers' lifecycle, but a crashed test run (or a
+# parallel `cargo test` that raced the fixtures) leaks server processes.
+# Two leaks on record: ten `hookpipe` servers (2026-11), four `togglee2e`
+# plus a live-server kill (2026-12-13).
+#
+# Usage:
+#   scripts/tmux-test-servers            # list candidates (default)
+#   scripts/tmux-test-servers kill <pid> [pid ...]
+#
+# `kill` verifies each pid BEFORE killing: its cmdline must be a tmux
+# server and its TMUX_TMPDIR must live under a throwaway prefix
+# (/tmp/.tmp*, /tmp/tas.*, /tmp/opencode/). Anything else is refused —
+# this utility must never be able to reach the user's live server, which
+# runs on the default socket with no TMUX_TMPDIR at all.
+
+set -euo pipefail
+
+throwaway_prefixes=("/tmp/.tmp" "/tmp/tas." "/tmp/opencode/")
+
+is_throwaway_tmpdir() {
+    local tmpdir="$1"
+    for prefix in "${throwaway_prefixes[@]}"; do
+        if [[ "$tmpdir" == "$prefix"* ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Read a pid's TMUX_TMPDIR from /proc (empty when the pid is gone or
+# unrelated).
+pid_tmpdir() {
+    local pid="$1"
+    tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null \
+        | sed -n 's/^TMUX_TMPDIR=//p' \
+        | head -n 1
+}
+
+# A leaked scoped server: a tmux process whose TMUX_TMPDIR is a
+# throwaway dir. The live server has no TMUX_TMPDIR (default socket), so
+# it never matches. tmux names its processes "tmux: client" /
+# "tmux: server", so match on the colon-delimited comm prefix, not an
+# exact "tmux".
+scan() {
+    local pid comm tmpdir cmd
+    while read -r pid comm; do
+        [[ "${comm%%:*}" == "tmux" ]] || continue
+        tmpdir="$(pid_tmpdir "$pid")"
+        [[ -n "$tmpdir" ]] || continue
+        is_throwaway_tmpdir "$tmpdir" || continue
+        cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)"
+        printf '%s  %s  %s\n' "$pid" "$tmpdir" "${cmd:-tmux (server)}"
+    done < <(ps -eo pid=,comm= 2>/dev/null)
+}
+
+case "${1:-list}" in
+    list)
+        found=0
+        while IFS= read -r entry; do
+            [[ -n "$entry" ]] || continue
+            found=$((found + 1))
+            echo "$entry"
+        done < <(scan)
+        if ((found == 0)); then
+            echo "no leaked test tmux servers"
+        fi
+        ;;
+    kill)
+        shift
+        [[ $# -gt 0 ]] || { echo "usage: $0 kill <pid> [pid ...]" >&2; exit 2; }
+        for pid in "$@"; do
+            if ! [[ "$pid" =~ ^[0-9]+$ ]]; then
+                echo "refused: '$pid' is not a pid" >&2
+                exit 1
+            fi
+            if ! kill -0 "$pid" 2>/dev/null; then
+                echo "refused: pid $pid does not exist" >&2
+                exit 1
+            fi
+            if ! grep -qs '^tmux' "/proc/$pid/cmdline" 2>/dev/null \
+                || [[ "$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" != tmux* ]]; then
+                echo "refused: pid $pid is not a tmux process" >&2
+                exit 1
+            fi
+            tmpdir="$(pid_tmpdir "$pid")"
+            if [[ -z "$tmpdir" ]] || ! is_throwaway_tmpdir "$tmpdir"; then
+                echo "refused: pid $pid has no throwaway TMUX_TMPDIR ('$tmpdir') —" >&2
+                echo "it may be the user's live server; do not kill it here" >&2
+                exit 1
+            fi
+            echo "killing verified test server pid $pid (TMUX_TMPDIR=$tmpdir)"
+            kill "$pid"
+        done
+        ;;
+    *)
+        echo "usage: $0 [list] | kill <pid> [pid ...]" >&2
+        exit 2
+        ;;
+esac

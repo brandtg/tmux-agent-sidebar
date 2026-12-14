@@ -72,7 +72,6 @@ setup() {
     # TMUX_TMPDIR short. `/tmp/tas.` prefix is our cleanup guard sentinel.
     TMUX_DIR="$(mktemp -d /tmp/tas.XXXXXX)"
     export TMUX_TMPDIR="$TMUX_DIR"
-
     # Redirect the sidebar's XDG dirs into the throwaway directory so
     # seeded activity logs (XDG_RUNTIME_DIR) and TODO lists
     # (XDG_STATE_HOME) never touch the developer's real state. The tmux
@@ -104,11 +103,14 @@ setup() {
 }
 
 cleanup() {
-    # Only touch servers under our own TMUX_TMPDIR prefix, as a
-    # defence against running without setup (where TMUX_TMPDIR could
-    # still point at the user's default socket).
-    if [[ -n "${TMUX_TMPDIR:-}" && "${TMUX_TMPDIR:-}" == /tmp/tas.* ]]; then
-        tmux kill-server 2>/dev/null || true
+    # Kill via the socket captured in setup (`-S` overrides the ambient
+    # `TMUX` variable), and only when that socket provably lives under
+    # our own /tmp/tas.* throwaway dir. Both guards must pass: the
+    # sentinel proves we ran setup, the prefix check proves the socket
+    # is ours — a bare kill here is what destroyed a live server on
+    # 2026-12-13.
+    if [[ -n "${TMUX_SOCKET:-}" && "${TMUX_SOCKET:-}" == /tmp/tas.*/* ]]; then
+        tmux -S "$TMUX_SOCKET" kill-server 2>/dev/null || true
     fi
     rm -rf "${TMUX_DIR:-}"
     # Same sentinel as the kill-server above: only touch the activity dir
@@ -143,6 +145,16 @@ build_layout() {
     # Canvas 140×46 — width ≈ 1220 px, height ≈ 815 px. Fits a 1280×900
     # viewport with room for the mac-window shadow.
     tmux -f "$TMUX_CONF" new-session -d -s "$SESSION" -x 140 -y 46 -c "$run_dir"
+
+    # Capture the scoped server's socket and pin the destructive cleanup
+    # to it (`-S` overrides the ambient `TMUX` variable — the defence
+    # that matters if this script is ever run with TMUX set after all).
+    export TMUX_SOCKET
+    TMUX_SOCKET=$(tmux display-message -p '#{socket_path}')
+    if [[ -z "$TMUX_SOCKET" || "$TMUX_SOCKET" != "$TMUX_DIR"/* ]]; then
+        echo "FATAL: scoped server socket '$TMUX_SOCKET' escaped TMUX_DIR '$TMUX_DIR'" >&2
+        return 1
+    fi
 
     # Reset persisted state so every run renders predictably.
     tmux set-option -g @sidebar_filter all
@@ -492,3 +504,4 @@ capture_single() {
             ${crop_args[@]+"${crop_args[@]}"}
     fi
 }
+
