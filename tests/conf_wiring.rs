@@ -82,6 +82,44 @@ fn maintain_width_is_registered_for_client_and_layout_events() {
 }
 
 #[test]
+fn auto_close_is_registered_for_pane_exit_and_kill_pane() {
+    // One subcommand, two hook events: pane-exited covers program exits
+    // (agent finished, `exit` in a shell); after-kill-pane covers
+    // `kill-pane` (prefix-x), which removes the pane without going
+    // through the destroy path and fires no pane hook. The
+    // after-kill-pane registration is what keeps prefix-x from trapping
+    // focus in the sidebar — and from stranding a sidebar-only window.
+    for hook in ["pane-exited", "after-kill-pane"] {
+        let needle = format!(
+            "set-hook -ga {hook} 'run-shell \"\\\"#{{@agent_sidebar_bin}}\\\" auto-close \\\"#{{window_id}}\\\"\"'"
+        );
+        let lines = conf_lines_containing(&needle);
+        assert_eq!(
+            lines.len(),
+            1,
+            "expected exactly one {hook} registration for auto-close, found {}: {lines:?}",
+            lines.len()
+        );
+    }
+}
+
+#[test]
+fn auto_close_registrations_have_matching_dedup_lines() {
+    // The dedup block removes exactly our entries before re-registering;
+    // a missing line means duplicate hooks accumulate on every reload.
+    for hook in ["pane-exited", "after-kill-pane"] {
+        let needle = format!(
+            "show-hooks -g {hook} | awk \"/@agent_sidebar_bin/ && /auto-close/ {{ print \\$1 }}\""
+        );
+        assert_eq!(
+            conf_lines_containing(&needle).len(),
+            1,
+            "expected exactly one {hook} dedup line for auto-close"
+        );
+    }
+}
+
+#[test]
 fn maintain_width_registrations_have_matching_dedup_lines() {
     // The dedup block removes exactly our entries before re-registering;
     // a missing line means duplicate hooks accumulate on every reload.

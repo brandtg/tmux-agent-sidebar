@@ -1517,36 +1517,19 @@ fn open_popup(window_id: &str, start_directory: &str) -> i32 {
     if opened { 0 } else { 1 }
 }
 
-/// Parse the close-path `list-panes` output (`#{pane_id}|#{PANE_ROLE}`,
-/// see [`pane_id_role_format`]) into the role-tagged sidebar pane ids and
-/// the number of non-sidebar records. A record without the `|`
-/// separator is malformed (truncated output) and counts as non-sidebar —
-/// the kill guard must never act on a listing it cannot fully parse.
-fn parse_pane_role_records(output: &str) -> (Vec<&str>, usize) {
-    let mut sidebar = Vec::new();
-    let mut non_sidebar = 0;
-    for line in output.lines() {
-        match line.split_once('|') {
-            Some((pane_id, "sidebar")) => sidebar.push(pane_id),
-            _ => non_sidebar += 1,
-        }
-    }
-    (sidebar, non_sidebar)
-}
-
 /// Decide whether `cmd_auto_close` should kill the window's sidebar panes,
-/// given the raw outputs of the tmux queries it performs. Extracted as a
-/// pure function so the guard logic is directly unit-testable without a
-/// running tmux server.
+/// given the parsed pane listing and the raw session queries it performs.
+/// Extracted as a pure function so the guard logic is directly
+/// unit-testable without a running tmux server.
 ///
-/// - `list_panes_output`: `Some(stdout)` from `list-panes -F <pane id|role format>`,
-///   or `None` if the tmux call failed.
+/// - `records`: the parsed `list-panes` output, or `None` if the tmux
+///   call failed.
 /// - `session_windows`: parsed value of `#{session_windows}`, or `None`
 ///   if the tmux call failed or the value was unparseable.
 /// - `session_attached`: parsed value of `#{session_attached}`, or `None`
 ///   if the tmux call failed or the value was unparseable.
 fn should_kill_window(
-    list_panes_output: Option<&str>,
+    records: Option<&[PaneExitRecord<'_>]>,
     session_windows: Option<u32>,
     session_attached: Option<u32>,
 ) -> bool {
@@ -1554,11 +1537,14 @@ fn should_kill_window(
     // already or tmux is too busy to answer. Do NOT treat "no output"
     // as "no non-sidebar panes" — that would let us kill a live window
     // whose query happened to race with another tmux command.
-    let Some(output) = list_panes_output else {
+    let Some(records) = records else {
         return false;
     };
-    let (sidebar_panes, non_sidebar) = parse_pane_role_records(output);
-    if sidebar_panes.is_empty() || non_sidebar != 0 {
+    if records.is_empty() {
+        return false;
+    }
+    let mut sidebar_panes = records.iter().filter(|record| record.is_sidebar);
+    if sidebar_panes.next().is_none() || records.iter().any(|record| !record.is_sidebar) {
         return false;
     }
 
@@ -1586,9 +1572,24 @@ pub(crate) fn cmd_auto_close(args: &[String]) -> i32 {
         None => return 0,
     };
 
-    let pane_id_role_format = pane_id_role_format();
+    let pane_exit_format = pane_exit_format();
     let list_panes_output =
-        tmux::run_tmux(&["list-panes", "-t", window_id, "-F", &pane_id_role_format]);
+        tmux::run_tmux(&["list-panes", "-t", window_id, "-F", &pane_exit_format]);
+    let records = list_panes_output.as_deref().map(parse_pane_exit_records);
+
+    // Focus restore first: when a pane leaves, tmux's own next-active
+    // pick can land on the sidebar (it participates in the last-panes
+    // stack and list-order adjacency like any pane), trapping keyboard
+    // focus in the monitor. If an agent pane remains, hand focus back to
+    // the visually-first one — what tmux would have done with the
+    // sidebar out of the rotation. Runs before the kill branch; when
+    // only sidebar panes remain there is no agent pane to select and
+    // this is a no-op.
+    if let Some(records) = records.as_deref() {
+        if let Some(target) = focus_restore_target(records) {
+            let _ = tmux::run_tmux(&["select-pane", "-t", target]);
+        }
+    }
 
     let session_windows = tmux::run_tmux(&[
         "display-message",
@@ -1608,11 +1609,7 @@ pub(crate) fn cmd_auto_close(args: &[String]) -> i32 {
     ])
     .and_then(|s| s.trim().parse().ok());
 
-    if should_kill_window(
-        list_panes_output.as_deref(),
-        session_windows,
-        session_attached,
-    ) {
+    if should_kill_window(records.as_deref(), session_windows, session_attached) {
         // Kill each role-tagged sidebar pane individually instead of
         // `kill-window` (audit 2026-11-26 M-cli-4): the listing proved
         // only sidebar panes remained, but a pane created between the
@@ -1621,9 +1618,11 @@ pub(crate) fn cmd_auto_close(args: &[String]) -> i32 {
         // when the last sidebar pane goes, tmux destroys the window —
         // and the session with its last window — exactly as
         // `kill-window` would.
-        if let Some(output) = list_panes_output.as_deref() {
-            for pane_id in parse_pane_role_records(output).0 {
-                let _ = tmux::run_tmux(&["kill-pane", "-t", pane_id]);
+        if let Some(records) = records.as_deref() {
+            for record in records {
+                if record.is_sidebar {
+                    let _ = tmux::run_tmux(&["kill-pane", "-t", record.pane_id]);
+                }
             }
         }
     }
@@ -1631,8 +1630,103 @@ pub(crate) fn cmd_auto_close(args: &[String]) -> i32 {
     0
 }
 
+/// `list-panes` format for the pane-exited / after-kill-pane path: pane
+/// id, role, layout index, active flag. None of them contains `|`
+/// (pane ids are `%N`, role values are sanitized, index/active are
+/// numeric), so `splitn(4, '|')` is exact.
+fn pane_exit_format() -> String {
+    format!(
+        "#{{pane_id}}|#{{{}}}|#{{pane_index}}|#{{pane_active}}",
+        tmux::PANE_ROLE
+    )
+}
+
+/// Close-path `list-panes` format: pane id and role, for the sweeps that
+/// only need to tell sidebar panes from the rest.
 fn pane_id_role_format() -> String {
     format!("#{{pane_id}}|#{{{}}}", tmux::PANE_ROLE)
+}
+
+/// One pane record from [`pane_exit_format`] output.
+#[derive(Debug, PartialEq, Eq)]
+struct PaneExitRecord<'a> {
+    pane_id: &'a str,
+    is_sidebar: bool,
+    /// `#{pane_index}` — the pane's position in the window's layout
+    /// order. `None` when unparseable; such a record is never a focus
+    /// restore candidate.
+    index: Option<u32>,
+    is_active: bool,
+}
+
+/// Parse [`pane_exit_format`] output. A line that cannot be split into
+/// its four fields is treated as a non-sidebar pane with no index and no
+/// active flag: the kill guard must never act on a listing it cannot
+/// fully parse (an unparseable pane counts as a real pane to preserve),
+/// and an unparseable listing disables the focus restore (the active
+/// flag may be wrong).
+fn parse_pane_exit_records(output: &str) -> Vec<PaneExitRecord<'_>> {
+    output
+        .lines()
+        .map(|line| {
+            let mut fields = line.splitn(4, '|');
+            let pane_id = fields.next().unwrap_or("");
+            let role = fields.next().unwrap_or("");
+            let index = fields.next().and_then(|s| s.trim().parse().ok());
+            let is_active = fields.next() == Some("1");
+            let complete = !pane_id.is_empty() && line.matches('|').count() == 3;
+            PaneExitRecord {
+                pane_id,
+                is_sidebar: complete && role == "sidebar",
+                index: if complete { index } else { None },
+                is_active: complete && is_active,
+            }
+        })
+        .collect()
+}
+
+/// Decide which pane should receive focus after a pane left the window,
+/// or `None` to leave focus alone. Extracted as a pure function so the
+/// rule is directly unit-testable without a running tmux server.
+///
+/// tmux's own next-active pick after a pane dies (window.c
+/// `window_lost_pane`) walks the recently-active stack and then
+/// list-order adjacency — the sidebar competes in both, and because
+/// `split-window -b` momentarily selects it at creation it sits in the
+/// stack permanently. When that pick lands on the sidebar, keyboard
+/// focus is trapped in the monitor while agent panes remain. The restore
+/// hands focus to the visually-first agent pane (lowest
+/// `#{pane_index}`): the pane beside the sidebar in the common
+/// sidebar-plus-splits layout, and tmux's own "remaining pane" behavior
+/// everywhere else.
+///
+/// Returns `None` when there is nothing to correct: no sidebar pane, no
+/// agent pane, or an agent pane already active (the user's focus is
+/// where it belongs — never steal it).
+fn focus_restore_target<'a>(records: &[PaneExitRecord<'a>]) -> Option<&'a str> {
+    // No agent pane: either the window is sidebar-only (auto-close owns
+    // it) or the listing is empty — nothing to focus.
+    if !records.iter().any(|record| !record.is_sidebar) {
+        return None;
+    }
+    // No sidebar pane in the listing: not our window (or the sidebar
+    // itself just left) — the active pane, whatever it is, is not
+    // something we placed.
+    if !records.iter().any(|record| record.is_sidebar) {
+        return None;
+    }
+    // An agent pane already holds focus: tmux's pick was fine.
+    if records
+        .iter()
+        .any(|record| !record.is_sidebar && record.is_active)
+    {
+        return None;
+    }
+    records
+        .iter()
+        .filter(|record| !record.is_sidebar && record.index.is_some())
+        .min_by_key(|record| record.index)
+        .map(|record| record.pane_id)
 }
 
 /// Close-path `list-panes` format: pane id, window id, role. None of
@@ -2386,23 +2480,37 @@ mod tests {
         assert!(!create_only_skips(&AutoCreateDecision::Default, true));
     }
 
-    // ─── should_kill_window / parse_pane_role_records ─────────────────
+    // ─── should_kill_window / parse_pane_exit_records / focus_restore_target ──
 
     #[test]
-    fn parse_pane_role_records_extracts_sidebar_ids_and_counts_others() {
-        let output = "%1|sidebar\n%2|pane\n%3|sidebar\n%4|";
-        let (sidebar, non_sidebar) = parse_pane_role_records(output);
-        assert_eq!(sidebar, vec!["%1", "%3"]);
-        assert_eq!(non_sidebar, 2);
+    fn parse_pane_exit_records_extracts_fields() {
+        let records = parse_pane_exit_records("%1|sidebar|0|1\n%2|pane|1|0\n%3||2|0");
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].pane_id, "%1");
+        assert!(records[0].is_sidebar);
+        assert_eq!(records[0].index, Some(0));
+        assert!(records[0].is_active);
+        assert_eq!(records[1].pane_id, "%2");
+        assert!(!records[1].is_sidebar);
+        assert_eq!(records[1].index, Some(1));
+        assert!(!records[1].is_active);
+        // `@pane_role` unset renders as an empty role: a regular pane.
+        assert_eq!(records[2].pane_id, "%3");
+        assert!(!records[2].is_sidebar);
+        assert_eq!(records[2].index, Some(2));
     }
 
     #[test]
-    fn parse_pane_role_records_treats_separatorless_lines_as_non_sidebar() {
-        // A truncated record (no `|`) must count as non-sidebar: the kill
-        // guard never acts on a listing it cannot fully parse.
-        let (sidebar, non_sidebar) = parse_pane_role_records("sidebar");
-        assert!(sidebar.is_empty());
-        assert_eq!(non_sidebar, 1);
+    fn parse_pane_exit_records_treats_truncated_lines_as_preserved_non_sidebar() {
+        // A truncated record (fewer than four fields) must count as
+        // non-sidebar — the kill guard never acts on a listing it cannot
+        // fully parse — and must carry no index or active flag so it can
+        // neither receive nor claim focus.
+        let records = parse_pane_exit_records("%1|sidebar|0|1\nsidebar");
+        assert!(records[0].is_sidebar);
+        assert!(!records[1].is_sidebar);
+        assert_eq!(records[1].index, None);
+        assert!(!records[1].is_active);
     }
 
     #[test]
@@ -2411,9 +2519,10 @@ mod tests {
         // other windows to fall back on. Attached-client count is
         // irrelevant because killing this window does not end the
         // session.
-        assert!(should_kill_window(Some("%1|sidebar"), Some(2), None));
-        assert!(should_kill_window(Some("%1|sidebar"), Some(2), Some(0)));
-        assert!(should_kill_window(Some("%1|sidebar"), Some(2), Some(5)));
+        let only_sidebar = parse_pane_exit_records("%1|sidebar|0|1");
+        assert!(should_kill_window(Some(&only_sidebar), Some(2), None));
+        assert!(should_kill_window(Some(&only_sidebar), Some(2), Some(0)));
+        assert!(should_kill_window(Some(&only_sidebar), Some(2), Some(5)));
     }
 
     #[test]
@@ -2421,19 +2530,19 @@ mod tests {
         // Another pane with `@pane_role` explicitly set to something
         // non-sidebar (e.g. a spawn-marked pane) keeps the window alive.
         assert!(!should_kill_window(
-            Some("%1|sidebar\n%2|pane"),
+            Some(&parse_pane_exit_records("%1|sidebar|0|1\n%2|pane|1|0")),
             Some(5),
             Some(1)
         ));
         // `@pane_role` unset renders as an empty role — that pane is a
         // regular user pane, not a sidebar, so the window must stay.
         assert!(!should_kill_window(
-            Some("%1|sidebar\n%2|"),
+            Some(&parse_pane_exit_records("%1|sidebar|0|1\n%2||1|0")),
             Some(5),
             Some(1)
         ));
         assert!(!should_kill_window(
-            Some("%1|\n%2|sidebar"),
+            Some(&parse_pane_exit_records("%1||0|0\n%2|sidebar|1|0")),
             Some(5),
             Some(1)
         ));
@@ -2450,8 +2559,16 @@ mod tests {
     fn should_kill_window_skips_when_list_panes_empty() {
         // Whitespace-only output (e.g. window already gone) must not
         // trigger a kill either.
-        assert!(!should_kill_window(Some(""), Some(5), Some(1)));
-        assert!(!should_kill_window(Some("   \n"), Some(5), Some(1)));
+        assert!(!should_kill_window(
+            Some(&parse_pane_exit_records("")),
+            Some(5),
+            Some(1)
+        ));
+        assert!(!should_kill_window(
+            Some(&parse_pane_exit_records("   \n")),
+            Some(5),
+            Some(1)
+        ));
     }
 
     #[test]
@@ -2460,14 +2577,22 @@ mod tests {
         // the session only detaches the same client that just kept the
         // session alive, which matches tmux's standard `exit` behaviour
         // on the last pane — the user expects the sidebar to go with it.
-        assert!(should_kill_window(Some("%1|sidebar"), Some(1), Some(1)));
+        assert!(should_kill_window(
+            Some(&parse_pane_exit_records("%1|sidebar|0|1")),
+            Some(1),
+            Some(1)
+        ));
     }
 
     #[test]
     fn should_kill_window_kills_last_window_when_detached() {
         // No clients attached: killing the session harms no one, and
         // a stranded sidebar in a detached session is pointless anyway.
-        assert!(should_kill_window(Some("%1|sidebar"), Some(1), Some(0)));
+        assert!(should_kill_window(
+            Some(&parse_pane_exit_records("%1|sidebar|0|1")),
+            Some(1),
+            Some(0)
+        ));
     }
 
     #[test]
@@ -2477,8 +2602,16 @@ mod tests {
         // tabs sharing a single `main` session, that manifested as every
         // tab dying at once. Keep the sidebar stranded rather than nuke
         // the session.
-        assert!(!should_kill_window(Some("%1|sidebar"), Some(1), Some(2)));
-        assert!(!should_kill_window(Some("%1|sidebar"), Some(1), Some(7)));
+        assert!(!should_kill_window(
+            Some(&parse_pane_exit_records("%1|sidebar|0|1")),
+            Some(1),
+            Some(2)
+        ));
+        assert!(!should_kill_window(
+            Some(&parse_pane_exit_records("%1|sidebar|0|1")),
+            Some(1),
+            Some(7)
+        ));
     }
 
     #[test]
@@ -2486,7 +2619,11 @@ mod tests {
         // Without knowing how many clients are attached we cannot prove
         // the kill is safe. Better a lingering sidebar pane than a
         // mass-disconnect.
-        assert!(!should_kill_window(Some("%1|sidebar"), Some(1), None));
+        assert!(!should_kill_window(
+            Some(&parse_pane_exit_records("%1|sidebar|0|1")),
+            Some(1),
+            None
+        ));
     }
 
     #[test]
@@ -2494,7 +2631,64 @@ mod tests {
         // If we cannot prove the session has other windows, err on the
         // side of preservation. Better to leave a lingering sidebar
         // pane than to destroy a live workspace.
-        assert!(!should_kill_window(Some("%1|sidebar"), None, Some(1)));
-        assert!(!should_kill_window(Some("%1|sidebar"), Some(0), Some(1)));
+        assert!(!should_kill_window(
+            Some(&parse_pane_exit_records("%1|sidebar|0|1")),
+            None,
+            Some(1)
+        ));
+        assert!(!should_kill_window(
+            Some(&parse_pane_exit_records("%1|sidebar|0|1")),
+            Some(0),
+            Some(1)
+        ));
+    }
+
+    // ─── focus_restore_target ──────────────────────────────────────────
+
+    #[test]
+    fn focus_restore_picks_the_lowest_index_agent_pane() {
+        // Sidebar holds focus after a pane left: hand it to the
+        // visually-first agent pane.
+        let records = parse_pane_exit_records("%1|sidebar|0|1\n%2|pane|1|0\n%3|pane|2|0");
+        assert_eq!(focus_restore_target(&records), Some("%2"));
+    }
+
+    #[test]
+    fn focus_restore_skips_unparseable_index_records() {
+        // A truncated record has no index; the lowest *known* index
+        // among the parseable agent panes wins.
+        let records = parse_pane_exit_records("%1|sidebar|0|1\ntruncated\n%3|pane|2|0");
+        assert_eq!(focus_restore_target(&records), Some("%3"));
+        // Only unparseable records: nothing trustworthy to focus.
+        let records = parse_pane_exit_records("%1|sidebar|0|1\ntruncated");
+        assert_eq!(focus_restore_target(&records), None);
+    }
+
+    #[test]
+    fn focus_restore_is_a_noop_when_an_agent_pane_is_active() {
+        // tmux's own pick landed on a real pane: never steal focus.
+        let records = parse_pane_exit_records("%1|sidebar|0|0\n%2|pane|1|1\n%3|pane|2|0");
+        assert_eq!(focus_restore_target(&records), None);
+    }
+
+    #[test]
+    fn focus_restore_is_a_noop_without_a_sidebar() {
+        // Not our window (or the sidebar itself just left): the active
+        // pane is not something we placed.
+        let records = parse_pane_exit_records("%1|pane|0|1\n%2|pane|1|0");
+        assert_eq!(focus_restore_target(&records), None);
+    }
+
+    #[test]
+    fn focus_restore_is_a_noop_without_agent_panes() {
+        // Sidebar-only window: auto-close owns the teardown, and there
+        // is nothing left to focus.
+        let records = parse_pane_exit_records("%1|sidebar|0|1");
+        assert_eq!(focus_restore_target(&records), None);
+    }
+
+    #[test]
+    fn focus_restore_is_a_noop_on_an_empty_listing() {
+        assert_eq!(focus_restore_target(&parse_pane_exit_records("")), None);
     }
 }
