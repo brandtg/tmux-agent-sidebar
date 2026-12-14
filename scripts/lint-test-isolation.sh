@@ -29,16 +29,25 @@ check() {
     local code="$line"
     code="${code%%#*}"
     code="${code%%//*}"
-    if [[ "$code" =~ kill-(server|session|window|pane) ]]; then
-        # Socket-scoped invocations pass; so do calls routed through the
-        # shared fixture's socket-explicit helper.
-        if [[ "$code" != *" -S "* && "$code" != *" -L "* \
-            && "$code" != *'"-S"'* && "$code" != *'"-L"'* \
-            && "$code" != *"\"-S\""* && "$code" != *"\"-L\""* \
-            && "$code" != *".tmux("* ]]; then
-            echo "NAKED TMUX KILL in $file:" >&2
-            echo "    $line" >&2
-            violations=$((violations + 1))
+    # Match kill-* as a command word: not preceded by a hyphen or letter,
+    # so compound identifiers (the `after-kill-pane` hook name,
+    # `auto-close`'s docs) never match.
+    if [[ "$code" =~ (^|[^-a-zA-Z])kill-(server|session|window|pane) ]]; then
+        # Only flag command-shaped lines, not prose: `tmux kill-*`
+        # adjacency in shell, or a Rust argv array literal
+        # (`.args(["kill-server"])` spans lines away from its
+        # `Command::new("tmux")`).
+        if [[ "$code" == *'tmux kill'* || "$code" == *'["kill'* || "$code" == *'[&"kill'* ]]; then
+            # Socket-scoped invocations pass; so do calls routed through
+            # the shared fixture's socket-explicit helper.
+            if [[ "$code" != *" -S "* && "$code" != *" -L "* \
+                && "$code" != *'"-S"'* && "$code" != *'"-L"'* \
+                && "$code" != *"\"-S\""* && "$code" != *"\"-L\""* \
+                && "$code" != *".tmux("* ]]; then
+                echo "NAKED TMUX KILL in $file:" >&2
+                echo "    $line" >&2
+                violations=$((violations + 1))
+            fi
         fi
     fi
 }

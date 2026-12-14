@@ -69,6 +69,10 @@ impl ScopedServer {
         self.tmux_ok(&["display-message", "-p", "-t", &self.window, "#{pane_id}"])
     }
 
+    fn pane_pid(&self, pane: &str) -> String {
+        self.tmux_ok(&["display-message", "-p", "-t", pane, "#{pane_pid}"])
+    }
+
     fn window_option(&self, option: &str) -> String {
         self.tmux_ok(&[
             "display-message",
@@ -105,6 +109,142 @@ fn run_toggle(args: &[&str]) -> i32 {
         .status()
         .expect("run binary");
     status.code().unwrap_or(-1)
+}
+
+/// The user-reported flow: sidebar + two agent panes, one agent pane
+/// closes, and tmux's own next-active pick (`window_lost_pane`) lands on
+/// the sidebar — the sidebar is in the recently-active stack from the
+/// moment the toggle split momentarily selected it. `auto-close` (the
+/// pane-exited hook's subcommand) must hand focus to the remaining agent
+/// pane, restoring the "tmux without the sidebar" behavior.
+///
+/// The stack setup matters: select the sidebar, then the agent pane, so
+/// the sidebar is the dying pane's previous-active — the state where
+/// tmux picks the sidebar. This is the M-a-peek-at-sidebar-then-back
+/// flow, not a contrived ordering.
+#[test]
+#[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
+fn auto_close_restores_focus_when_tmux_picks_the_sidebar_after_a_death() {
+    let server = ScopedServer::spawn_seeded();
+    let pane_path = server.pane_path();
+
+    let code = run_toggle(&["toggle", &server.window, &pane_path, "200"]);
+    assert_eq!(code, 0, "toggle create must exit 0");
+    let sidebar = server.sidebar_pane().expect("sidebar created");
+
+    // Second agent pane; split-window selects it.
+    let out = server.tmux(&["split-window", "-h", "-t", &server.pane]);
+    assert!(out.status.success(), "seeding the second agent pane failed");
+    let second = server.active_pane();
+    assert_ne!(second, server.pane);
+    assert_ne!(second, sidebar);
+
+    // Make the sidebar the dying pane's previous-active, then work in
+    // the first agent pane.
+    for pane in [&sidebar, &server.pane] {
+        let out = server.tmux(&["select-pane", "-t", pane]);
+        assert!(out.status.success(), "select-pane {pane} failed");
+    }
+    assert_eq!(server.active_pane(), server.pane);
+
+    // Process exit (the pane-exited path): kill the agent's pid. A bare
+    // pid kill (not a tmux command) — it signals the pane's child shell,
+    // never the server.
+    let pid = server.pane_pid(&server.pane);
+    let status = Command::new("kill")
+        .args(["-9", &pid])
+        .status()
+        .expect("kill agent pid");
+    assert!(status.success(), "killing the agent pid failed");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    // Pre-condition: tmux picked the sidebar (the reported bug). If a
+    // future tmux stops doing this, the restore is dead code and this
+    // test should be retired with it.
+    assert_eq!(
+        server.active_pane(),
+        sidebar,
+        "expected tmux to pick the sidebar after the pane died"
+    );
+
+    let code = run_toggle(&["auto-close", &server.window]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        server.active_pane(),
+        second,
+        "focus must land on the remaining agent pane, not the sidebar"
+    );
+    assert_eq!(server.sidebar_pane().as_deref(), Some(sidebar.as_str()));
+}
+
+/// The kill-pane path: `kill-pane` removes the pane without firing any
+/// pane hook (cmd-kill-pane calls window_remove_pane directly), so in
+/// production the after-kill-pane hook invokes `auto-close`. Same
+/// expected outcome as the process-exit path. The kill goes through the
+/// fixture's socket-explicit helper, so it can only reach the scoped
+/// server.
+#[test]
+#[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
+fn auto_close_restores_focus_after_kill_pane_deaths() {
+    let server = ScopedServer::spawn_seeded();
+    let pane_path = server.pane_path();
+
+    let code = run_toggle(&["toggle", &server.window, &pane_path, "200"]);
+    assert_eq!(code, 0, "toggle create must exit 0");
+    let sidebar = server.sidebar_pane().expect("sidebar created");
+
+    let out = server.tmux(&["split-window", "-h", "-t", &server.pane]);
+    assert!(out.status.success(), "seeding the second agent pane failed");
+    let second = server.active_pane();
+
+    for pane in [&sidebar, &server.pane] {
+        let out = server.tmux(&["select-pane", "-t", pane]);
+        assert!(out.status.success(), "select-pane {pane} failed");
+    }
+
+    let out = server.tmux(&["kill-pane", "-t", &server.pane]);
+    assert!(out.status.success(), "kill-pane failed");
+    assert_eq!(
+        server.active_pane(),
+        sidebar,
+        "expected tmux to pick the sidebar after the kill-pane"
+    );
+
+    let code = run_toggle(&["auto-close", &server.window]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        server.active_pane(),
+        second,
+        "focus must land on the remaining agent pane after kill-pane"
+    );
+}
+
+/// Focus is never stolen: when an agent pane already holds focus, the
+/// restore must leave it alone.
+#[test]
+#[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
+fn auto_close_leaves_focus_alone_when_an_agent_pane_is_active() {
+    let server = ScopedServer::spawn_seeded();
+    let pane_path = server.pane_path();
+
+    let code = run_toggle(&["toggle", &server.window, &pane_path, "200"]);
+    assert_eq!(code, 0, "toggle create must exit 0");
+
+    let out = server.tmux(&["split-window", "-h", "-t", &server.pane]);
+    assert!(out.status.success(), "seeding the second agent pane failed");
+    let second = server.active_pane();
+
+    // Kill the NON-active first agent pane; focus stays on the second.
+    let out = server.tmux(&["kill-pane", "-t", &server.pane]);
+    assert!(out.status.success(), "kill-pane failed");
+
+    let code = run_toggle(&["auto-close", &server.window]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        server.active_pane(),
+        second,
+        "an active agent pane must keep focus"
+    );
 }
 
 #[test]
