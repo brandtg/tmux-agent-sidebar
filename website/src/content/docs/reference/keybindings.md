@@ -83,45 +83,48 @@ and `✕` closes the popup — both clickable.
 
 ## Quick switcher
 
-A fuzzy finder over live agent panes — plus the sidebar's process windows while
-show-windows mode (`w`) is on — opened from anywhere: set
+A fuzzy finder over live agent panes, opened from anywhere: set
 `@sidebar_switch_key` in `tmux.conf` (before loading the plugin), e.g.
 `set -g @sidebar_switch_key s` gives `prefix + s`. The underlying command is
 bindable by hand too:
 `tmux-agent-sidebar switch --popup --popup-client "#{client_name}"` — or run
-`tmux-agent-sidebar switch` full-screen from a shell. Each entry renders as
-exactly one line: the status icon and content on the left — an agent row's
-agent, repo/worktree, and last prompt (with the session title standing in
-when no prompt was captured); a window row's program and args — and
-the tmux session name right-aligned in the structural gray the sidebar's
-window headers wear. The window level is deliberately absent: once the jump
-lands you see the agent in place, and a window index is a tmux-internal
-position, not an identity. The content truncates with an ellipsis when the
-row runs out of room. Status icons flash the same done/waiting attention colors as the
-sidebar rows — the frame redraws every 200ms so a finished turn reads as
-flashing, not static. The pane list itself still refreshes once a second
-while open. Typing narrows the list: every whitespace-separated word you
-type must appear contiguously (case-insensitive) in a row's visible fields —
-agent, repo/worktree, the tmux session and window names, and the displayed
-prompt (or title) — so a query only keeps rows it visibly matches; the
-survivors rank by a word-boundary/streak scorer. A left click on an entry
-jumps straight to its pane (the sidebar's one-click agent-row convention),
-and the wheel steps the selection.
+`tmux-agent-sidebar switch` full-screen from a shell. The list holds agent
+panes only — it is an alt-tab between agents, so the sidebar's process
+windows do not join it. Each entry wraps across as many lines as its content
+needs: the status icon and the agent identity (agent, repo/worktree, and
+last prompt — with the session title standing in when no prompt was
+captured) on the left, and the tmux session name right-aligned at the top
+of the block in the muted gray the sidebar's window headers wear. The window
+level is deliberately absent: once the jump lands you see the agent in
+place, and a window index is a tmux-internal position, not an identity. A
+long prompt reads in full instead of being cut to one line; wrapped
+continuation lines indent under the content. Status icons flash the same
+done/waiting attention colors as the sidebar rows — the frame redraws every
+200ms so a finished turn reads as flashing, not static. The pane list itself
+still refreshes once a second while open. Typing narrows the list: every
+whitespace-separated word you type must appear contiguously (case-insensitively)
+in a row's visible fields — agent, repo/worktree, the tmux session name, and
+the displayed prompt (or title) — so a query only keeps rows it visibly
+matches; the survivors rank by a word-boundary/streak scorer. A left click on
+an entry jumps straight to its pane (the sidebar's one-click agent-row
+convention), and the wheel steps the selection.
 
-The list is ordered by jump recency, and with an empty query the selection
-starts on the first pane that is not the one you are on — so
-`<key> <enter> <key> <enter>` bounces between the two agents you are
-working in, alt-tab style. Jump history persists across opens in the
-`@sidebar_switch_mru` option (recent first, 32 entries); typed queries
-rank by relevance instead, and clearing the query restores the recency
-default.
+The list leads with the agents that need attention — a finished turn or a
+waiting prompt — regardless of recency; when none do, it orders by jump
+recency. With an empty query the selection starts on the first entry that is
+not the pane you are on, so an attention-needing agent is the next jump when
+one exists, and otherwise `<key> <enter> <key> <enter>` bounces between the
+two agents you are working in, alt-tab style. Jump history persists across
+opens in the `@sidebar_switch_mru` option (recent first, 32 entries); typed
+queries rank by relevance instead (attention entries lead only among equal
+matches), and clearing the query restores the attention-first default.
 
 The popup size is configurable with `@sidebar_switch_width` /
-`@sidebar_switch_height` (tmux popup size strings, default `80%` / `60%`).
+`@sidebar_switch_height` (tmux popup size strings, default `50%` / `50%`).
 
 | Key                 | Action                                             |
 | ------------------- | -------------------------------------------------- |
-| type                | Filter the list (case-insensitive substring over agent, repo/worktree, tmux session/window, and the displayed prompt or title) |
+| type                | Filter the list (case-insensitive substring over agent, repo/worktree, tmux session, and the displayed prompt or title) |
 | `↑` / `↓` / `Tab` / `Shift+Tab` / `Ctrl-n` / `Ctrl-p` / `Ctrl-j` / `Ctrl-k` | Move the selection |
 | `←` / `→` / `Home` / `End` | Move the cursor within the query           |
 | `Enter`             | Close the popup and jump to the selected pane      |
