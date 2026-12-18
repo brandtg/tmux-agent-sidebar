@@ -392,9 +392,19 @@ impl AppState {
     /// The project whose TODO file the section shows: the repo of the
     /// focused pane (agent row or the window row carrying the cursor),
     /// then the proxy focus (cursor parked on a hidden non-agent pane),
-    /// then the sidebar cursor's group — that last one only when there
-    /// is no focus signal at all (startup), so a session switch never
-    /// leaves a stale repo's checklist pinned to the section.
+    /// then the sidebar window's real pane directory (`own_pane_cwd`,
+    /// recorded every snapshot), then the sidebar cursor's group — that
+    /// last one only when every other signal is gone, so a session
+    /// switch never leaves a stale repo's checklist pinned to the
+    /// section.
+    ///
+    /// The window-pane fallback is what makes a sidebar whose own pane
+    /// holds the keyboard at startup (no real pane has ever been
+    /// active, so `focused_pane_id` is `None`) resolve its window's
+    /// project — the Intel-session case: one nvim pane on a checklist
+    /// repo beside the sidebar, and session grouping's cursor fallback
+    /// has no pane to key on. It also beats the cursor-group fallback
+    /// in session grouping, where a group spans several projects.
     pub fn resolve_project_dir(&self) -> Option<PathBuf> {
         let key = self
             .focus_state
@@ -406,6 +416,11 @@ impl AppState {
                     .proxy_focused_pane_id
                     .as_deref()
                     .and_then(|id| self.project_dir_for_pane_id(id))
+            })
+            .or_else(|| {
+                self.own_pane_cwd
+                    .as_deref()
+                    .and_then(|path| self.project_dir_for_paths(path, path))
             })
             .or_else(|| {
                 self.selected_group_name().and_then(|name| {
@@ -933,7 +948,27 @@ mod tests {
             Some(PathBuf::from("/repo/beta"))
         );
 
+        // The sidebar window's real pane directory stands in before
+        // the cursor group: with no focus signal and a session-grouped
+        // sidebar holding keyboard focus at startup, the group fallback
+        // cannot name a project (the Intel-session case).
+        state.own_pane_cwd = Some("/repo/alpha".into());
+        state.git_info_cache.insert(
+            "/repo/alpha".into(),
+            PaneGitInfo {
+                repo_root: Some("/repo/alpha".into()),
+                ..Default::default()
+            },
+        );
+        state.global.selected_pane_row = 1;
+        assert_eq!(
+            state.resolve_project_dir(),
+            Some(PathBuf::from("/repo/alpha")),
+            "the window's real pane directory outranks the cursor group"
+        );
+
         // Nothing resolvable.
+        state.own_pane_cwd = None;
         state.repo_groups.clear();
         state.layout.pane_row_targets.clear();
         state.layout.group_starts.clear();
