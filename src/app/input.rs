@@ -665,7 +665,12 @@ fn handle_project_todo_key(key: KeyEvent, state: &mut AppState) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Esc => state.project_escape(),
-        KeyCode::Char('t') | KeyCode::Char('T') => state.toggle_project_todo_panel(),
+        // `t` backs out to the agent list and leaves the section as it
+        // is — the manual panel's toggle key must not close the project
+        // section (and persist that closure globally) just because the
+        // project section happens to hold focus. Only `T` toggles it.
+        KeyCode::Char('t') => state.project_escape(),
+        KeyCode::Char('T') => state.toggle_project_todo_panel(),
         KeyCode::Char('q') => state.quit_requested = true,
         KeyCode::Char(' ') | KeyCode::Char('x') | KeyCode::Enter => {
             state.toggle_project_todo_selected();
@@ -1097,7 +1102,16 @@ mod tests {
         assert!(state.project_todos.visible);
         assert_eq!(state.focus_state.focus, Focus::ProjectTodos);
 
+        // `t` is the manual panel's key: inside the project section it
+        // only hands focus back to the agent list, leaving the section
+        // (and the shared visibility flag) alone.
         handle_key_event(key(KeyCode::Char('t')), &mut state);
+        assert!(state.project_todos.visible);
+        assert_eq!(state.focus_state.focus, Focus::Panes);
+
+        // `T` is the toggle: focused section closes it.
+        state.focus_state.focus = Focus::ProjectTodos;
+        handle_key_event(key(KeyCode::Char('T')), &mut state);
         assert!(!state.project_todos.visible);
         assert_eq!(state.focus_state.focus, Focus::Panes);
     }
