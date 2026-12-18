@@ -147,7 +147,7 @@ misfire:
 | `l` | jump into pane | new list | — | — |
 | `n` | spawn modal | — | — | Ctrl-n = nav down / popup down |
 | `p` | — | spawn with task | — | Ctrl-p = nav up / popup up |
-| `t` | toggle todo panel | toggle panel (close) | toggle panel (close) | — |
+| `t` | toggle todo panel | toggle panel (close) | back to the list | — |
 | `T` | project todos | project todos | project todos | — |
 | `z` | fold group | — | — | Ctrl-z = undo alias |
 | `s` | repo/session grouping | — | — | — |

@@ -392,9 +392,19 @@ impl AppState {
     /// The project whose TODO file the section shows: the repo of the
     /// focused pane (agent row or the window row carrying the cursor),
     /// then the proxy focus (cursor parked on a hidden non-agent pane),
-    /// then the sidebar cursor's group — that last one only when there
-    /// is no focus signal at all (startup), so a session switch never
-    /// leaves a stale repo's checklist pinned to the section.
+    /// then the sidebar window's real pane directory (`own_pane_cwd`,
+    /// recorded every snapshot), then the sidebar cursor's group — that
+    /// last one only when every other signal is gone, so a session
+    /// switch never leaves a stale repo's checklist pinned to the
+    /// section.
+    ///
+    /// The window-pane fallback is what makes a sidebar whose own pane
+    /// holds the keyboard at startup (no real pane has ever been
+    /// active, so `focused_pane_id` is `None`) resolve its window's
+    /// project — the Intel-session case: one nvim pane on a checklist
+    /// repo beside the sidebar, and session grouping's cursor fallback
+    /// has no pane to key on. It also beats the cursor-group fallback
+    /// in session grouping, where a group spans several projects.
     pub fn resolve_project_dir(&self) -> Option<PathBuf> {
         let key = self
             .focus_state
@@ -406,6 +416,11 @@ impl AppState {
                     .proxy_focused_pane_id
                     .as_deref()
                     .and_then(|id| self.project_dir_for_pane_id(id))
+            })
+            .or_else(|| {
+                self.own_pane_cwd
+                    .as_deref()
+                    .and_then(|path| self.project_dir_for_paths(path, path))
             })
             .or_else(|| {
                 self.selected_group_name().and_then(|name| {
@@ -453,13 +468,13 @@ impl AppState {
     }
 
     /// Three-state `T` behavior, mirroring `t` for the manual panel:
-    /// hidden → open + focus; focused → close; visible → focus. The
-    /// open and focus steps skip when the focused project has no
-    /// checklist file — the section would render zero rows, and
-    /// opening it invisibly lets the next `T` close (and globally
-    /// persist) a section the user never saw; the flash explains
-    /// instead. Closing a focused section stays unconditional: the
-    /// user is looking at it.
+    /// hidden → open + focus; focused → close; visible → focus. Every
+    /// branch skips the shared-flag write when the focused project has
+    /// no renderable checklist file — the section would draw zero rows,
+    /// so toggling it off would silently pin it closed for every
+    /// sidebar (the user never saw it). A focused-but-invisible section
+    /// just releases focus; the flash explains why. A visible section
+    /// that is actually rendering closes normally.
     pub fn toggle_project_todo_panel(&mut self) {
         if !self.project_todos.visible {
             if !self.project_section_can_render() {
@@ -472,6 +487,13 @@ impl AppState {
             self.project_todos
                 .clamp_selection(self.global.todo_hide_completed);
         } else if self.focus_state.focus == Focus::ProjectTodos {
+            if !self.project_section_can_render() {
+                // Nothing rendered (the project changed under the
+                // focus): release the keyboard without persisting the
+                // closure to every sidebar.
+                self.focus_state.focus = Focus::Panes;
+                return;
+            }
             self.global.set_project_todos_visible(false);
             self.project_todos.visible = false;
             self.focus_state.focus = Focus::Panes;
@@ -926,7 +948,27 @@ mod tests {
             Some(PathBuf::from("/repo/beta"))
         );
 
+        // The sidebar window's real pane directory stands in before
+        // the cursor group: with no focus signal and a session-grouped
+        // sidebar holding keyboard focus at startup, the group fallback
+        // cannot name a project (the Intel-session case).
+        state.own_pane_cwd = Some("/repo/alpha".into());
+        state.git_info_cache.insert(
+            "/repo/alpha".into(),
+            PaneGitInfo {
+                repo_root: Some("/repo/alpha".into()),
+                ..Default::default()
+            },
+        );
+        state.global.selected_pane_row = 1;
+        assert_eq!(
+            state.resolve_project_dir(),
+            Some(PathBuf::from("/repo/alpha")),
+            "the window's real pane directory outranks the cursor group"
+        );
+
         // Nothing resolvable.
+        state.own_pane_cwd = None;
         state.repo_groups.clear();
         state.layout.pane_row_targets.clear();
         state.layout.group_starts.clear();
@@ -1239,19 +1281,21 @@ mod tests {
     }
 
     #[test]
-    fn t_closes_a_focused_section_even_when_it_rendered_nothing() {
+    fn t_on_a_focused_section_that_rendered_nothing_releases_focus_only() {
         // The focus moved to a project without a checklist while the
         // section stayed focused (refresh cleared the list, focus did
-        // not): closing stays the documented "focused → close" step —
-        // the user is looking at the section and pressing `T` means
-        // it. The gate only guards opening and entering.
+        // not). The user cannot see the section, so `T` must not flip
+        // the shared visibility flag off for every sidebar; it only
+        // releases the focus back to the agent list.
         let _tmux_down = crate::tmux::test_fail_tmux::install();
         let mut state = AppState::new("%99".into());
         state.project_todos.visible = true;
+        state.global.project_todos_visible = true;
         state.focus_state.focus = Focus::ProjectTodos;
 
         state.toggle_project_todo_panel();
-        assert!(!state.project_todos.visible);
+        assert!(state.project_todos.visible);
+        assert!(state.global.project_todos_visible);
         assert_eq!(state.focus_state.focus, Focus::Panes);
     }
 
