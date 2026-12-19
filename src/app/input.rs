@@ -2453,7 +2453,7 @@ mod tests {
             "deleting does not hand off — the mode stays"
         );
         let message = state.chyron.current.as_ref().expect("the deletion shows");
-        assert_eq!(message.label, "deleted list Work");
+        assert_eq!(message.label, "deleted list Work — u to undo");
     }
 
     #[test]

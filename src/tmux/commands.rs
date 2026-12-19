@@ -136,6 +136,32 @@ pub fn pane_session_name(pane_id: &str) -> Option<String> {
     Some(display_message(pane_id, "#{session_name}")).filter(|s| !s.is_empty())
 }
 
+/// Create a new tmux window in `session` whose initial cwd is `cwd`,
+/// leaving the window title to tmux's default naming. Returns
+/// `(pane_id, window_id)` on success.
+pub fn new_window_unnamed(session: &str, cwd: &str) -> Result<(String, String), String> {
+    let out = run_tmux_capture(&[
+        "new-window",
+        "-t",
+        session,
+        "-c",
+        cwd,
+        "-P",
+        "-F",
+        "#{pane_id} #{window_id}",
+    ])?;
+    let mut parts = out.split_whitespace();
+    let pane = parts
+        .next()
+        .ok_or_else(|| "new-window returned no pane id".to_string())?
+        .to_string();
+    let window = parts
+        .next()
+        .ok_or_else(|| "new-window returned no window id".to_string())?
+        .to_string();
+    Ok((pane, window))
+}
+
 /// Create a new tmux window in `session` whose initial cwd is `cwd` and whose
 /// title is `name`. Returns `(pane_id, window_id)` on success — the window id
 /// is used by the spawn flow to set markers at window scope so split panes

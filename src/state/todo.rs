@@ -34,6 +34,11 @@ pub struct TodoUndo {
     /// may have emptied the source's implicit group, which vanishes
     /// from the file and shifts every index the restore would use.
     pub moved_to: Option<String>,
+    /// Set when the removal was a whole-list delete (`l` → `d`): the
+    /// list's original slot and full contents (header + items). The
+    /// restore re-inserts it at that slot (clamped) and makes it
+    /// active again.
+    pub removed_list: Option<(usize, TodoList)>,
 }
 
 /// Outcome of an undo attempt. Only [`TodosUndo::NoStash`] stays silent
@@ -412,8 +417,10 @@ impl TodoState {
     /// list into the active slot (the file no longer holds the old name
     /// there) refuses and returns `false` — the same guard-as-the-rename
     /// rule. The undo history is dropped like [`Self::cycle_list`]: its
-    /// stashed items belong to lists that may no longer exist, and a
-    /// restore must never resurrect them into the wrong one.
+    /// Delete the active list — header and items alike. Clears older
+    /// item-level undo entries (which belonged to lists whose indices
+    /// shifted) and pushes a single list-delete undo entry so `u` /
+    /// `Ctrl-z` brings the whole list back at its original slot.
     pub fn delete_list(&mut self, hide_completed: bool) -> bool {
         if self.lists.is_empty() {
             return false;
@@ -423,19 +430,15 @@ impl TodoState {
         }
         let active = self.active;
         let old_name = self.lists[active].display_name().to_string();
-        let removed = match self.dir.clone() {
-            None => {
-                self.lists.remove(active);
-                true
-            }
+        let (removed_list, landed) = match self.dir.clone() {
+            None => (Some(self.lists.remove(active)), true),
             Some(dir) => {
-                let mut removed = false;
+                let mut removed = None;
                 match crate::todo::update_in(&dir, |lists| {
                     if let Some(list) = lists.get(active)
                         && list.display_name() == old_name
                     {
-                        lists.remove(active);
-                        removed = true;
+                        removed = Some(lists.remove(active));
                     }
                 }) {
                     Ok(lists) => {
@@ -445,27 +448,36 @@ impl TodoState {
                         self.lists = lists;
                         self.file_stamp = crate::todo::stamp_in(&dir);
                         self.error = None;
-                        removed
+                        (removed, true)
                     }
                     Err(err) => {
                         // Persistence failed: the delete lands in memory
                         // only, like the item delete's failed write.
-                        if active < self.lists.len() {
-                            self.lists.remove(active);
-                        }
+                        let removed = if active < self.lists.len() {
+                            Some(self.lists.remove(active))
+                        } else {
+                            None
+                        };
                         self.error = Some(format!("save failed: {err}"));
-                        true
+                        (removed, false)
                     }
                 }
             }
         };
-        if !removed {
+        let Some(removed_list) = removed_list else {
             return false;
-        }
+        };
         // Slide: the list that followed takes the slot; the last list
         // gone clamps the index onto what remains.
         self.active = self.active.min(self.lists.len().saturating_sub(1));
         self.undo_stack.clear();
+        self.undo_stack.push(TodoUndo {
+            items: Vec::new(),
+            landed,
+            source: None,
+            moved_to: None,
+            removed_list: Some((active, removed_list)),
+        });
         self.clamp_selection(hide_completed);
         true
     }
@@ -1136,6 +1148,7 @@ impl TodoState {
             landed,
             source: None,
             moved_to: None,
+            removed_list: None,
         });
     }
 
@@ -1177,9 +1190,47 @@ impl TodoState {
             self.undo_stack.clear();
             return TodosUndo::Stale;
         }
+        let undo = self.undo_stack.pop().expect("the stack is non-empty");
+        if let Some((slot, list)) = undo.removed_list {
+            let mut restored_at = slot;
+            let mut restore_list = |lists: &mut Vec<TodoList>| {
+                let position = slot.min(lists.len());
+                restored_at = position;
+                lists.insert(position, list.clone());
+            };
+            match self.dir.clone() {
+                None => restore_list(&mut self.lists),
+                Some(dir) if undo.landed => match crate::todo::update_in(&dir, &mut restore_list) {
+                    Ok(lists) => {
+                        self.lists = lists;
+                        self.file_stamp = crate::todo::stamp_in(&dir);
+                        self.error = None;
+                    }
+                    Err(err) => {
+                        restore_list(&mut self.lists);
+                        self.error = Some(format!("save failed: {err}"));
+                    }
+                },
+                Some(dir) => match crate::todo::load_in(&dir) {
+                    Ok(lists) => {
+                        self.lists = lists;
+                        self.file_stamp = crate::todo::stamp_in(&dir);
+                        self.error = None;
+                        restored_at = slot.min(self.lists.len().saturating_sub(1));
+                    }
+                    Err(err) => {
+                        restore_list(&mut self.lists);
+                        self.error = Some(format!("save failed: {err}"));
+                    }
+                },
+            }
+            self.active = restored_at.min(self.lists.len().saturating_sub(1));
+            self.selected = 0;
+            self.clamp_selection(hide_completed);
+            return TodosUndo::Restored;
+        }
         self.ensure_active_list();
         let active = self.active;
-        let undo = self.undo_stack.pop().expect("the stack is non-empty");
         let mut entries = undo.items;
         entries.sort_unstable_by_key(|(index, _)| *index);
         let restore = |lists: &mut Vec<TodoList>| {
@@ -1435,6 +1486,7 @@ impl TodoState {
                     landed: true,
                     source: Some(source_name),
                     moved_to: Some(target_name),
+                    removed_list: None,
                 });
                 self.clamp_selection(hide_completed);
                 true
@@ -1774,16 +1826,13 @@ impl AppState {
         let agent = reference.agent.clone();
         let id = reference.id.clone();
         // Both paths dispatch to the popup-op worker and report through
-        // the flash banner. The hint path used to resolve and launch
-        // inline ("explicit `@ <path>` intent wins and needs no probe"),
-        // but the launch itself is a window-creation burst of tmux
-        // spawns on the input thread (audit 2026-11-16 J5); the worker
-        // lands the same result one loop iteration later. The no-hint
-        // path keeps its full resolve (parked sidecar, then the agent's
-        // own store) on the worker — a wedged sqlite probe must not
-        // stall the render loop either way. The latch is only armed
-        // when the dispatch actually happened (no channel → no result
-        // → nothing to clear it).
+        // the flash banner. The hint path resolves and launches on the
+        // worker so the window-creation tmux spawns never stall the
+        // input thread (audit 2026-11-16 J5); the no-hint path keeps its
+        // store probe on the worker too so a wedged sqlite probe cannot
+        // stall the render loop. The latch is only armed when the
+        // dispatch actually happened (no channel → no result → nothing
+        // to clear it).
         match &reference.cwd_hint {
             Some(hint) => {
                 let home = std::env::var("HOME").ok();
@@ -1792,9 +1841,7 @@ impl AppState {
                     PopupOpResult::Resume(match crate::park::expand_home(&hint, home.as_deref()) {
                         // Both outcomes are banner text: `resumed
                         // <agent> <id8>` or the failure.
-                        Some(cwd) => {
-                            crate::park::launch_with_cwd(&session, &cwd, &text, &agent, &id)
-                        }
+                        Some(cwd) => crate::park::launch_with_cwd(&session, &cwd, &agent, &id),
                         None => Err(crate::park::no_cwd_error(&id)),
                     })
                 }) {
@@ -1802,15 +1849,8 @@ impl AppState {
                 }
             }
             None => {
-                let dir = self.todos.dir.clone();
                 if self.start_background_op(move || {
-                    PopupOpResult::Resume(crate::park::resolve_and_launch(
-                        &session,
-                        &text,
-                        dir.as_deref(),
-                        &agent,
-                        &id,
-                    ))
+                    PopupOpResult::Resume(crate::park::resolve_and_launch(&session, &agent, &id))
                 }) {
                     self.todos.resume_in_flight = true;
                 }
@@ -2093,7 +2133,7 @@ impl AppState {
         // whatever list slid into the slot, like a list switch.
         self.scrolls.todos.offset = 0;
         self.scrolls.todos.follow_selection = true;
-        self.set_chyron_info(format!("deleted list {name}"));
+        self.set_chyron_info(format!("deleted list {name} — u to undo"));
     }
 
     /// Open the inline new-list line, focusing the panel first. The
@@ -3774,16 +3814,49 @@ mod tests {
     }
 
     #[test]
-    fn delete_list_drops_the_undo_history() {
-        let mut state = state_with(vec![item("a", false)]);
-        state.delete_todo_selected(); // stash one undo entry
+    fn delete_list_replaces_item_undo_with_list_undo() {
+        let mut state = state_with(vec![item("a", false), item("b", false)]);
+        state.delete_todo_selected(); // stash item-level undo for "a"
 
         assert!(state.todos.delete_list(false));
+        assert!(state.todos.lists.is_empty());
 
+        // First undo brings the deleted list back (with "b", not the
+        // old item-level "a" entry that was cleared on list delete).
+        assert!(state.undo_todo_last());
+        assert_eq!(state.todos.lists.len(), 1);
+        assert_eq!(state.todos.items(), vec![item("b", false)]);
         assert!(
             !state.undo_todo_last(),
-            "the stashed items belonged to the deleted list"
+            "older item-level undo entries were dropped when the list was deleted"
         );
+    }
+
+    #[test]
+    fn delete_list_undo_restores_persisted_list_at_its_slot() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("todos.txt"),
+            "# Work\n[ ] w1\n[✓] w2\n# Home\n[ ] h1\n",
+        )
+        .unwrap();
+        let mut state = AppState::new("%99".into());
+        state.todos.attach(Some(tmp.path().to_path_buf()));
+        // Delete Work (index 0); Home slides into slot 0.
+        assert!(state.todos.delete_list(false));
+        assert_eq!(state.todos.active_name(), "Home");
+
+        assert!(state.undo_todo_last());
+        assert_eq!(state.todos.active, 0);
+        assert_eq!(state.todos.active_name(), "Work");
+        assert_eq!(
+            state.todos.items(),
+            vec![item("w1", false), item("w2", true)]
+        );
+        let lists = crate::todo::load_in(tmp.path()).unwrap();
+        assert_eq!(lists.len(), 2);
+        assert_eq!(lists[0].name, "Work");
+        assert_eq!(lists[1].name, "Home");
     }
 
     #[test]
@@ -3829,7 +3902,7 @@ mod tests {
             .current
             .as_ref()
             .expect("the deletion is announced");
-        assert_eq!(message.label, "deleted list default");
+        assert_eq!(message.label, "deleted list default — u to undo");
         assert!(
             message.pane_id.is_empty(),
             "no pane sits behind a todo message"

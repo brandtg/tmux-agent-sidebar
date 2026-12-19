@@ -8,9 +8,10 @@ mod types;
 
 pub(crate) use clients::{fetch_client_listing, is_mobile_client, parse_client_listing};
 pub use commands::{
-    display_message, enable_tmux_ipc, kill_window, new_window, pane_session_name, paste_to_pane,
-    run_tmux, run_tmux_blocking, run_tmux_capture, run_tmux_capture_raw, select_pane, send_command,
-    send_key, send_text, set_window_option, split_window_left, switch_to_window, switch_window,
+    display_message, enable_tmux_ipc, kill_window, new_window, new_window_unnamed,
+    pane_session_name, paste_to_pane, run_tmux, run_tmux_blocking, run_tmux_capture,
+    run_tmux_capture_raw, select_pane, send_command, send_key, send_text, set_window_option,
+    split_window_left, switch_to_window, switch_window,
 };
 pub use options::{
     AGENT_PANE_META_KEYS, BG_CMD_PLACEHOLDER, PANE_AGENT, PANE_ATTENTION, PANE_BG_CMD, PANE_BG_PID,
