@@ -20,9 +20,12 @@
 //!   (bound to prefix+M-1..M-5 by the plugin conf) and record the
 //!   window's `@sidebar_layout_base`.
 //! - `layouts --restore-base <window>` — rebuild the recorded base
-//!   builtin over the window's remaining panes; the close path uses this
-//!   instead of the pre-sidebar layout snapshot so a toggle-off restores
-//!   the user's chosen arrangement at the current window size.
+//!   builtin over the window's remaining panes (explicit command and
+//!   legacy close-path fallback). The primary close path
+//!   (`layout_without_pane`) instead drops the sidebar leaf from the
+//!   live layout tree and rescales the surviving panes proportionally,
+//!   preserving the arrangement the user currently has rather than
+//!   forcing a stored layout over it.
 //!
 //! The module also hosts the maintain-width hook's *arrangement replay*
 //! (`maintain_window_layout`): a rolling `#{window_layout}` snapshot per
@@ -968,12 +971,151 @@ fn cmd_apply(name: &str, window_id: Option<&str>) -> i32 {
     }
 }
 
+/// Drop the pane `pane_id` from the window's live layout tree and rescale
+/// the surviving panes to fill the window, preserving their current
+/// relative geometry. Computed *before* the pane is killed (while the
+/// live tree still carries it) so the close path can preserve the
+/// arrangement the user actually has on screen instead of replaying a
+/// stored one over it.
+///
+/// Returns `None` when the live tree cannot be used — tmux < 3.8 (no
+/// JSON `#{window_layout}`), a zoomed or floating-pane window, or an
+/// unparseable/drifted tree — leaving callers to their legacy fallback.
+pub(crate) fn layout_without_pane(window_id: &str, pane_id: &str) -> Option<String> {
+    if window_id.is_empty() || pane_id.is_empty() || !json_layouts_supported() {
+        return None;
+    }
+    let meta = tmux::display_message(
+        window_id,
+        "#{window_width}|#{window_height}|#{window_zoomed_flag}|#{window_layout}",
+    );
+    let mut fields = meta.splitn(4, '|');
+    let width: u32 = fields.next()?.trim().parse().ok()?;
+    let height: u32 = fields.next()?.trim().parse().ok()?;
+    let zoomed = fields.next()?.trim() == "1";
+    let layout = fields.next()?.to_string();
+    if width == 0 || height == 0 || zoomed || layout.is_empty() {
+        return None;
+    }
+
+    // Pane listing order (the index space `select-layout` stamps against)
+    // and the floating guard in one call.
+    let panes_out = tmux::run_tmux(&[
+        "list-panes",
+        "-t",
+        window_id,
+        "-F",
+        "#{pane_id}|#{pane_floating}",
+    ])?;
+    let mut pane_order = Vec::new();
+    for line in panes_out.lines() {
+        let Some((id, floating)) = line.split_once('|') else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        if floating == "1" {
+            return None;
+        }
+        pane_order.push(id.to_string());
+    }
+    layout_tree_without_pane(&layout, &pane_order, pane_id, (width, height))
+}
+
+/// Pure core of [`layout_without_pane`]: prune `remove_id` from the parsed
+/// JSON layout and rescale the survivors to `win`. Extracted so the tree
+/// surgery and rescaling are unit-testable without a tmux server.
+fn layout_tree_without_pane(
+    layout: &str,
+    pane_order: &[String],
+    remove_id: &str,
+    win: (u32, u32),
+) -> Option<String> {
+    let tree = parse_layout_json(layout, pane_order)?;
+    let (pruned, removed) = prune_leaf(tree, remove_id);
+    if !removed {
+        return None;
+    }
+    let mut tree = pruned?;
+    let remaining: Vec<String> = pane_order
+        .iter()
+        .filter(|id| id.as_str() != remove_id)
+        .cloned()
+        .collect();
+    if remaining.is_empty() {
+        return None;
+    }
+    rescale_cell(&mut tree, win.0, win.1)?;
+    validate_tree(&tree).ok()?;
+    // The rebuilt tree must describe exactly the surviving panes: a
+    // drifted snapshot would make `select-layout` reject the tree or
+    // index the wrong pane.
+    let mut leaves = Vec::new();
+    collect_leaf_ids(&tree, &mut leaves);
+    leaves.sort();
+    let mut expected = remaining.clone();
+    expected.sort();
+    if leaves != expected {
+        return None;
+    }
+    let indices = stamp_indices(&tree, &remaining)?;
+    Some(serialize_tree(&tree, &indices))
+}
+
+/// Remove the leaf for `id` from `cell`, collapsing any split node left
+/// with a single child into that child. Returns `(remaining, removed)`:
+/// `remaining` is `None` when the removed leaf made the subtree empty.
+fn prune_leaf(cell: Cell, remove_id: &str) -> (Option<Cell>, bool) {
+    match cell {
+        Cell::Leaf { id, .. } if id == remove_id => (None, true),
+        Cell::Leaf { id, w, h } => (Some(Cell::Leaf { id, w, h }), false),
+        Cell::Node {
+            dir,
+            w,
+            h,
+            children,
+        } => {
+            let mut removed = false;
+            let mut kept = Vec::with_capacity(children.len());
+            for child in children {
+                let (maybe_child, child_removed) = prune_leaf(child, remove_id);
+                removed |= child_removed;
+                if let Some(child) = maybe_child {
+                    kept.push(child);
+                }
+            }
+            if !removed {
+                return (
+                    Some(Cell::Node {
+                        dir,
+                        w,
+                        h,
+                        children: kept,
+                    }),
+                    false,
+                );
+            }
+            if kept.len() == 1 {
+                return (kept.into_iter().next(), true);
+            }
+            (
+                Some(Cell::Node {
+                    dir,
+                    w,
+                    h,
+                    children: kept,
+                }),
+                true,
+            )
+        }
+    }
+}
+
 /// Rebuild the recorded base builtin over the window's remaining panes.
-/// Used by the close path instead of the pre-sidebar layout snapshot:
-/// the tree is generated at the window's current size, so it is always
-/// size-correct, and it restores the user's chosen arrangement rather
-/// than whatever happened to be on screen when the sidebar opened.
-/// Returns `false` (leaving the caller to its legacy fallback) when no
+/// Retained as a legacy close-path fallback for windows whose live layout
+/// cannot be rebuilt (`layout_without_pane` returns `None`), and for the
+/// explicit `layouts --restore-base` command. Returns `false` when no
 /// base is recorded or the rebuild fails.
 pub(crate) fn restore_base_builtin(window_id: &str) -> bool {
     if window_id.is_empty() {
@@ -2609,5 +2751,81 @@ mod tests {
         assert_eq!(children[1]["w"], 119, "base subtree takes the freed width");
         assert_eq!(children[1]["c"][0]["h"], 20, "base proportions survive");
         assert_eq!(children[1]["c"][1]["h"], 19);
+    }
+
+    // ─── close-path layout preservation ─────────────────────────────
+
+    #[test]
+    fn layout_without_pane_drops_the_sidebar_and_rescales_survivors() {
+        // Live tree: sidebar 30 + two panes 80/48 (the user's current
+        // arrangement). Removing the sidebar hands its columns back
+        // proportionally: 80:48 over 159 available → 99/60, never the
+        // equal 80/79 an M-1 replay would force.
+        let json = r#"{"V":2,"L":{"t":"h","w":160,"h":40,"x":0,"y":0,"c":[
+            {"t":"p","w":30,"h":40,"x":0,"y":0,"i":2,"I":"%2"},
+            {"t":"p","w":80,"h":40,"x":31,"y":0,"a":true,"i":0,"I":"%0"},
+            {"t":"p","w":48,"h":40,"x":112,"y":0,"i":1,"I":"%1"}]}}"#;
+        let order: Vec<String> = vec!["%0".into(), "%1".into(), "%2".into()];
+        let out = layout_tree_without_pane(json, &order, "%2", (160, 40)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let children = value["L"]["c"].as_array().unwrap();
+        assert_eq!(children.len(), 2, "sidebar leaf removed");
+        assert_eq!(children[0]["w"], 99);
+        assert_eq!(children[1]["w"], 60);
+        assert_eq!(children[0]["i"], 0);
+        assert_eq!(children[1]["i"], 1);
+    }
+
+    #[test]
+    fn layout_without_pane_collapses_a_node_left_with_one_child() {
+        // Sidebar beside a stacked pair: dropping the sidebar collapses
+        // the root row into the stacked node, rescaled to fill the window.
+        let json = r#"{"V":2,"L":{"t":"h","w":160,"h":40,"x":0,"y":0,"c":[
+            {"t":"p","w":30,"h":40,"x":0,"y":0,"i":2,"I":"%2"},
+            {"t":"v","w":129,"h":40,"x":31,"y":0,"i":0,"c":[
+                {"t":"p","w":129,"h":20,"x":31,"y":0,"i":0,"I":"%0"},
+                {"t":"p","w":129,"h":19,"x":31,"y":21,"i":1,"I":"%1"}]}]}}"#;
+        let order: Vec<String> = vec!["%0".into(), "%1".into(), "%2".into()];
+        let out = layout_tree_without_pane(json, &order, "%2", (160, 40)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["L"]["t"], "v");
+        assert_eq!(value["L"]["w"], 160);
+        assert_eq!(value["L"]["h"], 40);
+        let children = value["L"]["c"].as_array().unwrap();
+        assert_eq!(children[0]["w"], 160);
+        assert_eq!(children[0]["h"], 20);
+        assert_eq!(children[1]["h"], 19);
+    }
+
+    #[test]
+    fn layout_without_pane_fills_the_window_with_a_lone_survivor() {
+        let json = r#"{"V":2,"L":{"t":"h","w":160,"h":40,"x":0,"y":0,"c":[
+            {"t":"p","w":30,"h":40,"x":0,"y":0,"i":1,"I":"%1"},
+            {"t":"p","w":129,"h":40,"x":31,"y":0,"a":true,"i":0,"I":"%0"}]}}"#;
+        let order: Vec<String> = vec!["%0".into(), "%1".into()];
+        let out = layout_tree_without_pane(json, &order, "%1", (160, 40)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["L"]["t"], "p");
+        assert_eq!(value["L"]["w"], 160);
+        assert_eq!(value["L"]["h"], 40);
+        assert_eq!(value["L"]["i"], 0);
+    }
+
+    #[test]
+    fn layout_without_pane_rejects_absent_or_drifted_trees() {
+        let json = r#"{"V":2,"L":{"t":"h","w":160,"h":40,"x":0,"y":0,"c":[
+            {"t":"p","w":30,"h":40,"x":0,"y":0,"i":1,"I":"%1"},
+            {"t":"p","w":129,"h":40,"x":31,"y":0,"i":0,"I":"%0"}]}}"#;
+        let order: Vec<String> = vec!["%0".into(), "%1".into()];
+        // The pane to remove is not in the tree.
+        assert!(layout_tree_without_pane(json, &order, "%9", (160, 40)).is_none());
+        // The tree does not describe every surviving pane.
+        let drifted: Vec<String> = vec!["%0".into(), "%1".into(), "%2".into()];
+        assert!(layout_tree_without_pane(json, &drifted, "%1", (160, 40)).is_none());
+        // A classic (pre-3.8) layout string never parses.
+        assert!(
+            layout_tree_without_pane("b3a4,160x40,0,0,80x40,80,0,79x40", &order, "%1", (160, 40))
+                .is_none()
+        );
     }
 }
