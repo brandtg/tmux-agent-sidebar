@@ -81,6 +81,9 @@ impl AppState {
             .layout
             .pane_row_targets
             .get(self.global.selected_pane_row)?;
+        if target.is_collapsed_group() {
+            return None;
+        }
         self.pane_by_id(&target.pane_id)
     }
 
@@ -240,6 +243,9 @@ impl AppState {
         else {
             return;
         };
+        if target.is_collapsed_group() {
+            return;
+        }
         let target_pane_id = target.pane_id.clone();
 
         // A jump ends the search: clear the query so this sidebar returns
@@ -349,6 +355,9 @@ impl AppState {
         else {
             return;
         };
+        if target.is_collapsed_group() {
+            return;
+        }
         let pane_id = target.pane_id.clone();
 
         let flagged = if target.is_window {
@@ -522,10 +531,12 @@ mod tests {
             RowTarget {
                 pane_id: "%1".into(),
                 is_window: false,
+                collapsed_group: None,
             },
             RowTarget {
                 pane_id: "%2".into(),
                 is_window: false,
+                collapsed_group: None,
             },
         ];
 
@@ -551,10 +562,12 @@ mod tests {
             RowTarget {
                 pane_id: "%1".into(),
                 is_window: false,
+                collapsed_group: None,
             },
             RowTarget {
                 pane_id: "%2".into(),
                 is_window: false,
+                collapsed_group: None,
             },
         ];
         state.global.selected_pane_row = 0;
@@ -582,10 +595,12 @@ mod tests {
             RowTarget {
                 pane_id: "%1".into(),
                 is_window: false,
+                collapsed_group: None,
             },
             RowTarget {
                 pane_id: "%2".into(),
                 is_window: false,
+                collapsed_group: None,
             },
         ];
         state.global.selected_pane_row = 1;
@@ -619,6 +634,7 @@ mod tests {
         state.layout.pane_row_targets = vec![RowTarget {
             pane_id: "%1".into(),
             is_window: false,
+            collapsed_group: None,
         }];
         state.global.selected_pane_row = 0;
         // Popup mode forces the flag true on every apply; the jump path
@@ -689,6 +705,7 @@ mod tests {
         state.layout.pane_row_targets = vec![RowTarget {
             pane_id: "%10".into(),
             is_window: true,
+            collapsed_group: None,
         }];
         state.global.selected_pane_row = 0;
         state

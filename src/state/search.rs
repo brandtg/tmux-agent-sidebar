@@ -100,6 +100,7 @@ impl AppState {
                 .layout
                 .pane_row_targets
                 .get(self.global.selected_pane_row)
+                .filter(|target| !target.is_collapsed_group())
                 .map(|target| target.pane_id.clone());
         }
         self.search.active = true;
@@ -154,7 +155,7 @@ impl AppState {
                     self.layout
                         .pane_row_targets
                         .iter()
-                        .position(|target| target.pane_id == id)
+                        .position(|target| !target.is_collapsed_group() && target.pane_id == id)
                 })
                 .unwrap_or(row)
                 .min(self.layout.pane_row_targets.len().saturating_sub(1));

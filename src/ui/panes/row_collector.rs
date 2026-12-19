@@ -270,33 +270,52 @@ pub(super) fn collect(state: &AppState, width: u16) -> CollectedRows {
             .pending_header
             .push((collected.lines.len(), group.name.clone()));
 
-        let mut spans: Vec<Span<'static>> =
-            vec![Span::styled(title, Style::default().fg(title_color))];
+        let header_selected = collapsed
+            && state.focus_state.sidebar_focused
+            && state.focus_state.focus == Focus::Panes
+            && row_index == state.global.selected_pane_row;
+        let header_bg = if header_selected {
+            Some(theme.selection_bg)
+        } else {
+            None
+        };
+        let header_style = |fg: Color| match header_bg {
+            Some(bg) => Style::default().fg(fg).bg(bg),
+            None => Style::default().fg(fg),
+        };
+        let mut spans: Vec<Span<'static>> = vec![Span::styled(title, header_style(title_color))];
         if keep_badge {
             spans.extend(
                 badge_segments
                     .into_iter()
-                    .map(|(text, color)| Span::styled(text, Style::default().fg(color))),
+                    .map(|(text, color)| Span::styled(text, header_style(color))),
             );
         }
         if button_allowance > 0 {
-            spans.push(Span::raw(" ".repeat(pad_width)));
+            let pad_style = header_bg
+                .map(|bg| Style::default().bg(bg))
+                .unwrap_or_default();
+            spans.push(Span::styled(" ".repeat(pad_width), pad_style));
             let button_color = if group_has_focused_pane {
                 theme.accent
             } else {
                 theme.text_active
             };
-            spans.push(Span::styled(
-                SPAWN_BUTTON,
-                Style::default().fg(button_color),
-            ));
+            spans.push(Span::styled(SPAWN_BUTTON, header_style(button_color)));
+        } else if let Some(bg) = header_bg
+            && pad_width > 0
+        {
+            // Fill the rest of the row width so the selection highlight
+            // spans the full collapsed header bar.
+            spans.push(Span::styled(" ".repeat(pad_width), Style::default().bg(bg)));
         }
         collected.lines.push(Line::from(spans));
-        collected.line_to_row.push(None);
-
         if collapsed {
+            collected.line_to_row.push(Some(row_index));
+            row_index += 1;
             continue;
         }
+        collected.line_to_row.push(None);
 
         // Agents and non-agent rows interleave in session → window →
         // pane order (see `group::ordered_group_rows`), so each window's
@@ -750,8 +769,8 @@ mod tests {
         );
         assert_eq!(
             collected.line_to_row,
-            vec![None, None, None, Some(0), Some(0)],
-            "only the expanded group's agent row is selectable"
+            vec![Some(0), None, None, Some(1), Some(1)],
+            "the collapsed header and the expanded group's agent row are selectable"
         );
         // Every rendered header is a fold click target, collapsed or not.
         assert_eq!(
@@ -821,8 +840,33 @@ mod tests {
         );
         assert_eq!(
             collected.line_to_row,
-            vec![None],
-            "a collapsed session renders no selectable rows"
+            vec![Some(0)],
+            "the collapsed session header is selectable"
+        );
+    }
+
+    #[test]
+    fn collect_selected_collapsed_group_highlights_header() {
+        let mut state = AppState::new("%0".into());
+        state.focus_state.sidebar_focused = true;
+        state.focus_state.focus = Focus::Panes;
+        state.repo_groups = vec![RepoGroup {
+            name: "backend".into(),
+            has_focus: false,
+            panes: vec![(make_pane("%1", PaneStatus::Idle), PaneGitInfo::default())],
+        }];
+        state.global.collapsed_groups.insert("backend".into());
+        state.rebuild_row_targets();
+        state.global.selected_pane_row = 0;
+
+        let collected = collect(&state, 40);
+        assert_eq!(collected.line_to_row, vec![Some(0)]);
+        assert!(
+            collected.lines[0]
+                .spans
+                .iter()
+                .all(|span| span.style.bg == Some(state.theme.selection_bg)),
+            "selected collapsed header should fill selection_bg across the row"
         );
     }
 

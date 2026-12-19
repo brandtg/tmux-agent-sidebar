@@ -20,10 +20,12 @@ fn test_move_pane_selection_bounds() {
         RowTarget {
             pane_id: "%1".into(),
             is_window: false,
+            collapsed_group: None,
         },
         RowTarget {
             pane_id: "%2".into(),
             is_window: false,
+            collapsed_group: None,
         },
     ];
     state.global.selected_pane_row = 0;
@@ -376,10 +378,12 @@ fn test_move_pane_selection_return_value() {
         RowTarget {
             pane_id: "%1".into(),
             is_window: false,
+            collapsed_group: None,
         },
         RowTarget {
             pane_id: "%2".into(),
             is_window: false,
+            collapsed_group: None,
         },
     ];
     state.global.selected_pane_row = 0;

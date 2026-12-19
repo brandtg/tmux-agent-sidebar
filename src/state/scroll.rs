@@ -74,7 +74,7 @@ impl super::AppState {
             .layout
             .pane_row_targets
             .iter()
-            .position(|target| target.pane_id == pane_id)
+            .position(|target| !target.is_collapsed_group() && target.pane_id == pane_id)
         {
             self.global.selected_pane_row = index;
             // A focus selection move: the render's auto-scroll follows
@@ -174,6 +174,7 @@ mod tests {
         RowTarget {
             pane_id: pane_id.into(),
             is_window: false,
+            collapsed_group: None,
         }
     }
 

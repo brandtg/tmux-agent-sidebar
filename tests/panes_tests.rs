@@ -944,7 +944,7 @@ fn snapshot_collapsed_group_badge_colors_status_segments() {
 
     insta::assert_snapshot!(render_to_styled_string(&mut state, 40, 20), @"
     ☰[fg:252]                                    ⓘ[fg:221] ▾[fg:252]
-    ▸[fg:153] [fg:153]b[fg:153]a[fg:153]c[fg:153]k[fg:153]e[fg:153]…[fg:153] [fg:252]([fg:252]2[fg:252] [fg:252]p[fg:252]a[fg:252]n[fg:252]e[fg:252]s[fg:252])[fg:252] [fg:221]·[fg:221] [fg:221]1[fg:221] [fg:221]w[fg:221]a[fg:221]i[fg:221]t[fg:221]i[fg:221]n[fg:221]g[fg:221] [fg:167]·[fg:167] [fg:167]1[fg:167] [fg:167]e[fg:167]r[fg:167]r[fg:167]o[fg:167]r[fg:167]
+    ▸[fg:153,bg:239] [fg:153,bg:239]b[fg:153,bg:239]a[fg:153,bg:239]c[fg:153,bg:239]k[fg:153,bg:239]e[fg:153,bg:239]…[fg:153,bg:239] [fg:252,bg:239]([fg:252,bg:239]2[fg:252,bg:239] [fg:252,bg:239]p[fg:252,bg:239]a[fg:252,bg:239]n[fg:252,bg:239]e[fg:252,bg:239]s[fg:252,bg:239])[fg:252,bg:239] [fg:221,bg:239]·[fg:221,bg:239] [fg:221,bg:239]1[fg:221,bg:239] [fg:221,bg:239]w[fg:221,bg:239]a[fg:221,bg:239]i[fg:221,bg:239]t[fg:221,bg:239]i[fg:221,bg:239]n[fg:221,bg:239]g[fg:221,bg:239] [fg:167,bg:239]·[fg:167,bg:239] [fg:167,bg:239]1[fg:167,bg:239] [fg:167,bg:239]e[fg:167,bg:239]r[fg:167,bg:239]r[fg:167,bg:239]o[fg:167,bg:239]r[fg:167,bg:239]
     ");
 }
 

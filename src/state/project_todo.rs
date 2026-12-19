@@ -909,10 +909,12 @@ mod tests {
             super::super::RowTarget {
                 pane_id: "%1".into(),
                 is_window: false,
+                collapsed_group: None,
             },
             super::super::RowTarget {
                 pane_id: "%2".into(),
                 is_window: false,
+                collapsed_group: None,
             },
         ];
         state.layout.group_starts = vec![
@@ -1344,10 +1346,12 @@ mod tests {
             super::super::RowTarget {
                 pane_id: "%1".into(),
                 is_window: false,
+                collapsed_group: None,
             },
             super::super::RowTarget {
                 pane_id: "%2".into(),
                 is_window: false,
+                collapsed_group: None,
             },
         ];
 

@@ -1117,12 +1117,14 @@ mod tests {
         state.layout.pane_row_targets = vec![RowTarget {
             pane_id: "%1".into(),
             is_window: false,
+            collapsed_group: None,
         }];
         assert!(!state.move_pane_selection(-1), "at the top boundary");
         assert!(!state.scrolls.panes.follow_selection);
         state.layout.pane_row_targets.push(RowTarget {
             pane_id: "%2".into(),
             is_window: false,
+            collapsed_group: None,
         });
         assert!(state.move_pane_selection(1));
         assert!(
@@ -1221,14 +1223,17 @@ mod tests {
             RowTarget {
                 pane_id: "%1".into(),
                 is_window: false,
+                collapsed_group: None,
             },
             RowTarget {
                 pane_id: "%2".into(),
                 is_window: false,
+                collapsed_group: None,
             },
             RowTarget {
                 pane_id: "%3".into(),
                 is_window: false,
+                collapsed_group: None,
             },
         ];
         state.global.selected_pane_row = 0;
@@ -1318,10 +1323,12 @@ mod tests {
             RowTarget {
                 pane_id: "%1".into(),
                 is_window: false,
+                collapsed_group: None,
             },
             RowTarget {
                 pane_id: "%2".into(),
                 is_window: false,
+                collapsed_group: None,
             },
         ];
         // line_to_row: line 0 = group header (None), line 1 = agent 0, line 2 = agent 1
@@ -1347,10 +1354,12 @@ mod tests {
             RowTarget {
                 pane_id: "%10".into(),
                 is_window: true,
+                collapsed_group: None,
             },
             RowTarget {
                 pane_id: "%11".into(),
                 is_window: true,
+                collapsed_group: None,
             },
         ];
         // line_to_row: line 0 = group header (None), lines 1-2 = the
@@ -1389,6 +1398,7 @@ mod tests {
         state.layout.pane_row_targets = vec![RowTarget {
             pane_id: "%1".into(),
             is_window: false,
+            collapsed_group: None,
         }];
         // line 0 = group header, line 1 = window header, line 2 = blank
         // spacer, line 3 = agent row.
@@ -1433,10 +1443,12 @@ mod tests {
             RowTarget {
                 pane_id: "%1".into(),
                 is_window: false,
+                collapsed_group: None,
             },
             RowTarget {
                 pane_id: "%2".into(),
                 is_window: false,
+                collapsed_group: None,
             },
         ];
         state.layout.line_to_row = vec![None, Some(0), Some(1)];
@@ -1470,6 +1482,7 @@ mod tests {
         state.layout.pane_row_targets = vec![RowTarget {
             pane_id: "%1".into(),
             is_window: false,
+            collapsed_group: None,
         }];
         state.layout.line_to_row = vec![None, Some(0)];
         state.layout.toolbar_row = 0;
@@ -1500,6 +1513,7 @@ mod tests {
         state.layout.pane_row_targets = vec![RowTarget {
             pane_id: "%1".into(),
             is_window: false,
+            collapsed_group: None,
         }];
         state.layout.line_to_row = vec![None, Some(0)];
         state.layout.toolbar_row = 0;
@@ -1633,10 +1647,12 @@ mod tests {
             RowTarget {
                 pane_id: "%1".into(),
                 is_window: false,
+                collapsed_group: None,
             },
             RowTarget {
                 pane_id: "%2".into(),
                 is_window: false,
+                collapsed_group: None,
             },
         ];
         // 5 lines total, scrolled down by 2
@@ -1654,6 +1670,7 @@ mod tests {
         state.layout.pane_row_targets = vec![RowTarget {
             pane_id: "%1".into(),
             is_window: false,
+            collapsed_group: None,
         }];
         state.layout.line_to_row = vec![None, Some(0)];
         state.global.selected_pane_row = 0;
