@@ -30,7 +30,7 @@ fn snapshot_selected_focused_styled() {
     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 10), @"
     ☰[fg:252]                        ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
-    ┃[fg:153,bg:239] [bg:239]○[fg:110,bg:239] [fg:173,bg:239]c[fg:173,bg:239]l[fg:173,bg:239]a[fg:173,bg:239]u[fg:173,bg:239]d[fg:173,bg:239]e[fg:173,bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239]
+    ┃[fg:153,bg:237] [bg:237]○[fg:110,bg:237] [fg:173,bg:237]c[fg:173,bg:237]l[fg:173,bg:237]a[fg:173,bg:237]u[fg:173,bg:237]d[fg:173,bg:237]e[fg:173,bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237]
        [fg:244] [fg:244]W[fg:244]a[fg:244]i[fg:244]t[fg:244]i[fg:244]n[fg:244]g[fg:244] [fg:244]f[fg:244]o[fg:244]r[fg:244] [fg:244]p[fg:244]r[fg:244]o[fg:244]m[fg:244]p[fg:244]t[fg:244]…[fg:244]
     ");
 }
@@ -60,7 +60,7 @@ fn selection_marker_uses_accent_color_with_selection_bg() {
     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 24), @"
     ☰[fg:252]                        ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
-    ┃[fg:153,bg:239] [bg:239]●[fg:82,bg:239] [fg:173,bg:239]c[fg:173,bg:239]l[fg:173,bg:239]a[fg:173,bg:239]u[fg:173,bg:239]d[fg:173,bg:239]e[fg:173,bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239]
+    ┃[fg:153,bg:237] [bg:237]●[fg:82,bg:237] [fg:173,bg:237]c[fg:173,bg:237]l[fg:173,bg:237]a[fg:173,bg:237]u[fg:173,bg:237]d[fg:173,bg:237]e[fg:173,bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237]
     ");
 }
 
@@ -88,7 +88,7 @@ fn selection_bg_covers_inner_padding() {
     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 24), @"
     ☰[fg:252]                        ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
-    ┃[fg:153,bg:239] [bg:239]○[fg:110,bg:239] [fg:173,bg:239]c[fg:173,bg:239]l[fg:173,bg:239]a[fg:173,bg:239]u[fg:173,bg:239]d[fg:173,bg:239]e[fg:173,bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239]
+    ┃[fg:153,bg:237] [bg:237]○[fg:110,bg:237] [fg:173,bg:237]c[fg:173,bg:237]l[fg:173,bg:237]a[fg:173,bg:237]u[fg:173,bg:237]d[fg:173,bg:237]e[fg:173,bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237]
        [fg:244] [fg:244]W[fg:244]a[fg:244]i[fg:244]t[fg:244]i[fg:244]n[fg:244]g[fg:244] [fg:244]f[fg:244]o[fg:244]r[fg:244] [fg:244]p[fg:244]r[fg:244]o[fg:244]m[fg:244]p[fg:244]t[fg:244]…[fg:244]
     ");
 }
@@ -214,7 +214,7 @@ fn snapshot_custom_background_paints_every_cell() {
     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 10), @"
     ☰[fg:252,bg:236]  [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236]ⓘ[fg:221,bg:236] [bg:236]▾[fg:252,bg:236]
     ▾[fg:153,bg:236] [fg:153,bg:236]p[fg:153,bg:236]r[fg:153,bg:236]o[fg:153,bg:236]j[fg:153,bg:236]e[fg:153,bg:236]c[fg:153,bg:236]t[fg:153,bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236]
-    ┃[fg:153,bg:239] [bg:239]○[fg:110,bg:239] [fg:173,bg:239]c[fg:173,bg:239]l[fg:173,bg:239]a[fg:173,bg:239]u[fg:173,bg:239]d[fg:173,bg:239]e[fg:173,bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239]
+    ┃[fg:153,bg:237] [bg:237]○[fg:110,bg:237] [fg:173,bg:237]c[fg:173,bg:237]l[fg:173,bg:237]a[fg:173,bg:237]u[fg:173,bg:237]d[fg:173,bg:237]e[fg:173,bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237]
      [bg:236] [bg:236] [fg:244,bg:236] [fg:244,bg:236]W[fg:244,bg:236]a[fg:244,bg:236]i[fg:244,bg:236]t[fg:244,bg:236]i[fg:244,bg:236]n[fg:244,bg:236]g[fg:244,bg:236] [fg:244,bg:236]f[fg:244,bg:236]o[fg:244,bg:236]r[fg:244,bg:236] [fg:244,bg:236]p[fg:244,bg:236]r[fg:244,bg:236]o[fg:244,bg:236]m[fg:244,bg:236]p[fg:244,bg:236]t[fg:244,bg:236]…[fg:244,bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236]
      [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236]
      [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236]

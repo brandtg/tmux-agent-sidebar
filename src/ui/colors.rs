@@ -107,7 +107,7 @@ impl Default for ColorTheme {
             session_header: Color::Indexed(39),
             port: Color::Indexed(246),
             wait_reason: Color::Indexed(221),
-            selection_bg: Color::Indexed(239),
+            selection_bg: Color::Indexed(237),
             background: None,
             branch: Color::Indexed(109),
             badge_danger: Color::Indexed(167),

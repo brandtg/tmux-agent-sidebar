@@ -18,7 +18,7 @@ fn test_all_color_theme_defaults() {
     // Core UI colors
     assert_eq!(theme.accent, Color::Indexed(153));
     assert_eq!(theme.border_inactive, Color::Indexed(240));
-    assert_eq!(theme.selection_bg, Color::Indexed(239));
+    assert_eq!(theme.selection_bg, Color::Indexed(237));
     // Opt-in background: nothing painted unless @sidebar_color_background is set.
     assert_eq!(theme.background, None);
 
@@ -411,7 +411,7 @@ fn test_selection_bg_color_applied() {
     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 25), @"
     ☰[fg:252]                        ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
-    ┃[fg:153,bg:239] [bg:239]○[fg:110,bg:239] [fg:173,bg:239]c[fg:173,bg:239]l[fg:173,bg:239]a[fg:173,bg:239]u[fg:173,bg:239]d[fg:173,bg:239]e[fg:173,bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239]
+    ┃[fg:153,bg:237] [bg:237]○[fg:110,bg:237] [fg:173,bg:237]c[fg:173,bg:237]l[fg:173,bg:237]a[fg:173,bg:237]u[fg:173,bg:237]d[fg:173,bg:237]e[fg:173,bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237]
        [fg:244] [fg:244]W[fg:244]a[fg:244]i[fg:244]t[fg:244]i[fg:244]n[fg:244]g[fg:244] [fg:244]f[fg:244]o[fg:244]r[fg:244] [fg:244]p[fg:244]r[fg:244]o[fg:244]m[fg:244]p[fg:244]t[fg:244]…[fg:244]
     ");
 }
@@ -456,7 +456,7 @@ fn test_accent_vs_border_inactive_colors() {
     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 30), @"
     ☰[fg:252]                        ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]f[fg:153]o[fg:153]c[fg:153]u[fg:153]s[fg:153]e[fg:153]d[fg:153]-[fg:153]r[fg:153]e[fg:153]p[fg:153]o[fg:153]
-    ┃[fg:153,bg:239] [bg:239]●[fg:82,bg:239] [fg:173,bg:239]c[fg:173,bg:239]l[fg:173,bg:239]a[fg:173,bg:239]u[fg:173,bg:239]d[fg:173,bg:239]e[fg:173,bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239]
+    ┃[fg:153,bg:237] [bg:237]●[fg:82,bg:237] [fg:173,bg:237]c[fg:173,bg:237]l[fg:173,bg:237]a[fg:173,bg:237]u[fg:173,bg:237]d[fg:173,bg:237]e[fg:173,bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237]
 
     ▾[fg:255] [fg:255]u[fg:255]n[fg:255]f[fg:255]o[fg:255]c[fg:255]u[fg:255]s[fg:255]e[fg:255]d[fg:255]-[fg:255]r[fg:255]e[fg:255]p[fg:255]o[fg:255]
       ○[fg:110] [fg:141]c[fg:141]o[fg:141]d[fg:141]e[fg:141]x[fg:141]
@@ -598,7 +598,7 @@ fn test_session_mode_window_level_headers() {
     ☰[fg:252]                        ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]m[fg:153]a[fg:153]i[fg:153]n[fg:153]
      [fg:189]0[fg:189]:[fg:189]a[fg:189]p[fg:189]i[fg:189]
-    ┃[fg:153,bg:239] [bg:239]○[fg:110,bg:239] [fg:173,bg:239]c[fg:173,bg:239]l[fg:173,bg:239]a[fg:173,bg:239]u[fg:173,bg:239]d[fg:173,bg:239]e[fg:173,bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239]
+    ┃[fg:153,bg:237] [bg:237]○[fg:110,bg:237] [fg:173,bg:237]c[fg:173,bg:237]l[fg:173,bg:237]a[fg:173,bg:237]u[fg:173,bg:237]d[fg:173,bg:237]e[fg:173,bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237]
        [fg:244] [fg:244]W[fg:244]a[fg:244]i[fg:244]t[fg:244]i[fg:244]n[fg:244]g[fg:244] [fg:244]f[fg:244]o[fg:244]r[fg:244] [fg:244]p[fg:244]r[fg:244]o[fg:244]m[fg:244]p[fg:244]t[fg:244]…[fg:244]
      [fg:249]1[fg:249]:[fg:249]w[fg:249]e[fg:249]b[fg:249]
       ○[fg:110] [fg:141]c[fg:141]o[fg:141]d[fg:141]e[fg:141]x[fg:141]
@@ -661,7 +661,7 @@ fn test_repo_mode_window_level_headers() {
     ☰[fg:252]                        ⓘ[fg:221] ▾[fg:252]
     ▾[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
      [fg:189]0[fg:189]:[fg:189]a[fg:189]p[fg:189]i[fg:189]
-    ┃[fg:153,bg:239] [bg:239]○[fg:110,bg:239] [fg:173,bg:239]c[fg:173,bg:239]l[fg:173,bg:239]a[fg:173,bg:239]u[fg:173,bg:239]d[fg:173,bg:239]e[fg:173,bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239]
+    ┃[fg:153,bg:237] [bg:237]○[fg:110,bg:237] [fg:173,bg:237]c[fg:173,bg:237]l[fg:173,bg:237]a[fg:173,bg:237]u[fg:173,bg:237]d[fg:173,bg:237]e[fg:173,bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237]
        [fg:244] [fg:244]W[fg:244]a[fg:244]i[fg:244]t[fg:244]i[fg:244]n[fg:244]g[fg:244] [fg:244]f[fg:244]o[fg:244]r[fg:244] [fg:244]p[fg:244]r[fg:244]o[fg:244]m[fg:244]p[fg:244]t[fg:244]…[fg:244]
      [fg:249]1[fg:249]:[fg:249]w[fg:249]e[fg:249]b[fg:249]
       ○[fg:110] [fg:141]c[fg:141]o[fg:141]d[fg:141]e[fg:141]x[fg:141]

@@ -572,7 +572,7 @@ mod tests {
         let output = render_panel_styled(&mut state, 30, 3);
         insta::assert_snapshot!(output, @"
         ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold].[fg:153,bold]m[fg:153,bold]d[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]1[fg:153,bold]/[fg:153,bold]2[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
-        [[fg:153,bg:236] [fg:153,bg:236]][fg:153,bg:236] [fg:153,bg:236]w[fg:153,bg:236]i[fg:153,bg:236]r[fg:153,bg:236]e[fg:153,bg:236] [fg:153,bg:236]t[fg:153,bg:236]h[fg:153,bg:236]e[fg:153,bg:236] [fg:153,bg:236]e[fg:153,bg:236]x[fg:153,bg:236]p[fg:153,bg:236]o[fg:153,bg:236]r[fg:153,bg:236]t[fg:153,bg:236]e[fg:153,bg:236]r[fg:153,bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236]
+        [[fg:153,bg:235] [fg:153,bg:235]][fg:153,bg:235] [fg:153,bg:235]w[fg:153,bg:235]i[fg:153,bg:235]r[fg:153,bg:235]e[fg:153,bg:235] [fg:153,bg:235]t[fg:153,bg:235]h[fg:153,bg:235]e[fg:153,bg:235] [fg:153,bg:235]e[fg:153,bg:235]x[fg:153,bg:235]p[fg:153,bg:235]o[fg:153,bg:235]r[fg:153,bg:235]t[fg:153,bg:235]e[fg:153,bg:235]r[fg:153,bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235]
         [[fg:240]✓[fg:240]][fg:240] [fg:240]s[fg:244,crossed]h[fg:244,crossed]i[fg:244,crossed]p[fg:244,crossed] [fg:244,crossed]i[fg:244,crossed]t[fg:244,crossed]
         ");
     }
@@ -589,7 +589,7 @@ mod tests {
         let output = render_panel_styled(&mut state, 30, 3);
         insta::assert_snapshot!(output, @"
         ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold].[fg:153,bold]m[fg:153,bold]d[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]1[fg:153,bold]/[fg:153,bold]2[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
-        [[fg:153,bg:236] [fg:153,bg:236]][fg:153,bg:236] [fg:153,bg:236]w[fg:255,bg:236]i[fg:255,bg:236]r[fg:255,bg:236]e[fg:255,bg:236] [fg:255,bg:236]t[fg:255,bg:236]h[fg:255,bg:236]e[fg:255,bg:236] [fg:255,bg:236]e[fg:255,bg:236]x[fg:255,bg:236]p[fg:255,bg:236]o[fg:255,bg:236]r[fg:255,bg:236]t[fg:255,bg:236]e[fg:255,bg:236]r[fg:255,bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236] [bg:236]
+        [[fg:153,bg:235] [fg:153,bg:235]][fg:153,bg:235] [fg:153,bg:235]w[fg:255,bg:235]i[fg:255,bg:235]r[fg:255,bg:235]e[fg:255,bg:235] [fg:255,bg:235]t[fg:255,bg:235]h[fg:255,bg:235]e[fg:255,bg:235] [fg:255,bg:235]e[fg:255,bg:235]x[fg:255,bg:235]p[fg:255,bg:235]o[fg:255,bg:235]r[fg:255,bg:235]t[fg:255,bg:235]e[fg:255,bg:235]r[fg:255,bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235]
         [[fg:240]✓[fg:240]][fg:240] [fg:240]s[fg:244,crossed]h[fg:244,crossed]i[fg:244,crossed]p[fg:244,crossed] [fg:244,crossed]i[fg:244,crossed]t[fg:244,crossed]
         ");
     }

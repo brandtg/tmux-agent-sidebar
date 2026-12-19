@@ -55,9 +55,9 @@
 //!
 //! Keys: type to filter, ↑/↓ (or Tab/Shift-Tab, Ctrl-N/Ctrl-P,
 //! Ctrl-J/Ctrl-K) to move, Enter to jump — the popup closes and the
-//! invoking client lands on the pane — Esc or Ctrl-C to leave without
-//! jumping. Line editing is the shared [`LineEdit`] vocabulary (arrows,
-//! home/end, Ctrl-U clear, Ctrl-W kill word).
+//! invoking client lands on the pane — Esc, Ctrl-C, or Ctrl-D on an
+//! empty query to leave without jumping. Line editing is the shared
+//! [`LineEdit`] vocabulary (arrows, home/end, Ctrl-U clear, Ctrl-W kill word).
 
 use std::collections::HashSet;
 use std::io;
@@ -134,6 +134,12 @@ const FLAG_MARKER: &str = "┃";
 /// Display width reserved for the flag gutter: the marker column plus its
 /// trailing space.
 const FLAG_GUTTER_WIDTH: usize = 2;
+/// Gap left between wrapped preview text and the right-aligned session-label
+/// column when the popup is wide enough to reserve that column.
+const LOCATION_GAP: usize = 3;
+/// Minimum content column width kept before dropping the reserved session
+/// margin on narrow popups.
+const MIN_CONTENT_WIDTH: usize = 24;
 
 /// One switcher row: the identity the jump needs (the pane id) plus the
 /// agent's state and the renderable fields; the searchable set is the
@@ -679,6 +685,7 @@ fn handle_key(state: &mut SwitchState, key: KeyEvent) -> KeyOutcome {
     match key.code {
         KeyCode::Esc => KeyOutcome::Quit,
         KeyCode::Char('c') if ctrl => KeyOutcome::Quit,
+        KeyCode::Char('d') if ctrl && state.query.is_empty() => KeyOutcome::Quit,
         KeyCode::Enter => match state.selected_pane_id().map(str::to_string) {
             Some(pane_id) => KeyOutcome::Jump(pane_id),
             None => KeyOutcome::Continue,
@@ -1102,9 +1109,9 @@ fn entry_lines(
         + 2
         + display_width(&entry.repo_label);
     // The session name: right-aligned at the end of the identity line in
-    // the muted gray — one step below the sidebar's window-header gray so
-    // the right edge recedes — truncated only when the popup is too narrow
-    // to keep it after the identity.
+    // `text_muted` — clearly brighter than the preview text below so the
+    // RHS label never blends into wrapped prompt lines — truncated only
+    // when the popup is too narrow to keep it after the identity.
     let location = fit_field(&entry.location, width.saturating_sub(identity_width));
     let location_w = display_width(&location);
     let mut spans = vec![
@@ -1134,7 +1141,7 @@ fn entry_lines(
     if location_w > 0 {
         spans.push(Span::styled(
             location,
-            Style::default().fg(theme.text_inactive),
+            Style::default().fg(theme.text_muted),
         ));
     }
     let mut lines = vec![Line::from(spans).style(line_style)];
@@ -1179,7 +1186,14 @@ fn content_lines(entry: &SwitchEntry, width: usize, icons: &StatusIcons) -> Vec<
     if text.is_empty() {
         return Vec::new();
     }
-    let budget = width.saturating_sub(content_indent(entry, icons));
+    let avail = width.saturating_sub(content_indent(entry, icons));
+    let loc_w = display_width(&entry.location);
+    let reserved = if loc_w > 0 && avail >= loc_w + LOCATION_GAP + MIN_CONTENT_WIDTH {
+        loc_w + LOCATION_GAP
+    } else {
+        0
+    };
+    let budget = avail.saturating_sub(reserved);
     wrap_flow(text, budget, budget)
 }
 
@@ -2163,6 +2177,28 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_d_quits_only_when_query_is_empty() {
+        let mut s = state(vec![entry("%1")]);
+        assert_eq!(
+            handle_key(&mut s, ctrl(KeyCode::Char('d'))),
+            KeyOutcome::Quit
+        );
+
+        s.query.push('a');
+        assert_eq!(
+            handle_key(&mut s, ctrl(KeyCode::Char('d'))),
+            KeyOutcome::Continue
+        );
+        assert_eq!(s.query.chars(), &['a']);
+
+        s.query.clear();
+        assert_eq!(
+            handle_key(&mut s, ctrl(KeyCode::Char('d'))),
+            KeyOutcome::Quit
+        );
+    }
+
+    #[test]
     fn esc_and_ctrl_c_quit_without_jumping() {
         let mut state = state(vec![entry("%1")]);
         assert_eq!(handle_key(&mut state, key(KeyCode::Esc)), KeyOutcome::Quit);
@@ -2364,8 +2400,8 @@ mod tests {
         assert_snapshot!(render_frame(&state, 60, 6), @"
         >
           ●  claude  project                                  sess
-             and a very long prompt that keeps going and going
-             and going and going
+             and a very long prompt that keeps going and
+             going and going and going
 
         ↑↓ select · click/enter jump · esc close
         ");
@@ -2402,12 +2438,11 @@ mod tests {
     }
 
     #[test]
-    fn location_recedes_in_the_muted_gray() {
-        // The right-aligned session name's fg is the palette's inactive
-        // gray (244) — a clear step under the content's brightness, so
-        // the row reads as content with a quiet tail instead of two
-        // competing bright halves. The window-header gray (249) still
-        // read as a competing right edge next to the near-white prompt.
+    fn location_stands_out_from_preview_text() {
+        // The right-aligned session name uses `text_muted` (252) so it
+        // reads clearly brighter than the preview text below
+        // (`text_inactive`, 244) without competing with the bright repo
+        // label (`text_active`, 255).
         let state = state(vec![entry("%1")]);
         let theme = ColorTheme::default();
         let icons = StatusIcons::default();
@@ -2419,7 +2454,30 @@ mod tests {
         // Row 1 is the entry's line (query 0). The location "sess"
         // (4 cols) ends at the inner edge (column 78), so it starts at
         // column 75.
-        assert_eq!(terminal.backend().buffer()[(75, 1)].fg, theme.text_inactive);
+        assert_eq!(terminal.backend().buffer()[(75, 1)].fg, theme.text_muted);
+    }
+
+    #[test]
+    fn preview_wraps_before_session_label_column() {
+        let icons = StatusIcons::default();
+        let mut info = make_info(AgentType::Claude, PaneStatus::Running, "%1");
+        info.tmux_session = "WE-1946 - Catalog Index".into();
+        info.prompt =
+            "I added four links to WE-2042 and WE-2043 in Jira and updated the graph file to show them."
+                .into();
+        let entry = entry_from_info(&info);
+        let width = 80;
+        let lines = content_lines(&entry, width, &icons);
+        assert!(lines.len() >= 2, "long prompt should wrap across lines");
+        let indent = content_indent(&entry, &icons);
+        let max_allowed = width - display_width(&entry.location) - LOCATION_GAP;
+        for line in &lines {
+            assert!(
+                indent + display_width(line) <= max_allowed,
+                "wrapped line {line:?} encroached into session-label column (used {} > {max_allowed})",
+                indent + display_width(line)
+            );
+        }
     }
 
     #[test]
@@ -2652,9 +2710,9 @@ mod tests {
         assert_snapshot!(render_frame(&state, 40, 8), @"
         >
           ●  claude  project              sess
-             alpha beta gamma delta epsilon
-             zeta eta theta iota kappa
-
+             alpha beta gamma delta
+             epsilon zeta eta theta
+             iota kappa
 
 
         ↑↓ select · enter jump · esc close
@@ -2864,8 +2922,8 @@ mod tests {
         assert_snapshot!(render_frame(&narrow, 46, 6), @"
         >
           ●  claude  project                    sess
-             a long preview title that keeps going
-             and going
+             a long preview title that keeps
+             going and going
 
         ↑↓ select · click/enter jump · esc close
         ");
