@@ -128,6 +128,13 @@ const MRU_OPTION: &str = "@sidebar_switch_mru";
 /// covers any real agent set and keeps the option trivially small.
 const MRU_MAX: usize = 32;
 
+/// Left-edge marker for flagged ("inbox pin") entries — matches the
+/// sidebar's `┃` gutter (`ui::panes::row`).
+const FLAG_MARKER: &str = "┃";
+/// Display width reserved for the flag gutter: the marker column plus its
+/// trailing space.
+const FLAG_GUTTER_WIDTH: usize = 2;
+
 /// One switcher row: the identity the jump needs (the pane id) plus the
 /// agent's state and the renderable fields; the searchable set is the
 /// row's visible vocabulary only (see [`SwitchEntry::haystack`]).
@@ -143,6 +150,10 @@ struct SwitchEntry {
     /// the entry: a flagged agent leads the list (see
     /// [`SwitchState::refresh`]).
     attention: PaneAttention,
+    /// The `@pane_flagged` inbox pin from the snapshot — renders the
+    /// orange `┃` left-gutter marker on the identity line, matching the
+    /// sidebar's rows.
+    flagged: bool,
     /// The tmux session name, right-aligned at the top of the entry block
     /// in the muted gray: the pane's place in tmux's own hierarchy. The
     /// window level was dropped — `session › index:name` on every row read
@@ -237,6 +248,7 @@ fn entry_from_info(info: &PaneInfo) -> SwitchEntry {
         agent: info.agent.clone(),
         status: info.status.clone(),
         attention: info.attention,
+        flagged: info.flagged,
         location,
         repo_label,
         title,
@@ -1066,17 +1078,25 @@ fn entry_lines(
         line_style = line_style.bg(bg);
     }
 
-    // The identity line: the status icon leads (color mirrors the sidebar's
-    // status row, ui::panes::row::status: a Running entry rides the spinner
-    // pulse, an attention flag overrides with its own ramp, the plain status
-    // color is the fallback), then the agent label and repo/worktree, padded
+    // The identity line: the flag gutter leads (`┃` in the flag color
+    // when pinned, blank otherwise — matching the sidebar's rows), then
+    // the status icon (color mirrors the sidebar's status row,
+    // ui::panes::row::status: a Running entry rides the spinner pulse, an
+    // attention flag overrides with its own ramp, the plain status color
+    // is the fallback), then the agent label and repo/worktree, padded
     // out to the location's slot, then the location.
+    let (marker_char, marker_style) = if entry.flagged {
+        (FLAG_MARKER, Style::default().fg(theme.flag))
+    } else {
+        (" ", Style::default())
+    };
     let running_pulse = (entry.status == PaneStatus::Running)
         .then(|| Color::Indexed(SPINNER_PULSE[spinner_frame % SPINNER_PULSE.len()]));
     let icon_color = running_pulse
         .or_else(|| theme.attention_color(entry.attention, spinner_frame))
         .unwrap_or_else(|| theme.status_color(&entry.status));
-    let identity_width = display_width(icons.status_icon(&entry.status))
+    let identity_width = FLAG_GUTTER_WIDTH
+        + display_width(icons.status_icon(&entry.status))
         + 2
         + display_width(entry.agent.label())
         + 2
@@ -1088,6 +1108,8 @@ fn entry_lines(
     let location = fit_field(&entry.location, width.saturating_sub(identity_width));
     let location_w = display_width(&location);
     let mut spans = vec![
+        Span::styled(marker_char, marker_style),
+        Span::styled(" ", Style::default()),
         Span::styled(
             icons.status_icon(&entry.status).to_string(),
             Style::default().fg(icon_color),
@@ -1137,11 +1159,11 @@ fn entry_lines(
     lines
 }
 
-/// The indent the message content sits at: the status icon plus its
-/// spacer, so the content starts under the agent label — the entry reads
-/// as identity on top with the message below it.
+/// The indent the message content sits at: the flag gutter plus the
+/// status icon and its spacer, so the content starts under the agent
+/// label — the entry reads as identity on top with the message below it.
 fn content_indent(entry: &SwitchEntry, icons: &StatusIcons) -> usize {
-    display_width(icons.status_icon(&entry.status)) + 2
+    FLAG_GUTTER_WIDTH + display_width(icons.status_icon(&entry.status)) + 2
 }
 
 /// The message content of an entry at `width`: the last prompt when one
@@ -1515,9 +1537,9 @@ mod tests {
         buffer_to_string(terminal.backend().buffer())
     }
 
-    /// The fg of the first results-row cell — the status icon glyph
-    /// leading the row (the one-column padding owns column 0, the query
-    /// line row 0, so the icon cell is (1, 1)).
+    /// The fg of the first results-row status icon glyph (the one-column
+    /// padding owns column 0, the flag gutter owns columns 1..=2, and the
+    /// query line owns row 0, so the icon cell is (3, 1)).
     fn icon_fg(state: &SwitchState, frame: usize) -> Color {
         let theme = ColorTheme::default();
         let icons = StatusIcons::default();
@@ -1526,7 +1548,7 @@ mod tests {
         terminal
             .draw(|f| draw(f, state, &theme, &icons, frame))
             .unwrap();
-        terminal.backend().buffer()[(1, 1)].fg
+        terminal.backend().buffer()[(1 + FLAG_GUTTER_WIDTH as u16, 1)].fg
     }
 
     fn buffer_to_string(buf: &Buffer) -> String {
@@ -2266,10 +2288,10 @@ mod tests {
         let state = state(vec![entry_from_info(&claude), entry_from_info(&codex)]);
         assert_snapshot!(render_frame(&state, 80, 10), @"
         >
-        ●  claude  project                                                        sess
-           add a quick switcher
-        ○  codex  other-repo (wt)                                                 sess
-           build
+          ●  claude  project                                                      sess
+             add a quick switcher
+          ○  codex  other-repo (wt)                                               sess
+             build
 
 
 
@@ -2289,8 +2311,8 @@ mod tests {
         state.query_changed();
         assert_snapshot!(render_frame(&state, 80, 10), @"
         > swi
-        ●  claude  project                                                        sess
-           fix the switcher
+          ●  claude  project                                                      sess
+             fix the switcher
 
 
 
@@ -2341,9 +2363,9 @@ mod tests {
         let state = state(vec![entry_from_info(&claude)]);
         assert_snapshot!(render_frame(&state, 60, 6), @"
         >
-        ●  claude  project                                    sess
-           and a very long prompt that keeps going and going and
-           going and going
+          ●  claude  project                                  sess
+             and a very long prompt that keeps going and going
+             and going and going
 
         ↑↓ select · click/enter jump · esc close
         ");
@@ -2428,10 +2450,10 @@ mod tests {
         let state = state(vec![entry_from_info(&done), entry_from_info(&waiting)]);
         assert_snapshot!(render_frame(&state, 80, 10), @"
         >
-        ○  claude  project                                                        sess
-           wrote the docs
-        ◐  codex  project                                                         sess
-           needs input
+          ○  claude  project                                                      sess
+             wrote the docs
+          ◐  codex  project                                                       sess
+             needs input
 
 
 
@@ -2629,9 +2651,9 @@ mod tests {
         let state = state(vec![entry_from_info(&claude)]);
         assert_snapshot!(render_frame(&state, 40, 8), @"
         >
-        ●  claude  project                sess
-           alpha beta gamma delta epsilon
-           zeta eta theta iota kappa
+          ●  claude  project              sess
+             alpha beta gamma delta epsilon
+             zeta eta theta iota kappa
 
 
 
@@ -2833,19 +2855,81 @@ mod tests {
         ));
         assert_snapshot!(render_frame(&wide, 80, 6), @"
         >
-        ●  claude  project                                                        sess
-           a long preview title that keeps going and going
+          ●  claude  project                                                      sess
+             a long preview title that keeps going and going
 
 
         ↑↓ select · click/enter jump · esc close
         ");
         assert_snapshot!(render_frame(&narrow, 46, 6), @"
         >
-        ●  claude  project                      sess
-           a long preview title that keeps going
-           and going
+          ●  claude  project                    sess
+             a long preview title that keeps going
+             and going
 
         ↑↓ select · click/enter jump · esc close
         ");
+    }
+
+    // ─── flagged gutter marker ───────────────────────────────────────
+
+    #[test]
+    fn flagged_entry_renders_flag_marker_on_identity_line_only() {
+        let mut flagged = make_info(AgentType::Claude, PaneStatus::Running, "%1");
+        flagged.flagged = true;
+        flagged.prompt = "come back to this".into();
+        let mut plain = make_info(AgentType::Codex, PaneStatus::Idle, "%2");
+        plain.prompt = "not pinned".into();
+        let s = state(vec![entry_from_info(&flagged), entry_from_info(&plain)]);
+
+        assert_snapshot!(render_frame(&s, 80, 8), @"
+        >
+        ┃ ●  claude  project                                                      sess
+             come back to this
+          ○  codex  project                                                       sess
+             not pinned
+
+
+        ↑↓ select · click/enter jump · esc close
+        ");
+
+        let theme = ColorTheme::default();
+        let icons = StatusIcons::default();
+        let backend = TestBackend::new(80, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &s, &theme, &icons, 0)).unwrap();
+        let buf = terminal.backend().buffer();
+
+        // Flagged + selected identity line: orange `┃` with selection bg.
+        assert_eq!(buf[(1, 1)].symbol(), FLAG_MARKER);
+        assert_eq!(buf[(1, 1)].fg, theme.flag);
+        assert_eq!(buf[(1, 1)].bg, theme.selection_bg);
+        // Content line stays blank in the gutter (matching the sidebar).
+        assert_eq!(buf[(1, 2)].symbol(), " ");
+        // Unflagged row keeps a blank gutter.
+        assert_eq!(buf[(1, 3)].symbol(), " ");
+        assert_ne!(buf[(1, 3)].fg, theme.flag);
+    }
+
+    #[test]
+    fn flagged_unselected_entry_renders_flag_marker_without_selection_bg() {
+        let mut plain = make_info(AgentType::Claude, PaneStatus::Running, "%1");
+        plain.prompt = "first".into();
+        let mut flagged = make_info(AgentType::Codex, PaneStatus::Idle, "%2");
+        flagged.flagged = true;
+        flagged.prompt = "pinned".into();
+        let s = state(vec![entry_from_info(&plain), entry_from_info(&flagged)]);
+
+        let theme = ColorTheme::default();
+        let icons = StatusIcons::default();
+        let backend = TestBackend::new(80, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &s, &theme, &icons, 0)).unwrap();
+        let buf = terminal.backend().buffer();
+
+        // Row 3 is the second (unselected, flagged) entry's identity line.
+        assert_eq!(buf[(1, 3)].symbol(), FLAG_MARKER);
+        assert_eq!(buf[(1, 3)].fg, theme.flag);
+        assert_ne!(buf[(1, 3)].bg, theme.selection_bg);
     }
 }
