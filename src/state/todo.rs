@@ -4238,6 +4238,7 @@ mod tests {
         state.layout.pane_row_targets = vec![crate::state::layout::RowTarget {
             pane_id: "%1".into(),
             is_window: false,
+            collapsed_group: None,
         }];
         state.global.selected_pane_row = 0;
         state

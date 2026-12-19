@@ -28,6 +28,35 @@ pub struct RowTarget {
     /// pane. `pane_id` is the window's active pane either way. Used by
     /// activation to jump without summoning a sidebar into the window.
     pub is_window: bool,
+    /// `Some(group_name)` when this row represents a collapsed group
+    /// header. Keyboard navigation can land on it and `z` expands it;
+    /// `pane_id` is empty.
+    pub collapsed_group: Option<String>,
+}
+
+impl RowTarget {
+    /// Construct a selectable row target for an agent pane or window.
+    pub fn pane(pane_id: String, is_window: bool) -> Self {
+        Self {
+            pane_id,
+            is_window,
+            collapsed_group: None,
+        }
+    }
+
+    /// Construct a selectable row target for a collapsed group header.
+    pub fn collapsed_group(name: String) -> Self {
+        Self {
+            pane_id: String::new(),
+            is_window: false,
+            collapsed_group: Some(name),
+        }
+    }
+
+    /// Whether this target represents a collapsed group header.
+    pub fn is_collapsed_group(&self) -> bool {
+        self.collapsed_group.is_some()
+    }
 }
 
 /// One tappable option row inside the remove-confirm dialog (M-03
@@ -76,9 +105,9 @@ impl ConnectionClickTarget {
 }
 
 /// One visible group header in the rendered list: the group's name and
-/// the index of its first selectable row in `pane_row_targets`. Used by
-/// `[` / `]` group jumps and by collapse (a collapsed group has no rows,
-/// so it is not recorded here).
+/// the index of its first selectable row in `pane_row_targets` (for a
+/// collapsed group, the collapsed header row itself). Used by `[` / `]`
+/// group jumps and by collapse.
 #[derive(Debug, Clone)]
 pub struct GroupStart {
     pub name: String,
@@ -157,8 +186,8 @@ pub struct FrameLayout {
     /// matches `GlobalState::selected_pane_row`.
     pub pane_row_targets: Vec<RowTarget>,
     /// Visible group headers in render order, with the first selectable
-    /// row index of each. Collapsed groups contribute no rows and are
-    /// therefore absent. Used by `[` / `]` and collapse.
+    /// row index of each (a collapsed group's header is its own row).
+    /// Used by `[` / `]` and collapse.
     pub group_starts: Vec<GroupStart>,
     /// Maps each rendered text line in the agents panel back to a row in
     /// `pane_row_targets`. `None` for header/blank lines that should not
@@ -320,14 +349,19 @@ impl AppState {
             self.global.mark_repo_filter_reset_pending();
         }
 
-        // Remember which pane the cursor was on before the target list is
-        // rebuilt, so a rebuild that still contains it can keep the cursor
-        // there instead of clamping to an unrelated index.
-        let previous_pane_id = self
+        // Remember which pane or collapsed group header the cursor was on
+        // before the target list is rebuilt, so a rebuild that still
+        // contains it can keep the cursor there instead of clamping to an
+        // unrelated index.
+        let previous_target = self
             .layout
             .pane_row_targets
-            .get(self.global.selected_pane_row)
+            .get(self.global.selected_pane_row);
+        let previous_pane_id = previous_target
+            .filter(|target| !target.is_collapsed_group())
             .map(|target| target.pane_id.clone());
+        let previous_collapsed_group =
+            previous_target.and_then(|target| target.collapsed_group.clone());
         // Also remember where in its group that pane sat: when the pane
         // is gone after the rebuild, the cursor re-anchors by position
         // within the same group instead of clamping to the global last
@@ -357,9 +391,8 @@ impl AppState {
             all_windows: &self.other_windows,
         };
         // The two exits must agree on `collapsed_cursor_group` (audit
-        // 2026-11-21 F-13). The park exists so `z` can resolve a fold
-        // when every row is hidden *behind folds* — see the empty-list
-        // exit below for when it survives.
+        // 2026-11-21 F-13). Collapsed groups now contribute a selectable
+        // header row, so a fold no longer empties `pane_row_targets`.
         for group in &self.repo_groups {
             // The per-row matchers are the same `search_matches_*` the
             // renderer passes, over the same lowered query.
@@ -371,12 +404,6 @@ impl AppState {
                 |window| self.search_matches_window(&query_lower, window),
             );
             if !plan.passes_repo_filter {
-                continue;
-            }
-            // Collapsed groups render their header but no rows. They are
-            // not selectable and contribute nothing to the target list or
-            // the header counts.
-            if plan.collapsed {
                 continue;
             }
             // The agreed row order — `ordered_group_rows` over the
@@ -391,16 +418,23 @@ impl AppState {
                 name: group.name.clone(),
                 row_start: self.layout.pane_row_targets.len(),
             });
+            // Collapsed groups render their header as a single selectable
+            // row so keyboard navigation can land on it and `z` can expand
+            // it without falling back to `Z`.
+            if plan.collapsed {
+                self.layout
+                    .pane_row_targets
+                    .push(RowTarget::collapsed_group(group.name.clone()));
+                continue;
+            }
             for row in rows {
                 let target = match row {
-                    crate::group::GroupRow::Agent((pane, _)) => RowTarget {
-                        pane_id: pane.pane_id.clone(),
-                        is_window: false,
-                    },
-                    crate::group::GroupRow::Window(window) => RowTarget {
-                        pane_id: window.pane_id.clone(),
-                        is_window: true,
-                    },
+                    crate::group::GroupRow::Agent((pane, _)) => {
+                        RowTarget::pane(pane.pane_id.clone(), false)
+                    }
+                    crate::group::GroupRow::Window(window) => {
+                        RowTarget::pane(window.pane_id.clone(), true)
+                    }
                 };
                 self.layout.pane_row_targets.push(target);
             }
@@ -408,41 +442,32 @@ impl AppState {
 
         let len = self.layout.pane_row_targets.len();
         if len == 0 {
-            // No rows to select — reset the cursor so a later, larger view
-            // cannot inherit a stale index and auto-scroll down to it. The
-            // parked group survives only while it still names a group this
-            // view can reopen: it must be folded and still pass the repo
-            // filter. Requiring the filter pass keeps both ends honest —
-            // collapsing the filtered-in group with `z` used to have its
-            // park wiped by the *other* repos' filter misses, killing `z`
-            // (audit B-36); a park naming a group the filter hides points
-            // into a list that is not coming back on this view (audit
-            // 2026-11-21 F-13), and a search that emptied every passing
-            // group is not fold-made either.
             self.global.selected_pane_row = 0;
-            let park_reopenable = self.collapsed_cursor_group.as_ref().is_some_and(|name| {
-                self.global.collapsed_groups.contains(name)
-                    && self.global.repo_filter.matches_group(name)
-            });
-            if !park_reopenable {
-                self.collapsed_cursor_group = None;
-            }
+            self.collapsed_cursor_group = None;
             return;
         }
         // The cursor ends up on a visible row from here on, so a group
         // parked behind the folds is no longer needed.
         self.collapsed_cursor_group = None;
-        // Keep the cursor on the same pane when it survives the rebuild
-        // (search typing, status changes, refreshes). During an active
-        // search, a cursor whose pane fell out of the result set moves to
-        // the first match instead of clamping to the last row, which is
-        // where the old clamp left it.
+        // Keep the cursor on the same pane (or collapsed group header)
+        // when it survives the rebuild (search typing, status changes,
+        // refreshes). During an active search, a cursor whose row fell out
+        // of the result set moves to the first match instead of clamping
+        // to the last row.
         if let Some(previous) = previous_pane_id
             && let Some(index) = self
                 .layout
                 .pane_row_targets
                 .iter()
-                .position(|target| target.pane_id == previous)
+                .position(|target| !target.is_collapsed_group() && target.pane_id == previous)
+        {
+            self.global.selected_pane_row = index;
+            return;
+        }
+        if let Some(previous_group) = previous_collapsed_group
+            && let Some(index) = self.layout.pane_row_targets.iter().position(|target| {
+                target.collapsed_group.as_deref() == Some(previous_group.as_str())
+            })
         {
             self.global.selected_pane_row = index;
             return;
@@ -597,6 +622,9 @@ impl AppState {
             let Some(target) = self.layout.pane_row_targets.get(index) else {
                 continue;
             };
+            if target.is_collapsed_group() {
+                continue;
+            }
             let attention = if target.is_window {
                 window_attention
                     .get(target.pane_id.as_str())
@@ -649,20 +677,27 @@ impl AppState {
         let all_expanded = visible
             .iter()
             .all(|name| !self.global.collapsed_groups.contains(name));
+        let previous_group = self.selected_group_name();
         if all_expanded {
-            if let Some(name) = self.selected_group_name() {
-                self.collapsed_cursor_group = Some(name);
-            }
             self.global.collapsed_groups.extend(visible);
             self.global.queue_collapsed_save();
             self.rebuild_row_targets();
+            if let Some(name) = previous_group
+                && let Some(start) = self
+                    .layout
+                    .group_starts
+                    .iter()
+                    .find(|group| group.name == name)
+            {
+                self.global.selected_pane_row = start.row_start;
+                self.scrolls.panes.follow_selection = true;
+            }
             return true;
         }
-        let parked = self.collapsed_cursor_group.clone();
         self.global.collapsed_groups.clear();
         self.global.queue_collapsed_save();
         self.rebuild_row_targets();
-        if let Some(name) = parked
+        if let Some(name) = previous_group
             && let Some(start) = self
                 .layout
                 .group_starts
@@ -670,14 +705,14 @@ impl AppState {
                 .find(|group| group.name == name)
         {
             self.global.selected_pane_row = start.row_start;
+            self.scrolls.panes.follow_selection = true;
         }
         true
     }
 
     /// Collapse or expand the group containing the current selection.
-    /// After collapsing, the old selection pane is gone, so the rebuild
-    /// keeps the cursor at the same index — which is now the first row of
-    /// the next group (or the last row when the collapsed group was last).
+    /// When collapsing, the cursor stays on the group's collapsed header;
+    /// when expanding, the cursor lands on the group's first item.
     pub fn toggle_selected_group_collapse(&mut self) -> bool {
         let Some(name) = self.selected_group_name() else {
             return false;
@@ -689,29 +724,17 @@ impl AppState {
     /// straight from the header's hit rect (see
     /// [`GroupHeaderTarget`]); the keyboard path resolves the
     /// selection's group first, via
-    /// [`Self::toggle_selected_group_collapse`]. The rebuild shifts the
-    /// cursor the same way the keyboard path does.
+    /// [`Self::toggle_selected_group_collapse`]. When the cursor was in
+    /// the toggled group, it lands on the collapsed header after folding
+    /// and on the group's first item after expanding.
     pub fn toggle_group_collapse(&mut self, name: &str) -> bool {
-        let collapsing = !self.global.collapsed_groups.contains(name);
-        // When the fold takes the cursor's own group, remember it: with
-        // no visible row left, the cursor has no group to resolve
-        // against and `z` would go dead (the pre-park bug behind
-        // "collapse everything and the keyboard stops working").
-        if collapsing && self.selected_group_name().as_deref() == Some(name) {
-            self.collapsed_cursor_group = Some(name.to_string());
-        }
-        // Reopening the parked group moves the cursor onto the fold's
-        // first line — vim's `za` on a closed fold — instead of the
-        // rebuild's clamp to the last row of the list.
-        let reopen_parked = !collapsing
-            && self.current_group_index().is_none()
-            && self.collapsed_cursor_group.as_deref() == Some(name);
+        let cursor_in_group = self.selected_group_name().as_deref() == Some(name);
         if !self.global.collapsed_groups.remove(name) {
             self.global.collapsed_groups.insert(name.to_string());
         }
         self.global.queue_collapsed_save();
         self.rebuild_row_targets();
-        if reopen_parked
+        if cursor_in_group
             && let Some(start) = self
                 .layout
                 .group_starts
@@ -719,6 +742,7 @@ impl AppState {
                 .find(|group| group.name == name)
         {
             self.global.selected_pane_row = start.row_start;
+            self.scrolls.panes.follow_selection = true;
         }
         true
     }
@@ -787,7 +811,7 @@ impl AppState {
             .layout
             .pane_row_targets
             .iter()
-            .position(|target| target.pane_id == event.pane_id)
+            .position(|target| !target.is_collapsed_group() && target.pane_id == event.pane_id)
         {
             // The click hands the keyboard to the agents panel: close
             // the TODO edit / add line the way every other focus change
@@ -1442,8 +1466,8 @@ mod tests {
                 .iter()
                 .map(|t| t.pane_id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["%2"],
-            "the fold rebuilds the target list"
+            vec!["", "%2"],
+            "the fold rebuilds the target list with the collapsed header"
         );
 
         // The collapsed header re-registers as a target on the next
@@ -1522,18 +1546,22 @@ mod tests {
     }
 
     #[test]
-    fn a_fold_emptied_list_keeps_the_parked_group() {
-        // Audit 2026-11-21 F-13: the fold-made empty list is exactly
-        // what the park survives for — `z` still resolves the fold.
+    fn a_fold_emptied_list_keeps_selectable_collapsed_headers() {
         let mut state = two_group_state();
-        state.collapsed_cursor_group = Some("backend".into());
         state.global.collapsed_groups.insert("backend".into());
         state.global.collapsed_groups.insert("frontend".into());
 
         state.rebuild_row_targets();
 
-        assert!(state.layout.pane_row_targets.is_empty());
-        assert_eq!(state.collapsed_cursor_group.as_deref(), Some("backend"));
+        assert_eq!(
+            state
+                .layout
+                .pane_row_targets
+                .iter()
+                .map(|t| t.collapsed_group.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("backend"), Some("frontend")]
+        );
     }
 
     #[test]
@@ -1552,26 +1580,24 @@ mod tests {
     }
 
     #[test]
-    fn park_survives_when_its_group_folds_and_still_passes_the_filter() {
+    fn filtered_collapsed_group_remains_selectable_and_reopenable() {
         let mut state = two_group_state();
-        state.collapsed_cursor_group = Some("backend".into());
         state.global.collapsed_groups.insert("backend".into());
-        // frontend is filtered out while backend sits folded: backend
-        // itself still passes the filter and folding it is what emptied
-        // the list, so the park stays alive — `z` reopens it. The other
-        // repos' filter misses used to poison the emptiness check and
-        // clear the park, killing `z` (audit B-36).
         state.global.repo_filter = RepoFilter::Repo("backend".into());
 
         state.rebuild_row_targets();
 
-        assert!(state.layout.pane_row_targets.is_empty());
-        assert_eq!(state.collapsed_cursor_group.as_deref(), Some("backend"));
+        assert_eq!(state.layout.pane_row_targets.len(), 1);
+        assert_eq!(
+            state.layout.pane_row_targets[0].collapsed_group.as_deref(),
+            Some("backend")
+        );
 
-        // And the park still resolves: `z` reopens the folded group.
+        // `z` reopens the folded group and selects its first row.
         assert!(state.toggle_selected_group_collapse());
-        assert!(!state.layout.pane_row_targets.is_empty());
+        assert_eq!(state.layout.pane_row_targets.len(), 1);
         assert!(!state.is_group_collapsed("backend"));
+        assert_eq!(state.layout.pane_row_targets[0].pane_id, "%1");
     }
 
     #[test]
@@ -1580,16 +1606,19 @@ mod tests {
         state.collapsed_cursor_group = Some("frontend".into());
         state.global.collapsed_groups.insert("backend".into());
         state.global.collapsed_groups.insert("frontend".into());
-        // frontend is folded but the filter hides it (backend passes and
-        // is what keeps the filter live — a filter naming a dead repo
-        // would reset here): the parked name points into a list this
-        // view will not show, so it is stale (audit 2026-11-21 F-13)
-        // and must not survive.
         state.global.repo_filter = RepoFilter::Repo("backend".into());
 
         state.rebuild_row_targets();
 
-        assert!(state.layout.pane_row_targets.is_empty());
+        assert_eq!(
+            state
+                .layout
+                .pane_row_targets
+                .iter()
+                .map(|t| t.collapsed_group.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("backend")]
+        );
         assert_eq!(state.collapsed_cursor_group, None);
     }
 
@@ -1798,8 +1827,8 @@ mod tests {
                 .iter()
                 .map(|t| t.pane_id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["%1"],
-            "the backend session keeps its row"
+            vec!["%1", ""],
+            "the backend session keeps its row and frontend folds to its header"
         );
     }
 

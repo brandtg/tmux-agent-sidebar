@@ -687,6 +687,7 @@ impl AppState {
             .layout
             .pane_row_targets
             .get(self.global.selected_pane_row)
+            .filter(|t| !t.is_collapsed_group())
         else {
             self.set_flash_error("spawn: no pane selected");
             return;

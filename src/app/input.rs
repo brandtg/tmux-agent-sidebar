@@ -825,14 +825,17 @@ mod tests {
             RowTarget {
                 pane_id: "%1".into(),
                 is_window: false,
+                collapsed_group: None,
             },
             RowTarget {
                 pane_id: "%2".into(),
                 is_window: false,
+                collapsed_group: None,
             },
             RowTarget {
                 pane_id: "%3".into(),
                 is_window: false,
+                collapsed_group: None,
             },
         ];
         state.global.selected_pane_row = 0;
@@ -1420,8 +1423,13 @@ mod tests {
         assert_eq!(target_ids(&state), vec!["%1", "%2", "%3"]);
 
         handle_key_event(key(KeyCode::Char('z')), &mut state);
-        assert_eq!(target_ids(&state), vec!["%3"]);
+        assert_eq!(target_ids(&state), vec!["", "%3"]);
         assert!(state.is_group_collapsed("backend"));
+        assert_eq!(state.global.selected_pane_row, 0);
+        assert_eq!(
+            state.layout.pane_row_targets[0].collapsed_group.as_deref(),
+            Some("backend")
+        );
         assert_eq!(
             state
                 .layout
@@ -1429,12 +1437,13 @@ mod tests {
                 .iter()
                 .map(|g| (g.name.as_str(), g.row_start))
                 .collect::<Vec<_>>(),
-            vec![("frontend", 0)]
+            vec![("backend", 0), ("frontend", 1)]
         );
 
         handle_key_event(key(KeyCode::Char('Z')), &mut state);
         assert_eq!(target_ids(&state), vec!["%1", "%2", "%3"]);
         assert!(!state.is_group_collapsed("backend"));
+        assert_eq!(state.global.selected_pane_row, 0);
     }
 
     #[test]
@@ -1448,37 +1457,71 @@ mod tests {
         handle_key_event(key(KeyCode::Char('z')), &mut state);
 
         assert!(state.is_group_collapsed("backend"));
-        assert_eq!(target_ids(&state), vec!["%3"]);
+        assert_eq!(target_ids(&state), vec!["", "%3"]);
+        assert_eq!(
+            state.layout.pane_row_targets[0].collapsed_group.as_deref(),
+            Some("backend")
+        );
+    }
+
+    #[test]
+    fn j_k_selects_collapsed_group_and_z_expands_to_first_item() {
+        let mut state = state_with_search_groups();
+        assert_eq!(target_ids(&state), vec!["%1", "%2", "%3"]);
+
+        // Collapse backend; cursor stays on backend's collapsed header.
+        handle_key_event(key(KeyCode::Char('z')), &mut state);
+        assert!(state.is_group_collapsed("backend"));
+        assert_eq!(state.global.selected_pane_row, 0);
+
+        // Move down to frontend's item, then back up to collapsed backend.
+        handle_key_event(key(KeyCode::Char('j')), &mut state);
+        assert_eq!(state.global.selected_pane_row, 1);
+        assert_eq!(state.selected_pane().unwrap().pane_id, "%3");
+
+        handle_key_event(key(KeyCode::Char('k')), &mut state);
+        assert_eq!(state.global.selected_pane_row, 0);
+        assert_eq!(
+            state.layout.pane_row_targets[0].collapsed_group.as_deref(),
+            Some("backend")
+        );
+
+        // Expanding focuses the first item of the expanded group (%1).
+        handle_key_event(key(KeyCode::Char('z')), &mut state);
+        assert!(!state.is_group_collapsed("backend"));
+        assert_eq!(state.global.selected_pane_row, 0);
+        assert_eq!(state.selected_pane().unwrap().pane_id, "%1");
     }
 
     #[test]
     fn z_reopens_the_parked_group_after_collapsing_everything() {
-        // Folding every group leaves the cursor with no visible row, and
-        // `group_starts` holds only groups with rows — without the park,
-        // the keyboard went dead there and a click was the only way back.
+        // Folding every group leaves each group as a selectable header
+        // row so keyboard navigation stays alive and `z` reopens the
+        // selected fold directly onto its first item.
         let mut state = state_with_search_groups();
 
         handle_key_event(key(KeyCode::Char('z')), &mut state);
+        assert_eq!(state.global.selected_pane_row, 0);
+        handle_key_event(key(KeyCode::Char('j')), &mut state);
+        assert_eq!(state.global.selected_pane_row, 1);
         handle_key_event(key(KeyCode::Char('z')), &mut state);
-        assert!(
-            state.layout.pane_row_targets.is_empty(),
-            "both groups folded"
-        );
+        assert_eq!(target_ids(&state), vec!["", ""]);
 
         handle_key_event(key(KeyCode::Char('z')), &mut state);
         assert!(
             !state.is_group_collapsed("frontend"),
-            "the group that swallowed the cursor reopens"
+            "the selected collapsed group reopens"
         );
         assert!(
             state.is_group_collapsed("backend"),
             "the untouched fold stays"
         );
-        assert_eq!(target_ids(&state), vec!["%3"]);
+        assert_eq!(target_ids(&state), vec!["", "%3"]);
         assert_eq!(
-            state.global.selected_pane_row, 0,
+            state.global.selected_pane_row, 1,
             "the cursor lands on the reopened fold's first row, vim-za style"
         );
+        assert_eq!(state.selected_pane().unwrap().pane_id, "%3");
     }
 
     #[test]
@@ -1486,15 +1529,22 @@ mod tests {
         let mut state = state_with_search_groups();
         state.global.selected_pane_row = 2; // %3, the frontend row
 
-        // From a fully expanded list, Z folds everything.
+        // From a fully expanded list, Z folds everything and leaves the
+        // cursor on frontend's collapsed header.
         handle_key_event(key(KeyCode::Char('Z')), &mut state);
-        assert!(state.layout.pane_row_targets.is_empty());
+        assert_eq!(target_ids(&state), vec!["", ""]);
         assert!(state.is_group_collapsed("backend"));
         assert!(state.is_group_collapsed("frontend"));
+        assert_eq!(state.global.selected_pane_row, 1);
 
         handle_key_event(key(KeyCode::Char('z')), &mut state);
-        assert_eq!(target_ids(&state), vec!["%3"], "the cursor's group reopens");
+        assert_eq!(
+            target_ids(&state),
+            vec!["", "%3"],
+            "the cursor's group reopens"
+        );
         assert!(state.is_group_collapsed("backend"));
+        assert_eq!(state.selected_pane().unwrap().pane_id, "%3");
 
         // One collapsed group flips Z back to expand-all.
         handle_key_event(key(KeyCode::Char('Z')), &mut state);
@@ -1529,15 +1579,19 @@ mod tests {
     }
 
     #[test]
-    fn collapsing_the_last_group_clamps_selection_to_a_visible_row() {
+    fn collapsing_the_last_group_keeps_selection_on_its_header() {
         let mut state = state_with_search_groups();
         state.global.selected_pane_row = 2; // %3, the only frontend row
 
         handle_key_event(key(KeyCode::Char('z')), &mut state);
 
-        assert_eq!(target_ids(&state), vec!["%1", "%2"]);
-        assert_eq!(state.global.selected_pane_row, 1);
-        assert_eq!(state.selected_pane().unwrap().pane_id, "%2");
+        assert_eq!(target_ids(&state), vec!["%1", "%2", ""]);
+        assert_eq!(state.global.selected_pane_row, 2);
+        assert_eq!(
+            state.layout.pane_row_targets[2].collapsed_group.as_deref(),
+            Some("frontend")
+        );
+        assert!(state.selected_pane().is_none());
     }
 
     #[test]
