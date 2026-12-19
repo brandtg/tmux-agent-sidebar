@@ -62,7 +62,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::{
     event::{
@@ -87,7 +87,7 @@ use crate::session::{self, ScannedNames};
 use crate::tmux::{self, AgentType, PaneAttention, PaneInfo, PaneStatus};
 use crate::ui::colors::ColorTheme;
 use crate::ui::icons::StatusIcons;
-use crate::ui::text::{display_width, wrap_flow};
+use crate::ui::text::{display_width, elapsed_label, wrap_flow};
 
 /// How often the pane snapshot rebuilds while the switcher is open. A
 /// quick switcher is a seconds-long interaction; one spawn a second keeps
@@ -166,6 +166,9 @@ struct SwitchEntry {
     /// orange `┃` left-gutter marker on the identity line, matching the
     /// sidebar's rows.
     flagged: bool,
+    /// When the current run started (unix seconds), for the compact elapsed
+    /// cue next to the session name on running entries.
+    started_at: Option<u64>,
     /// The tmux session name, right-aligned at the top of the entry block
     /// in the muted gray: the pane's place in tmux's own hierarchy. The
     /// window level was dropped — `session › index:name` on every row read
@@ -261,6 +264,7 @@ fn entry_from_info(info: &PaneInfo) -> SwitchEntry {
         status: info.status.clone(),
         attention: info.attention,
         flagged: info.flagged,
+        started_at: info.started_at,
         location,
         repo_label,
         title,
@@ -872,6 +876,12 @@ fn draw(
         width: inner.width,
         height: 1,
     };
+    let divider_area = Rect {
+        x: inner.x,
+        y: inner.y + 1,
+        width: inner.width,
+        height: 1,
+    };
     let hints_area = Rect {
         x: inner.x,
         y: inner.y + inner.height.saturating_sub(1),
@@ -880,6 +890,11 @@ fn draw(
     };
 
     draw_input(f, state, query_area, theme);
+    f.render_widget(
+        Paragraph::new("─".repeat(divider_area.width as usize))
+            .style(Style::default().fg(theme.border_inactive)),
+        divider_area,
+    );
     draw_results(f, state, results_area(area), theme, icons, spinner_frame);
     let hints = Paragraph::new(hints_text(hints_area.width as usize))
         .style(Style::default().fg(theme.text_muted));
@@ -905,15 +920,16 @@ fn hints_text(width: usize) -> &'static str {
 
 /// The results window inside the popup: the area inset one column each
 /// side (padding against the tmux popup's own border) minus the query
-/// line (top) and the hints row (bottom). Shared by the draw path and
-/// the mouse handler so a click maps onto exactly what was rendered —
-/// the same geometry draw's frame + hand-split rows produce.
+/// line (top), the divider rule beneath it, and the hints row (bottom).
+/// Shared by the draw path and the mouse handler so a click maps onto
+/// exactly what was rendered — the same geometry draw's frame +
+/// hand-split rows produce.
 fn results_area(term: Rect) -> Rect {
     Rect {
         x: term.x + 1,
-        y: term.y + 1,
+        y: term.y + 2,
         width: term.width.saturating_sub(2),
-        height: term.height.saturating_sub(2),
+        height: term.height.saturating_sub(3),
     }
 }
 
@@ -959,20 +975,52 @@ fn input_window(chars: &[char], cursor: usize, avail: usize) -> (String, u16) {
     (visible, column)
 }
 
-/// The query line: a muted `> ` prompt glyph, the query text, and the
-/// real terminal cursor. Once the query outgrows the row the visible
-/// window slides so the cursor stays inside without overlapping the last
-/// typed character.
+/// Quiet right-aligned count for the query bar: `N/M` while filtering,
+/// `N agent(s)` when unfiltered, empty when there are no agent panes.
+fn match_count_label(state: &SwitchState) -> String {
+    if state.entries.is_empty() {
+        return String::new();
+    }
+    if !state.query.is_empty() {
+        return format!("{}/{}", state.ranked.len(), state.entries.len());
+    }
+    let total = state.entries.len();
+    if total == 1 {
+        "1 agent".to_string()
+    } else {
+        format!("{total} agents")
+    }
+}
+
+/// The query line: a muted `> ` prompt glyph, the query text, a quiet
+/// right-aligned match count, and the real terminal cursor. Once the query
+/// outgrows the available width the visible window slides so the cursor
+/// stays inside without overlapping the last typed character or count.
 fn draw_input(f: &mut Frame, state: &SwitchState, area: Rect, theme: &ColorTheme) {
     let prefix = "> ";
     let prefix_w = prefix.len() as u16;
-    let avail = area.width.saturating_sub(prefix_w) as usize;
+    let count = match_count_label(state);
+    let count_w = display_width(&count);
+    let show_count = count_w > 0 && area.width as usize > prefix_w as usize + count_w + 2;
+    let reserved_right = if show_count { count_w + 1 } else { 0 };
+    let avail = (area.width.saturating_sub(prefix_w) as usize).saturating_sub(reserved_right);
     let (visible, column) = input_window(state.query.chars(), state.query.cursor(), avail);
-    let line = Line::from(vec![
+    let mut spans = vec![
         Span::styled(prefix, Style::default().fg(theme.text_muted)),
-        Span::styled(visible, Style::default().fg(theme.text_active)),
-    ]);
-    f.render_widget(Paragraph::new(line), area);
+        Span::styled(visible.clone(), Style::default().fg(theme.text_active)),
+    ];
+    if show_count {
+        let used = prefix_w as usize + display_width(&visible);
+        let pad = (area.width as usize).saturating_sub(used + count_w);
+        if pad > 0 {
+            spans.push(Span::raw(" ".repeat(pad)));
+        }
+        spans.push(Span::styled(
+            count,
+            Style::default().fg(theme.text_inactive),
+        ));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
     f.set_cursor_position(Position {
         x: area.x + prefix_w + column,
         y: area.y,
@@ -1005,11 +1053,15 @@ fn draw_results(
     let width = area.width as usize;
     let height = area.height as usize;
     let tokens = query_tokens(state.query.chars());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
     for (pos, y, h) in visible_layout(state, icons, width, height) {
         let entry = &state.entries[state.ranked[pos].0];
         let is_selected = pos == state.selected;
         let bg = is_selected.then_some(theme.selection_bg);
-        for (li, line) in entry_lines(entry, width, theme, icons, bg, spinner_frame, &tokens)
+        for (li, line) in entry_lines(entry, width, theme, icons, bg, spinner_frame, &tokens, now)
             .into_iter()
             .enumerate()
         {
@@ -1128,13 +1180,33 @@ fn highlight_spans(
     spans
 }
 
+/// Compact state/recency cue displayed just before the session label on the
+/// right edge of an entry's identity line.
+fn status_cue(entry: &SwitchEntry, theme: &ColorTheme, now: u64) -> Option<(String, Color)> {
+    match entry.attention {
+        PaneAttention::Done => Some(("done".to_string(), theme.status_running)),
+        PaneAttention::Notification => Some(("waiting".to_string(), theme.status_waiting)),
+        PaneAttention::None => match entry.status {
+            PaneStatus::Waiting => Some(("waiting".to_string(), theme.status_waiting)),
+            PaneStatus::Error => Some(("error".to_string(), theme.status_error)),
+            PaneStatus::Running | PaneStatus::Background => {
+                let elapsed = elapsed_label(entry.started_at, now);
+                (!elapsed.is_empty()).then_some((elapsed, theme.text_inactive))
+            }
+            PaneStatus::Idle | PaneStatus::Unknown => None,
+        },
+    }
+}
+
 /// The lines one entry renders: the identity line — the status icon, the
 /// agent label, and the repo/worktree on the left, the tmux session name
-/// right-aligned in `text_muted` — then the message content (the last
-/// prompt, or the session title standing in when none was captured) on
-/// the line below, indented under the agent label and word-wrapped up to
+/// right-aligned in `text_muted` (with an optional compact status/recency
+/// cue just before it) — then the message content (the last prompt, or the
+/// session title standing in when none was captured) on the line below,
+/// indented under the agent label and word-wrapped up to
 /// [`MAX_PREVIEW_LINES`] lines. The selection bar is a per-line background
 /// with a subtle left-edge accent marker when unflagged.
+#[allow(clippy::too_many_arguments)]
 fn entry_lines(
     entry: &SwitchEntry,
     width: usize,
@@ -1143,6 +1215,7 @@ fn entry_lines(
     bg: Option<Color>,
     spinner_frame: usize,
     tokens: &[Vec<char>],
+    now: u64,
 ) -> Vec<Line<'static>> {
     let mut line_style = Style::default();
     if let Some(bg) = bg {
@@ -1181,6 +1254,15 @@ fn entry_lines(
     // when the popup is too narrow to keep it after the identity.
     let location = fit_field(&entry.location, width.saturating_sub(identity_width));
     let location_w = display_width(&location);
+    let cue = status_cue(entry, theme, now).filter(|(label, _)| {
+        let sep_w = if location_w > 0 { 3 } else { 0 };
+        identity_width + display_width(label) + sep_w + location_w < width
+    });
+    let cue_w = cue
+        .as_ref()
+        .map(|(label, _)| display_width(label) + if location_w > 0 { 3 } else { 0 })
+        .unwrap_or(0);
+    let right_w = cue_w + location_w;
     let mut spans = vec![
         Span::styled(marker_char, marker_style),
         Span::styled(" ", Style::default()),
@@ -1201,11 +1283,20 @@ fn entry_lines(
         Style::default().fg(theme.text_active),
         match_style,
     ));
-    if identity_width < width.saturating_sub(location_w) {
+    if identity_width < width.saturating_sub(right_w) {
         spans.push(Span::styled(
-            " ".repeat(width - identity_width - location_w),
+            " ".repeat(width - identity_width - right_w),
             Style::default(),
         ));
+    }
+    if let Some((cue_text, cue_color)) = cue {
+        spans.push(Span::styled(cue_text, Style::default().fg(cue_color)));
+        if location_w > 0 {
+            spans.push(Span::styled(
+                " · ",
+                Style::default().fg(theme.text_inactive),
+            ));
+        }
     }
     if location_w > 0 {
         spans.extend(highlight_spans(
@@ -1657,7 +1748,7 @@ mod tests {
         terminal
             .draw(|f| draw(f, state, &theme, &icons, frame))
             .unwrap();
-        terminal.backend().buffer()[(1 + FLAG_GUTTER_WIDTH as u16, 1)].fg
+        terminal.backend().buffer()[(1 + FLAG_GUTTER_WIDTH as u16, 2)].fg
     }
 
     fn buffer_to_string(buf: &Buffer) -> String {
@@ -2418,12 +2509,12 @@ mod tests {
         codex.session_name = "build".into();
         let state = state(vec![entry_from_info(&claude), entry_from_info(&codex)]);
         assert_snapshot!(render_frame(&state, 80, 10), @"
-        >
+        >                                                                     2 agents
+        ──────────────────────────────────────────────────────────────────────────────
         ┃ ●  claude  project                                                      sess
         ┃    add a quick switcher
           ○  codex  other-repo (wt)                                               sess
              build
-
 
 
 
@@ -2441,10 +2532,10 @@ mod tests {
         state.query.set("swi");
         state.query_changed();
         assert_snapshot!(render_frame(&state, 80, 10), @"
-        > swi
+        > swi                                                                      1/2
+        ──────────────────────────────────────────────────────────────────────────────
         ┃ ●  claude  project                                                      sess
         ┃    fix the switcher
-
 
 
 
@@ -2460,9 +2551,9 @@ mod tests {
         state.query.set("zzzz");
         state.query_changed();
         assert_snapshot!(render_frame(&state, 40, 6), @"
-        > zzzz
+        > zzzz                             0/1
+        ──────────────────────────────────────
         no match
-
 
 
         ↑↓ select · enter jump · esc close
@@ -2474,8 +2565,8 @@ mod tests {
         let state = state(Vec::new());
         assert_snapshot!(render_frame(&state, 40, 6), @"
         >
+        ──────────────────────────────────────
         no agent panes
-
 
 
         ↑↓ select · enter jump · esc close
@@ -2493,11 +2584,11 @@ mod tests {
             "and a very long prompt that keeps going and going and going and going".into();
         let state = state(vec![entry_from_info(&claude)]);
         assert_snapshot!(render_frame(&state, 60, 6), @"
-        >
+        >                                                  1 agent
+        ──────────────────────────────────────────────────────────
         ┃ ●  claude  project                                  sess
         ┃    and a very long prompt that keeps going and
         ┃    going and going and going
-
         ↑↓ select · enter jump · esc/ctrl-d close
         ");
     }
@@ -2546,10 +2637,10 @@ mod tests {
         terminal
             .draw(|f| draw(f, &state, &theme, &icons, 0))
             .unwrap();
-        // Row 1 is the entry's line (query 0). The location "sess"
-        // (4 cols) ends at the inner edge (column 78), so it starts at
-        // column 75.
-        assert_eq!(terminal.backend().buffer()[(75, 1)].fg, theme.text_muted);
+        // Row 2 is the entry's line (query 0, divider 1). The location
+        // "sess" (4 cols) ends at the inner edge (column 78), so it starts
+        // at column 75.
+        assert_eq!(terminal.backend().buffer()[(75, 2)].fg, theme.text_muted);
     }
 
     #[test]
@@ -2602,12 +2693,12 @@ mod tests {
         waiting.session_name = "needs input".into();
         let state = state(vec![entry_from_info(&done), entry_from_info(&waiting)]);
         assert_snapshot!(render_frame(&state, 80, 10), @"
-        >
-        ┃ ○  claude  project                                                      sess
+        >                                                                     2 agents
+        ──────────────────────────────────────────────────────────────────────────────
+        ┃ ○  claude  project                                               done · sess
         ┃    wrote the docs
-          ◐  codex  project                                                       sess
+          ◐  codex  project                                             waiting · sess
              needs input
-
 
 
 
@@ -2627,7 +2718,7 @@ mod tests {
         let mut info = make_info(AgentType::Claude, PaneStatus::Running, "%1");
         info.prompt = "word ".repeat(60);
         let agent = entry_from_info(&info);
-        let lines = entry_lines(&agent, 80, &theme, &icons, None, 0, &[]);
+        let lines = entry_lines(&agent, 80, &theme, &icons, None, 0, &[], 0);
         assert_eq!(
             lines.len(),
             1 + MAX_PREVIEW_LINES,
@@ -2668,13 +2759,13 @@ mod tests {
         short_info.prompt = "short".into();
         let short = entry_from_info(&short_info);
         assert_eq!(
-            entry_lines(&short, 80, &theme, &icons, None, 0, &[]).len(),
+            entry_lines(&short, 80, &theme, &icons, None, 0, &[], 0).len(),
             2
         );
         assert_eq!(entry_height(&short, 80, &icons), 2);
         let bare = entry("%1");
         assert_eq!(
-            entry_lines(&bare, 80, &theme, &icons, None, 0, &[]).len(),
+            entry_lines(&bare, 80, &theme, &icons, None, 0, &[], 0).len(),
             1
         );
         assert_eq!(entry_height(&bare, 80, &icons), 1);
@@ -2682,16 +2773,16 @@ mod tests {
 
     #[test]
     fn results_area_matches_the_frame_geometry() {
-        // draw's frame + query/hints rows: the results window starts one
-        // row down and ends two above the bottom — the icon cell the
-        // color helpers read is (1, 1).
+        // draw's frame + query/divider/hints rows: the results window
+        // starts two rows down and ends one above the bottom — the icon
+        // cell the color helpers read is (1, 2).
         assert_eq!(
             results_area(Rect::new(0, 0, 80, 10)),
             Rect {
                 x: 1,
-                y: 1,
+                y: 2,
                 width: 78,
-                height: 8
+                height: 7
             }
         );
     }
@@ -2706,29 +2797,34 @@ mod tests {
         let mut b = make_info(AgentType::Codex, PaneStatus::Idle, "%2");
         b.prompt = "second prompt".into();
         let mut s = state(vec![entry_from_info(&a), entry_from_info(&b)]);
-        // At 80x10 the results window is rows 1..8; both prompts are short,
-        // so every entry is two lines — %1 owns rows 1-2 and %2 rows 3-4,
-        // the content line belonging to its entry's block.
-        assert_eq!(
-            handle_click(&mut s, &icons, 80, 10, 5, 1),
-            KeyOutcome::Jump("%1".into())
-        );
+        // At 80x10 the results window is rows 2..9 (query 0, divider 1);
+        // both prompts are short, so every entry is two lines — %1 owns
+        // rows 2-3 and %2 rows 4-5, the content line belonging to its
+        // entry's block.
         assert_eq!(
             handle_click(&mut s, &icons, 80, 10, 5, 2),
             KeyOutcome::Jump("%1".into())
         );
         assert_eq!(
             handle_click(&mut s, &icons, 80, 10, 5, 3),
-            KeyOutcome::Jump("%2".into())
+            KeyOutcome::Jump("%1".into())
         );
         assert_eq!(
             handle_click(&mut s, &icons, 80, 10, 5, 4),
             KeyOutcome::Jump("%2".into())
         );
-        // Query line, hints row, an empty results row, and the padding
-        // column are inert.
+        assert_eq!(
+            handle_click(&mut s, &icons, 80, 10, 5, 5),
+            KeyOutcome::Jump("%2".into())
+        );
+        // Query line, divider row, hints row, an empty results row, and
+        // the padding column are inert.
         assert_eq!(
             handle_click(&mut s, &icons, 80, 10, 5, 0),
+            KeyOutcome::Continue
+        );
+        assert_eq!(
+            handle_click(&mut s, &icons, 80, 10, 5, 1),
             KeyOutcome::Continue
         );
         assert_eq!(
@@ -2813,11 +2909,11 @@ mod tests {
         claude.prompt = "alpha beta gamma delta epsilon zeta eta theta iota kappa".into();
         let state = state(vec![entry_from_info(&claude)]);
         assert_snapshot!(render_frame(&state, 40, 8), @"
-        >
+        >                              1 agent
+        ──────────────────────────────────────
         ┃ ●  claude  project              sess
         ┃    alpha beta gamma delta
         ┃    epsilon zeta eta theta…
-
 
 
         ↑↓ select · enter jump · esc close
@@ -2900,10 +2996,55 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| draw(f, &s, &theme, &icons, 0)).unwrap();
         let buf = terminal.backend().buffer();
-        assert_eq!(buf[(1, 1)].symbol(), FLAG_MARKER);
-        assert_eq!(buf[(1, 1)].fg, theme.accent);
         assert_eq!(buf[(1, 2)].symbol(), FLAG_MARKER);
         assert_eq!(buf[(1, 2)].fg, theme.accent);
+        assert_eq!(buf[(1, 3)].symbol(), FLAG_MARKER);
+        assert_eq!(buf[(1, 3)].fg, theme.accent);
+    }
+
+    #[test]
+    fn match_count_label_reflects_empty_and_filtered_states() {
+        assert_eq!(match_count_label(&state(vec![])), "");
+        assert_eq!(match_count_label(&state(vec![entry("%1")])), "1 agent");
+        let mut s = state(vec![entry("%1"), entry("%2"), entry("%3")]);
+        assert_eq!(match_count_label(&s), "3 agents");
+        s.query.push('z');
+        s.query_changed();
+        assert_eq!(match_count_label(&s), "0/3");
+    }
+
+    #[test]
+    fn status_cue_formats_attention_states_and_running_elapsed() {
+        let theme = ColorTheme::default();
+        let mut done = make_info(AgentType::Claude, PaneStatus::Idle, "%1");
+        done.attention = PaneAttention::Done;
+        assert_eq!(
+            status_cue(&entry_from_info(&done), &theme, 100),
+            Some(("done".into(), theme.status_running))
+        );
+        let mut waiting = make_info(AgentType::Codex, PaneStatus::Waiting, "%2");
+        assert_eq!(
+            status_cue(&entry_from_info(&waiting), &theme, 100),
+            Some(("waiting".into(), theme.status_waiting))
+        );
+        waiting.attention = PaneAttention::Notification;
+        assert_eq!(
+            status_cue(&entry_from_info(&waiting), &theme, 100),
+            Some(("waiting".into(), theme.status_waiting))
+        );
+        let err = make_info(AgentType::Claude, PaneStatus::Error, "%3");
+        assert_eq!(
+            status_cue(&entry_from_info(&err), &theme, 100),
+            Some(("error".into(), theme.status_error))
+        );
+        let mut running = make_info(AgentType::Claude, PaneStatus::Running, "%4");
+        running.started_at = Some(100);
+        assert_eq!(
+            status_cue(&entry_from_info(&running), &theme, 225),
+            Some(("2m5s".into(), theme.text_inactive))
+        );
+        let idle = make_info(AgentType::Claude, PaneStatus::Idle, "%5");
+        assert_eq!(status_cue(&entry_from_info(&idle), &theme, 225), None);
     }
 
     // ─── field fitting ───────────────────────────────────────────────
@@ -3059,19 +3200,19 @@ mod tests {
             "✳ a long preview title that keeps going and going",
         ));
         assert_snapshot!(render_frame(&wide, 80, 6), @"
-        >
+        >                                                                      1 agent
+        ──────────────────────────────────────────────────────────────────────────────
         ┃ ●  claude  project                                                      sess
         ┃    a long preview title that keeps going and going
-
 
         ↑↓ select · enter jump · esc/ctrl-d close
         ");
         assert_snapshot!(render_frame(&narrow, 46, 6), @"
-        >
+        >                                    1 agent
+        ────────────────────────────────────────────
         ┃ ●  claude  project                    sess
         ┃    a long preview title that keeps
         ┃    going and going
-
         ↑↓ select · enter jump · esc/ctrl-d close
         ");
     }
@@ -3088,12 +3229,12 @@ mod tests {
         let s = state(vec![entry_from_info(&flagged), entry_from_info(&plain)]);
 
         assert_snapshot!(render_frame(&s, 80, 8), @"
-        >
+        >                                                                     2 agents
+        ──────────────────────────────────────────────────────────────────────────────
         ┃ ●  claude  project                                                      sess
              come back to this
           ○  codex  project                                                       sess
              not pinned
-
 
         ↑↓ select · enter jump · esc/ctrl-d close
         ");
@@ -3105,15 +3246,16 @@ mod tests {
         terminal.draw(|f| draw(f, &s, &theme, &icons, 0)).unwrap();
         let buf = terminal.backend().buffer();
 
-        // Flagged + selected identity line: orange `┃` with selection bg.
-        assert_eq!(buf[(1, 1)].symbol(), FLAG_MARKER);
-        assert_eq!(buf[(1, 1)].fg, theme.flag);
-        assert_eq!(buf[(1, 1)].bg, theme.selection_bg);
+        // Flagged + selected identity line: orange `┃` with selection bg
+        // (query 0, divider 1).
+        assert_eq!(buf[(1, 2)].symbol(), FLAG_MARKER);
+        assert_eq!(buf[(1, 2)].fg, theme.flag);
+        assert_eq!(buf[(1, 2)].bg, theme.selection_bg);
         // Content line stays blank in the gutter (matching the sidebar).
-        assert_eq!(buf[(1, 2)].symbol(), " ");
-        // Unflagged row keeps a blank gutter.
         assert_eq!(buf[(1, 3)].symbol(), " ");
-        assert_ne!(buf[(1, 3)].fg, theme.flag);
+        // Unflagged row keeps a blank gutter.
+        assert_eq!(buf[(1, 4)].symbol(), " ");
+        assert_ne!(buf[(1, 4)].fg, theme.flag);
     }
 
     #[test]
@@ -3132,9 +3274,10 @@ mod tests {
         terminal.draw(|f| draw(f, &s, &theme, &icons, 0)).unwrap();
         let buf = terminal.backend().buffer();
 
-        // Row 3 is the second (unselected, flagged) entry's identity line.
-        assert_eq!(buf[(1, 3)].symbol(), FLAG_MARKER);
-        assert_eq!(buf[(1, 3)].fg, theme.flag);
-        assert_ne!(buf[(1, 3)].bg, theme.selection_bg);
+        // Row 4 is the second (unselected, flagged) entry's identity line
+        // (query 0, divider 1, first entry 2-3).
+        assert_eq!(buf[(1, 4)].symbol(), FLAG_MARKER);
+        assert_eq!(buf[(1, 4)].fg, theme.flag);
+        assert_ne!(buf[(1, 4)].bg, theme.selection_bg);
     }
 }
