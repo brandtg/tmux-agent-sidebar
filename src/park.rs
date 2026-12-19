@@ -2,19 +2,12 @@
 //! items, resolve the working directory to relaunch in, and open a new
 //! tmux window running the rebuilt command.
 //!
-//! Two consumers share the per-agent grammar table: the todo-text
-//! recognizer (`r` on a resume-shaped item) and, later, the parked-
-//! session launcher. The unifying rule is *parse, never execute* — the
-//! launched command is rebuilt from (agent, id) via [`resume_command`]
-//! with canonical flags; the item's text is only ever read, and ids are
+//! The unifying rule is *parse, never execute* — the launched command
+//! is rebuilt from (agent, id) via [`resume_command`] with canonical
+//! flags; the item's text is only ever read, and ids are
 //! pattern-validated so no shell metacharacters can ride along.
-//!
-//! This module also owns the `parked.json` sidecar read: the cwd
-//! resolution for `r` consults it (between the item's `@ <path>` hint
-//! and the agent's own store). The `p` write path and the Parked view
-//! land with parked sessions proper; the schema below is already final.
 
-use std::io::{BufRead, Read};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -33,8 +26,6 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const RESUMED_OPTION: &str = "@agent-sidebar-resumed";
 pub const RESUME_AGENT_OPTION: &str = "@agent-sidebar-resume-agent";
 
-const PARKED_FILE: &str = "parked.json";
-
 /// A recognized resume command, parsed out of a todo item's text
 /// (the trimmed text after the checkbox).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,72 +40,17 @@ pub struct ResumeRef {
     pub cwd_hint: Option<PathBuf>,
 }
 
-/// An entry in the shared `parked.json` sidecar: a session recorded
-/// durably so it can be resumed after its pane is gone. Keyed by
-/// (agent, session_id) with upsert-dedupe and a 50-entry cap once the
-/// write path lands.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParkedSession {
-    pub agent: String,
-    pub session_id: String,
-    pub cwd: Option<String>,
-    pub branch: Option<String>,
-    pub title: Option<String>,
-    /// Last prompt, for context at a glance.
-    pub prompt: Option<String>,
-    /// Epoch seconds.
-    pub parked_at: u64,
-    pub origin: ParkOrigin,
-}
-
-/// Whether the entry was parked by hand (`p`) or by the auto-park on
-/// SessionEnd.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ParkOrigin {
-    Manual,
-    Auto,
-}
-
-impl ParkedSession {
-    /// Degrade-to-None row parse: a parked.json written by a newer or
-    /// older schema contributes only the rows it can fully parse.
-    fn from_value(row: &serde_json::Value) -> Option<Self> {
-        let obj = row.as_object()?;
-        Some(Self {
-            agent: str_field(obj, "agent")?,
-            session_id: str_field(obj, "session_id")?,
-            cwd: opt_str_field(obj, "cwd"),
-            branch: opt_str_field(obj, "branch"),
-            title: opt_str_field(obj, "title"),
-            prompt: opt_str_field(obj, "prompt"),
-            parked_at: obj.get("parked_at").and_then(|v| v.as_u64())?,
-            origin: match obj.get("origin").and_then(|v| v.as_str()) {
-                Some("auto") => ParkOrigin::Auto,
-                _ => ParkOrigin::Manual,
-            },
-        })
-    }
-}
-
-fn str_field(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
-    obj.get(key)?.as_str().map(str::to_string)
-}
-
-fn opt_str_field(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
-    obj.get(key).and_then(|v| v.as_str()).map(str::to_string)
-}
-
 // ─── Recognizer ──────────────────────────────────────────────────────
 
-/// Canonicalize a first-token binary name. `agy` / `antigravity` map to
-/// the same label, whose resume grammar is unknown — [`recognize_resume`]
-/// declines it and the item stays a plain todo.
+/// Canonicalize a first-token binary name. `agy` / `antigravity` both
+/// map to `"antigravity"`.
 fn canonical_agent(token: &str) -> Option<&'static str> {
     match token {
         "claude" => Some("claude"),
         "codex" => Some("codex"),
         "opencode" => Some("opencode"),
         "agy" | "antigravity" => Some("antigravity"),
+        "hermes" => Some("hermes"),
         _ => None,
     }
 }
@@ -151,7 +87,7 @@ fn is_opencode_id(id: &str) -> bool {
 
 /// Split a trailing `@ <path>` hint off `text`: the last occurrence of
 /// ` @ ` whose suffix is a single whitespace-free token starting with
-/// `~`, `/`, `.`, or `$`. Returns `(resume_text, hint)`. This is a
+/// `~`, `/`, or `.`. Returns `(resume_text, hint)`. This is a
 /// documented text convention — the line stays a plain hand-editable
 /// todo item.
 fn split_cwd_hint(text: &str) -> (&str, Option<PathBuf>) {
@@ -162,7 +98,7 @@ fn split_cwd_hint(text: &str) -> (&str, Option<PathBuf>) {
         let suffix = &text[at + " @ ".len()..];
         if !suffix.is_empty()
             && !suffix.chars().any(char::is_whitespace)
-            && matches!(suffix.chars().next(), Some('~' | '/' | '.' | '$'))
+            && matches!(suffix.chars().next(), Some('~' | '/' | '.'))
         {
             best = Some((at, suffix));
         }
@@ -174,42 +110,48 @@ fn split_cwd_hint(text: &str) -> (&str, Option<PathBuf>) {
     }
 }
 
-/// Recognize a resume command in a todo item's text. The first token
-/// must be an agent binary name; the resume token and id must match the
-/// per-agent grammar. A missing or malformed id means *not recognized*
-/// — no half-matches, so unrecognized items keep no glyph and `r` stays
-/// inert on them.
+/// Recognize an exact resume command in a todo item's text (with an
+/// optional trailing `@ <path>` cwd hint). Only the bare canonical
+/// forms match — no extra flags, no trailing notes:
+/// - `claude (--resume|-r) <id>` (also `--resume=<id>`)
+/// - `codex resume <id>`
+/// - `opencode (-s|--session) <id>` (also `--session=<id>`)
+/// - `(agy|antigravity) (--conversation|--resume|-r) <id>` (also `--flag=<id>`)
+/// - `hermes (--resume|-r) <id>` (also `--resume=<id>`)
+///
+/// Anything else returns `None`, so unrecognized items keep no glyph
+/// and `r` stays inert on them.
 pub fn recognize_resume(text: &str) -> Option<ResumeRef> {
     let text = text.trim();
     let (resume_text, hint) = split_cwd_hint(text);
     let mut words = resume_text.split_whitespace();
     let agent = canonical_agent(words.next()?)?;
-    if agent == "antigravity" {
-        // Resume grammar unknown: the recognizer declines, and the item
-        // stays a plain todo.
-        return None;
-    }
     let rest: Vec<&str> = words.collect();
-    let id = match agent {
-        // `codex resume <id>` is the one subcommand form: token 2.
-        "codex" => {
-            if rest.first() != Some(&"resume") {
-                return None;
-            }
-            let id = *rest.get(1)?;
-            is_codex_id(id).then(|| id.to_string())?
-        }
-        // The others take a flag anywhere in the remaining tokens, with
-        // the id as the next token.
-        "claude" => {
-            let pos = rest.iter().position(|t| *t == "--resume" || *t == "-r")?;
-            let id = *rest.get(pos + 1)?;
+    let id = match (agent, rest.as_slice()) {
+        ("codex", ["resume", id]) => is_codex_id(id).then(|| (*id).to_string())?,
+        ("claude", ["--resume" | "-r", id]) => is_claude_id(id).then(|| id.to_ascii_lowercase())?,
+        ("claude", [arg]) => {
+            let id = arg.strip_prefix("--resume=")?;
             is_claude_id(id).then(|| id.to_ascii_lowercase())?
         }
-        "opencode" => {
-            let pos = rest.iter().position(|t| *t == "-s" || *t == "--session")?;
-            let id = *rest.get(pos + 1)?;
+        ("opencode", ["-s" | "--session", id]) => is_opencode_id(id).then(|| (*id).to_string())?,
+        ("opencode", [arg]) => {
+            let id = arg.strip_prefix("--session=")?;
             is_opencode_id(id).then(|| id.to_string())?
+        }
+        ("antigravity", ["--conversation" | "--resume" | "-r", id]) => {
+            is_claude_id(id).then(|| id.to_ascii_lowercase())?
+        }
+        ("antigravity", [arg]) => {
+            let id = arg
+                .strip_prefix("--conversation=")
+                .or_else(|| arg.strip_prefix("--resume="))?;
+            is_claude_id(id).then(|| id.to_ascii_lowercase())?
+        }
+        ("hermes", ["--resume" | "-r", id]) => is_codex_id(id).then(|| (*id).to_string())?,
+        ("hermes", [arg]) => {
+            let id = arg.strip_prefix("--resume=")?;
+            is_codex_id(id).then(|| id.to_string())?
         }
         _ => return None,
     };
@@ -220,16 +162,16 @@ pub fn recognize_resume(text: &str) -> Option<ResumeRef> {
     })
 }
 
-/// Rebuild the canonical resume command for (agent, id). Returns `None`
-/// for agents with no known resume grammar (antigravity) — the caller
-/// surfaces a "not supported yet" message instead of launching
-/// something wrong. Ids are pattern-validated upstream, so the output
-/// carries no shell metacharacters.
+/// Rebuild the canonical resume command for (agent, id). Ids are
+/// pattern-validated upstream, so the output carries no shell
+/// metacharacters.
 pub fn resume_command(agent: &str, id: &str) -> Option<String> {
     let command = match agent {
         "claude" => format!("claude --resume {id}"),
         "codex" => format!("codex resume {id}"),
         "opencode" => format!("opencode -s {id}"),
+        "antigravity" => format!("agy --conversation {id}"),
+        "hermes" => format!("hermes --resume {id}"),
         _ => return None,
     };
     Some(command)
@@ -251,12 +193,11 @@ pub(crate) fn expand_home(hint: &Path, home: Option<&str>) -> Option<String> {
 // ─── cwd resolution ──────────────────────────────────────────────────
 
 /// Resolve the cwd for a recognized resume, in priority order: the
-/// item's `@ <path>` hint (explicit user intent wins), the shared
-/// parked.json sidecar, then the agent's own store. `None` means fail —
-/// the caller flashes the escape hatch rather than launching in `$HOME`.
+/// item's `@ <path>` hint (explicit user intent wins), then the
+/// agent's own store. `None` means fail — the caller flashes the escape
+/// hatch rather than launching in `$HOME`.
 pub(crate) fn resolve_cwd(
     hint: Option<&Path>,
-    dir: Option<&Path>,
     agent: &str,
     id: &str,
     home: &Path,
@@ -264,31 +205,7 @@ pub(crate) fn resolve_cwd(
     if let Some(hint) = hint {
         return expand_home(hint, home.to_str());
     }
-    if let Some(cwd) = parked_cwd(dir, agent, id) {
-        return Some(cwd);
-    }
     probe_cwd(agent, id, home)
-}
-
-/// The cwd recorded for (agent, session_id) in the state directory's
-/// parked.json sidecar, when it holds a matching entry. Read-only — the
-/// `p` write path lands with parked sessions. A missing, unreadable, or
-/// malformed file is simply "no record".
-pub(crate) fn parked_cwd(dir: Option<&Path>, agent: &str, session_id: &str) -> Option<String> {
-    let dir = dir?;
-    let mut file = crate::paths::open_read(&dir.join(PARKED_FILE)).ok()?;
-    let mut contents = String::new();
-    file.read_to_string(&mut contents).ok()?;
-    let entries = serde_json::from_str::<serde_json::Value>(contents.trim())
-        .ok()?
-        .as_array()?
-        .iter()
-        .filter_map(ParkedSession::from_value)
-        .collect::<Vec<_>>();
-    entries
-        .iter()
-        .find(|e| e.agent == agent && e.session_id == session_id)
-        .and_then(|e| e.cwd.clone())
 }
 
 /// Probe the agent's own store for the session's cwd. Each probe takes
@@ -300,6 +217,8 @@ pub(crate) fn probe_cwd(agent: &str, session_id: &str, home: &Path) -> Option<St
         "claude" => claude_cwd(home, session_id),
         "codex" => codex_cwd(home, session_id),
         "opencode" => opencode_cwd(home, session_id),
+        "antigravity" => antigravity_cwd(home, session_id),
+        "hermes" => hermes_cwd(home, session_id),
         _ => None,
     }
 }
@@ -426,9 +345,84 @@ fn opencode_cwd(home: &Path, session_id: &str) -> Option<String> {
     })
 }
 
+/// Antigravity: `workspace_uris` column of `conversation_summaries` in
+/// `~/.gemini/antigravity-cli/conversation_summaries.db`. Stored as a
+/// JSON array of `file://` URIs.
+fn antigravity_cwd(home: &Path, session_id: &str) -> Option<String> {
+    let db = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("conversation_summaries.db");
+    if !db.is_file() {
+        return None;
+    }
+    let id = sql_literal(session_id);
+    let raw = sqlite_first_cell(
+        &db,
+        &format!(
+            "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = '{id}'"
+        ),
+    )?;
+    first_workspace_path(&raw)
+}
+
+/// Extract the first local filesystem path from Antigravity's
+/// `workspace_uris` JSON array (e.g. `["file:///path/to/repo"]`).
+fn first_workspace_path(raw: &str) -> Option<String> {
+    let uris = serde_json::from_str::<serde_json::Value>(raw.trim()).ok()?;
+    let uri = uris.as_array()?.first()?.as_str()?;
+    let path = uri.strip_prefix("file://")?;
+    let decoded = percent_decode(path);
+    (!decoded.is_empty()).then_some(decoded)
+}
+
+/// Minimal UTF-8 percent-decoding for `file://` URIs (e.g. spaces as
+/// `%20`). Invalid escapes are kept verbatim.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Hermes: `cwd` column of `sessions` in `~/.hermes/state.db`.
+fn hermes_cwd(home: &Path, session_id: &str) -> Option<String> {
+    let db = home.join(".hermes").join("state.db");
+    if !db.is_file() {
+        return None;
+    }
+    sqlite_first_cell(
+        &db,
+        &format!(
+            "SELECT cwd FROM sessions WHERE id = '{}'",
+            sql_literal(session_id)
+        ),
+    )
+}
+
 /// Inline a session id into a probe query. The recognizer's patterns
-/// already forbid quotes; escaping is defense in depth for ids that
-/// arrive from the parked sidecar instead of item text.
+/// already forbid quotes; escaping is defense in depth.
 fn sql_literal(id: &str) -> String {
     id.replace('\'', "''")
 }
@@ -465,7 +459,7 @@ fn parse_first_cell(success: bool, stdout: &str) -> Option<String> {
 /// Side effects the resume launch depends on, extracted so tests can
 /// script tmux errors without a real server (same seam as SpawnEnv).
 pub(crate) trait ResumeEnv {
-    fn new_window(&self, session: &str, cwd: &str, name: &str) -> Result<(String, String), String>;
+    fn new_window(&self, session: &str, cwd: &str) -> Result<(String, String), String>;
     /// Raw `@sidebar_spawn_layout` option value (same seam as
     /// [`crate::worktree::SpawnEnv`]); `None` = unset (default layout).
     fn spawn_layout(&self) -> Option<String>;
@@ -485,8 +479,8 @@ pub(crate) trait ResumeEnv {
 struct RealResumeEnv;
 
 impl ResumeEnv for RealResumeEnv {
-    fn new_window(&self, session: &str, cwd: &str, name: &str) -> Result<(String, String), String> {
-        crate::tmux::new_window(session, cwd, name)
+    fn new_window(&self, session: &str, cwd: &str) -> Result<(String, String), String> {
+        crate::tmux::new_window_unnamed(session, cwd)
     }
     fn spawn_layout(&self) -> Option<String> {
         crate::tmux::get_all_global_options()
@@ -517,22 +511,20 @@ pub(crate) struct LaunchRequest<'a> {
     /// the same session spawn uses.
     pub session: &'a str,
     pub cwd: &'a str,
-    /// Window name from `slugify` of the item text, fallback `resume`.
-    pub window_name: &'a str,
     /// The rebuilt command from [`resume_command`] — never item text.
     pub command: &'a str,
     pub agent: &'a str,
     pub session_id: &'a str,
 }
 
-/// Open a new tmux window in `cwd`, stamp its provenance, and type the
-/// resume command into it (literal send-keys, then a separate Enter —
-/// the established two-call pattern). Any failure past window creation
-/// kills the window, so a half-launched resume never leaves an orphan
-/// shell behind.
+/// Open a new tmux window in `cwd` (leaving its title to tmux's default
+/// naming), stamp its provenance, and type the resume command into it
+/// (literal send-keys, then a separate Enter — the established two-call
+/// pattern). Any failure past window creation kills the window, so a
+/// half-launched resume never leaves an orphan shell behind.
 pub(crate) fn launch_resume<E: ResumeEnv>(env: &E, req: &LaunchRequest) -> Result<(), String> {
     let (pane_id, window_id) = env
-        .new_window(req.session, req.cwd, req.window_name)
+        .new_window(req.session, req.cwd)
         .map_err(|e| format!("tmux: {e}"))?;
     // Layout per `@sidebar_spawn_layout`: `full` (the default)
     // hands the resumed agent the whole window; `split` keeps the
@@ -571,40 +563,33 @@ pub(crate) fn launch_resume<E: ResumeEnv>(env: &E, req: &LaunchRequest) -> Resul
 }
 
 /// The whole `r` tail for an already-resolved cwd: rebuild the command,
-/// name the window from the item text, launch, and return the flash
-/// banner text.
+/// launch in a new window (leaving tmux's default naming intact), and
+/// return the flash banner text.
 pub(crate) fn launch_with_cwd(
     session: &str,
     cwd: &str,
-    item_text: &str,
     agent: &str,
     id: &str,
 ) -> Result<String, String> {
-    launch_with_cwd_env(&RealResumeEnv, session, cwd, item_text, agent, id)
+    launch_with_cwd_env(&RealResumeEnv, session, cwd, agent, id)
 }
 
 /// [`launch_with_cwd`] with the side effects injected, so the request
-/// shaping (command rebuild, window naming, banner text) is testable.
+/// shaping (command rebuild, banner text) is testable.
 pub(crate) fn launch_with_cwd_env<E: ResumeEnv>(
     env: &E,
     session: &str,
     cwd: &str,
-    item_text: &str,
     agent: &str,
     id: &str,
 ) -> Result<String, String> {
     let command =
         resume_command(agent, id).ok_or_else(|| format!("resume for {agent} not supported yet"))?;
-    let mut name = crate::worktree::slugify(item_text);
-    if name.is_empty() {
-        name = "resume".to_string();
-    }
     launch_resume(
         env,
         &LaunchRequest {
             session,
             cwd,
-            window_name: &name,
             command: &command,
             agent,
             session_id: id,
@@ -615,26 +600,20 @@ pub(crate) fn launch_with_cwd_env<E: ResumeEnv>(
 
 /// The no-hint `r` path, run entirely on the popup-op worker thread so
 /// a wedged sqlite probe (5s deadline) cannot stall the render loop:
-/// resolve cwd from the parked sidecar then the agent's own store, and
-/// launch. Returns the flash banner text on success or failure.
-pub(crate) fn resolve_and_launch(
-    session: &str,
-    item_text: &str,
-    dir: Option<&Path>,
-    agent: &str,
-    id: &str,
-) -> Result<String, String> {
+/// resolve cwd from the agent's own store and launch. Returns the flash
+/// banner text on success or failure.
+pub(crate) fn resolve_and_launch(session: &str, agent: &str, id: &str) -> Result<String, String> {
     let home = std::env::var("HOME").unwrap_or_default();
-    let Some(cwd) = resolve_cwd(None, dir, agent, id, Path::new(&home)) else {
+    let Some(cwd) = resolve_cwd(None, agent, id, Path::new(&home)) else {
         return Err(no_cwd_error(id));
     };
-    launch_with_cwd(session, &cwd, item_text, agent, id)
+    launch_with_cwd(session, &cwd, agent, id)
 }
 
 /// The fail-flash when no cwd can be resolved: never launch in `$HOME`
-/// silently, and name the escape hatches.
+/// silently, and name the escape hatch.
 pub(crate) fn no_cwd_error(id: &str) -> String {
-    format!("no cwd for {id} — append \"@ /path\" or park the pane")
+    format!("no cwd for {id} — append \"@ /path\"")
 }
 
 /// First 8 chars of an id for flash banners (`resumed claude f4ac0121`).
@@ -664,9 +643,16 @@ mod tests {
     }
 
     #[test]
-    fn claude_flag_may_sit_anywhere_and_id_must_follow_it() {
-        let r = recognize_resume("claude --model opus --resume f4ac0121-58e7").unwrap();
+    fn recognizes_claude_resume_with_equals_flag() {
+        let r = recognize_resume("claude --resume=F4AC0121-58E7").unwrap();
+        assert_eq!(r.agent, "claude");
         assert_eq!(r.id, "f4ac0121-58e7");
+    }
+
+    #[test]
+    fn claude_rejects_extra_flags_or_trailing_text() {
+        assert!(recognize_resume("claude --model opus --resume f4ac0121-58e7").is_none());
+        assert!(recognize_resume("claude --resume f4ac0121-58e7 fix the login").is_none());
     }
 
     #[test]
@@ -719,11 +705,9 @@ mod tests {
             recognize_resume("codex resume --flag abc123").is_none(),
             "a -leading token is never the id"
         );
-        // The id is the next token, full stop: extra trailing tokens are
-        // just more flags, and "has" is a valid thread name.
-        assert_eq!(
-            recognize_resume("codex resume has space").unwrap().id,
-            "has"
+        assert!(
+            recognize_resume("codex resume has space").is_none(),
+            "trailing tokens are rejected"
         );
     }
 
@@ -751,13 +735,60 @@ mod tests {
         assert!(recognize_resume("opencode -s ses_").is_none(), "empty body");
     }
 
-    // ─── recognizer: declines and malformed shapes ───────────────────
+    // ─── recognizer: antigravity ─────────────────────────────────────
 
     #[test]
-    fn antigravity_declines_and_stays_a_plain_todo() {
-        assert!(recognize_resume("agy --resume something").is_none());
-        assert!(recognize_resume("antigravity resume something").is_none());
+    fn recognizes_antigravity_resume_forms() {
+        let id = "7227bb6a-46b6-499e-8e83-5a3536cd6da9";
+        for cmd in [
+            format!("agy --conversation={id}"),
+            format!("agy --conversation {id}"),
+            format!("agy --resume={id}"),
+            format!("agy --resume {id}"),
+            format!("agy -r {id}"),
+            format!("antigravity --conversation={id}"),
+            format!("agy --conversation={}", id.to_ascii_uppercase()),
+        ] {
+            let r = recognize_resume(&cmd).unwrap_or_else(|| panic!("should parse: {cmd}"));
+            assert_eq!(r.agent, "antigravity", "{cmd}");
+            assert_eq!(r.id, id, "{cmd}");
+        }
     }
+
+    #[test]
+    fn antigravity_rejects_malformed_or_extra_tokens() {
+        assert!(recognize_resume("agy --conversation not-a-uuid").is_none());
+        assert!(
+            recognize_resume("antigravity resume 7227bb6a-46b6-499e-8e83-5a3536cd6da9").is_none()
+        );
+        assert!(
+            recognize_resume("agy --conversation=7227bb6a-46b6-499e-8e83-5a3536cd6da9 extra")
+                .is_none()
+        );
+    }
+
+    // ─── recognizer: hermes ──────────────────────────────────────────
+
+    #[test]
+    fn recognizes_hermes_resume_forms() {
+        for cmd in [
+            "hermes --resume 20261219_150631_abcd12",
+            "hermes --resume=20261219_150631_abcd12",
+            "hermes -r 20261219_150631_abcd12",
+        ] {
+            let r = recognize_resume(cmd).unwrap_or_else(|| panic!("should parse: {cmd}"));
+            assert_eq!(r.agent, "hermes", "{cmd}");
+            assert_eq!(r.id, "20261219_150631_abcd12", "{cmd}");
+        }
+    }
+
+    #[test]
+    fn hermes_rejects_malformed_or_extra_tokens() {
+        assert!(recognize_resume("hermes --resume -flag").is_none());
+        assert!(recognize_resume("hermes --resume 20261219_150631_abcd12 extra").is_none());
+    }
+
+    // ─── recognizer: declines and malformed shapes ───────────────────
 
     #[test]
     fn non_agent_first_tokens_are_not_resume_commands() {
@@ -785,27 +816,35 @@ mod tests {
     }
 
     #[test]
-    fn hint_accepts_tilde_absolute_relative_and_env_starts() {
-        for path in ["~/x", "/abs/x", "./rel", "$HOME/x"] {
+    fn hint_accepts_tilde_absolute_and_relative_starts_but_not_env() {
+        for path in ["~/x", "/abs/x", "./rel"] {
             let text = format!("codex resume thread.name @ {path}");
             let r = recognize_resume(&text).unwrap();
             assert_eq!(r.cwd_hint.as_deref(), Some(Path::new(path)), "hint {path}");
         }
+        assert!(
+            recognize_resume("codex resume thread.name @ $HOME/x").is_none(),
+            "$VAR is not expanded, so it must not match as a cwd hint"
+        );
     }
 
     #[test]
     fn a_non_path_or_spaced_suffix_is_not_a_hint() {
-        let r = recognize_resume("claude --resume f4ac0121-58e7 @ fix the login").unwrap();
-        assert_eq!(r.cwd_hint, None);
-        let r = recognize_resume("claude --resume f4ac0121-58e7 @ not/a hint").unwrap();
-        assert_eq!(r.cwd_hint, None);
+        assert!(recognize_resume("claude --resume f4ac0121-58e7 @ fix the login").is_none());
+        assert!(recognize_resume("claude --resume f4ac0121-58e7 @ not/a hint").is_none());
     }
 
     #[test]
-    fn the_last_valid_hint_occurrence_wins() {
-        let r = recognize_resume("claude --resume f4ac0121-58e7 note @ staging @ /repo").unwrap();
-        assert_eq!(r.id, "f4ac0121-58e7");
-        assert_eq!(r.cwd_hint.as_deref(), Some(Path::new("/repo")));
+    fn opencode_rejects_extra_flags_or_trailing_text() {
+        assert!(recognize_resume("opencode --model x -s ses_abc123").is_none());
+        assert!(recognize_resume("opencode -s ses_abc123 follow up").is_none());
+    }
+
+    #[test]
+    fn recognizes_opencode_equals_form() {
+        let r = recognize_resume("opencode --session=ses_abc123").unwrap();
+        assert_eq!(r.agent, "opencode");
+        assert_eq!(r.id, "ses_abc123");
     }
 
     // ─── resume_command ──────────────────────────────────────────────
@@ -824,7 +863,25 @@ mod tests {
             resume_command("opencode", "ses_e1ebOa3PBO").as_deref(),
             Some("opencode -s ses_e1ebOa3PBO")
         );
-        assert_eq!(resume_command("antigravity", "x"), None);
+        assert_eq!(
+            resume_command("antigravity", "7227bb6a-46b6-499e-8e83-5a3536cd6da9").as_deref(),
+            Some("agy --conversation 7227bb6a-46b6-499e-8e83-5a3536cd6da9")
+        );
+        assert_eq!(
+            resume_command("hermes", "20261219_150631_abcd12").as_deref(),
+            Some("hermes --resume 20261219_150631_abcd12")
+        );
+        assert_eq!(resume_command("unknown", "x"), None);
+    }
+
+    #[test]
+    fn first_workspace_path_decodes_file_uri_array() {
+        assert_eq!(
+            first_workspace_path(r#"["file:///home/u/my%20repo","file:///other"]"#).as_deref(),
+            Some("/home/u/my repo")
+        );
+        assert_eq!(first_workspace_path("[]"), None);
+        assert_eq!(first_workspace_path(r#"["https://example.com"]"#), None);
     }
 
     // ─── expand_home ─────────────────────────────────────────────────
@@ -1067,36 +1124,10 @@ mod tests {
         assert_eq!(sql_literal("o'brien"), "o''brien");
     }
 
-    // ─── parked.json sidecar read ────────────────────────────────────
-
-    #[test]
-    fn parked_cwd_finds_the_matching_entry() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            tmp.path().join(PARKED_FILE),
-            r#"[{"agent":"claude","session_id":"f4ac0121-58e7","cwd":"/repo","branch":null,"title":"fix login","prompt":null,"parked_at":100,"origin":"manual"}]"#,
-        )
-        .unwrap();
-        assert_eq!(
-            parked_cwd(Some(tmp.path()), "claude", "f4ac0121-58e7").as_deref(),
-            Some("/repo")
-        );
-        assert_eq!(parked_cwd(Some(tmp.path()), "codex", "f4ac0121-58e7"), None);
-    }
-
-    #[test]
-    fn parked_cwd_is_none_without_a_readable_sidecar() {
-        let tmp = tempfile::tempdir().unwrap();
-        assert_eq!(parked_cwd(Some(tmp.path()), "claude", "x"), None);
-        assert_eq!(parked_cwd(None, "claude", "x"), None);
-        std::fs::write(tmp.path().join(PARKED_FILE), "not json").unwrap();
-        assert_eq!(parked_cwd(Some(tmp.path()), "claude", "x"), None);
-    }
-
     // ─── resolve order ───────────────────────────────────────────────
 
     #[test]
-    fn resolve_cwd_prefers_the_hint_then_sidecar_then_store() {
+    fn resolve_cwd_prefers_the_hint_then_store() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join(".claude").join("sessions");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1105,38 +1136,20 @@ mod tests {
             r#"{"sessionId":"aaaaaaaa-b474-4d9c-a5c6-e0db65c6c49e","cwd":"/from-store"}"#,
         )
         .unwrap();
-        let state = tempfile::tempdir().unwrap();
-        std::fs::write(
-            state.path().join(PARKED_FILE),
-            r#"[{"agent":"claude","session_id":"aaaaaaaa-b474-4d9c-a5c6-e0db65c6c49e","cwd":"/from-parked","parked_at":1,"origin":"manual"}]"#,
-        )
-        .unwrap();
         let id = "aaaaaaaa-b474-4d9c-a5c6-e0db65c6c49e";
 
         assert_eq!(
-            resolve_cwd(
-                Some(Path::new("~/hint")),
-                Some(state.path()),
-                "claude",
-                id,
-                tmp.path()
-            )
-            .as_deref(),
+            resolve_cwd(Some(Path::new("~/hint")), "claude", id, tmp.path()).as_deref(),
             Some(format!("{}/hint", tmp.path().display())).as_deref(),
-            "the hint wins over everything"
+            "the hint wins over the store"
         );
         assert_eq!(
-            resolve_cwd(None, Some(state.path()), "claude", id, tmp.path()).as_deref(),
-            Some("/from-parked"),
-            "the sidecar beats the store"
-        );
-        assert_eq!(
-            resolve_cwd(None, None, "claude", id, tmp.path()).as_deref(),
+            resolve_cwd(None, "claude", id, tmp.path()).as_deref(),
             Some("/from-store"),
-            "the store is the last probe"
+            "the store is the fallback probe"
         );
         assert_eq!(
-            resolve_cwd(None, None, "claude", "no-such-id-1234", tmp.path()),
+            resolve_cwd(None, "claude", "no-such-id-1234", tmp.path()),
             None
         );
     }
@@ -1172,13 +1185,8 @@ mod tests {
     }
 
     impl ResumeEnv for FakeEnv {
-        fn new_window(
-            &self,
-            session: &str,
-            cwd: &str,
-            name: &str,
-        ) -> Result<(String, String), String> {
-            self.log(format!("new_window({session},{cwd},{name})"));
+        fn new_window(&self, session: &str, cwd: &str) -> Result<(String, String), String> {
+            self.log(format!("new_window({session},{cwd})"));
             Ok(("%9".into(), "@9".into()))
         }
         fn spawn_layout(&self) -> Option<String> {
@@ -1223,7 +1231,6 @@ mod tests {
         LaunchRequest {
             session: "sess",
             cwd,
-            window_name: "claude-resume-f4ac0121",
             command: "claude --resume f4ac0121",
             agent: "claude",
             session_id: "f4ac0121-58e7",
@@ -1238,7 +1245,7 @@ mod tests {
         assert_eq!(
             calls,
             vec![
-                "new_window(sess,/repo,claude-resume-f4ac0121)".to_string(),
+                "new_window(sess,/repo)".to_string(),
                 // Default `full` layout: no split, the resume command
                 // takes over the whole window.
                 format!("set_window_option(@9,{RESUMED_OPTION}=f4ac0121-58e7)"),
@@ -1309,24 +1316,12 @@ mod tests {
     }
 
     #[test]
-    fn launch_with_cwd_names_the_window_and_returns_the_banner() {
+    fn launch_with_cwd_leaves_window_unnamed_and_returns_the_banner() {
         let env = FakeEnv::new();
-        let flash = launch_with_cwd_env(
-            &env,
-            "sess",
-            "/repo",
-            "claude --resume f4ac0121-58e7 fix the login",
-            "claude",
-            "f4ac0121-58e7",
-        )
-        .unwrap();
+        let flash = launch_with_cwd_env(&env, "sess", "/repo", "claude", "f4ac0121-58e7").unwrap();
         assert_eq!(flash, "resumed claude f4ac0121");
         let calls = env.calls();
-        assert!(
-            calls[0]
-                .starts_with("new_window(sess,/repo,claude-resume-f4ac0121-58e7-fix-the-login)"),
-            "the window is named from the item text: {calls:?}"
-        );
+        assert_eq!(calls[0], "new_window(sess,/repo)");
         assert!(
             calls
                 .last()
@@ -1337,18 +1332,10 @@ mod tests {
     }
 
     #[test]
-    fn launch_with_cwd_falls_back_to_resume_when_the_slug_empties() {
+    fn launch_with_cwd_declines_unknown_agents() {
         let env = FakeEnv::new();
-        launch_with_cwd_env(&env, "sess", "/repo", "///", "claude", "f4ac0121-58e7").unwrap();
-        assert!(env.calls()[0].starts_with("new_window(sess,/repo,resume)"));
-    }
-
-    #[test]
-    fn launch_with_cwd_declines_agents_without_a_resume_grammar() {
-        let env = FakeEnv::new();
-        let err =
-            launch_with_cwd_env(&env, "sess", "/repo", "agy", "antigravity", "x").unwrap_err();
-        assert_eq!(err, "resume for antigravity not supported yet");
+        let err = launch_with_cwd_env(&env, "sess", "/repo", "unknown", "x").unwrap_err();
+        assert_eq!(err, "resume for unknown not supported yet");
         assert!(env.calls().is_empty(), "nothing launched");
     }
 
@@ -1359,10 +1346,9 @@ mod tests {
     }
 
     #[test]
-    fn no_cwd_error_names_both_escape_hatches() {
+    fn no_cwd_error_names_the_escape_hatch() {
         let err = no_cwd_error("f4ac0121-58e7");
         assert!(err.contains("no cwd for f4ac0121-58e7"));
         assert!(err.contains("@ /path"));
-        assert!(err.contains("park the pane"));
     }
 }

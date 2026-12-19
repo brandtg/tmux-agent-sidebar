@@ -17,11 +17,11 @@ use std::path::Path;
 use crate::todo::{TodoItem, TodoList};
 
 const USAGE: &str = "\
-usage: tmux-agent-sidebar todo add <text...>  append one open item
-       tmux-agent-sidebar todo list           print the list (1-based)
-       tmux-agent-sidebar todo done <n>       mark item n done
-       tmux-agent-sidebar todo open <n>       mark item n open
-       tmux-agent-sidebar todo rm <n>         delete item n";
+usage: tmux-agent-sidebar todo add [--list <name>] <text...>  append one open item
+       tmux-agent-sidebar todo list                           print the list (1-based)
+       tmux-agent-sidebar todo done <n>                       mark item n done
+       tmux-agent-sidebar todo open <n>                       mark item n open
+       tmux-agent-sidebar todo rm <n>                         delete item n";
 
 /// Resolve the user's state directory and dispatch. No `TMUX_PANE`
 /// requirement: the list is per-user, not per-pane.
@@ -52,14 +52,53 @@ pub(crate) fn cmd_todo_in(dir: &Path, args: &[String]) -> i32 {
 }
 
 /// Join the args with spaces (so both quoted and bare multi-word calls
-/// work), trim, and push one open item. Silent on success.
+/// work), trim, and push one open item. An optional leading `--list
+/// <name>` / `-l <name>` / `--list=<name>` targets a named list
+/// (creating `# <name>` if it does not exist yet). Silent on success.
 fn cmd_add(dir: &Path, args: &[String]) -> i32 {
+    let mut target_list: Option<String> = None;
+    let mut rest = args;
+    if let Some(first) = rest.first().map(String::as_str) {
+        if first == "--list" || first == "-l" {
+            let Some(name) = rest.get(1) else {
+                eprintln!("error: {first} requires a list name\n{USAGE}");
+                return 2;
+            };
+            let trimmed = name
+                .replace("\r\n", "\n")
+                .replace(['\r', '\n'], " ")
+                .trim()
+                .to_string();
+            if trimmed.is_empty() {
+                eprintln!("error: list name is empty\n{USAGE}");
+                return 2;
+            }
+            target_list = Some(trimmed);
+            rest = &rest[2..];
+        } else if let Some(name) = first.strip_prefix("--list=") {
+            let trimmed = name
+                .replace("\r\n", "\n")
+                .replace(['\r', '\n'], " ")
+                .trim()
+                .to_string();
+            if trimmed.is_empty() {
+                eprintln!("error: list name is empty\n{USAGE}");
+                return 2;
+            }
+            target_list = Some(trimmed);
+            rest = &rest[1..];
+        }
+    }
+    if rest.first().map(String::as_str) == Some("--") {
+        rest = &rest[1..];
+    }
+
     // The file is line-delimited: an embedded `\n`/`\r` would silently
     // split one item into two (or swallow the tail) once re-parsed. The
     // CLI folds them into spaces — a `\r\n` pair into one space — the
     // TUI's add line cannot receive a raw newline, so only this path
     // needs the guard (audit B-56).
-    let text = args
+    let text = rest
         .join(" ")
         .replace("\r\n", "\n")
         .replace(['\r', '\n'], " ")
@@ -69,23 +108,34 @@ fn cmd_add(dir: &Path, args: &[String]) -> i32 {
         eprintln!("error: todo text is empty\n{USAGE}");
         return 2;
     }
-    match crate::todo::update_in(dir, |lists| {
-        // Append to the end of the file: the last list in order, or the
-        // implicit default group when the file is empty. (Targeting a
-        // specific list is not supported yet — see the lists design
-        // doc.)
-        if lists.is_empty() {
-            lists.push(TodoList {
-                name: crate::todo::DEFAULT_LIST_NAME.into(),
-                named: false,
-                items: Vec::new(),
-            });
+    match crate::todo::update_in(dir, |lists| match target_list {
+        Some(name) => {
+            if let Some(list) = lists.iter_mut().find(|l| l.display_name() == name) {
+                list.items.push(TodoItem { text, done: false });
+            } else {
+                lists.push(TodoList {
+                    name,
+                    named: true,
+                    items: vec![TodoItem { text, done: false }],
+                });
+            }
         }
-        lists
-            .last_mut()
-            .expect("a list exists")
-            .items
-            .push(TodoItem { text, done: false });
+        None => {
+            // Append to the end of the file: the last list in order, or
+            // the implicit default group when the file is empty.
+            if lists.is_empty() {
+                lists.push(TodoList {
+                    name: crate::todo::DEFAULT_LIST_NAME.into(),
+                    named: false,
+                    items: Vec::new(),
+                });
+            }
+            lists
+                .last_mut()
+                .expect("a list exists")
+                .items
+                .push(TodoItem { text, done: false });
+        }
     }) {
         Ok(_) => 0,
         Err(e) => {
@@ -381,6 +431,51 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("todos.txt")).unwrap(),
             "# Work\n[ ] w\n[ ] later\n"
+        );
+    }
+
+    #[test]
+    fn add_with_list_targets_existing_list_or_creates_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("todos.txt"),
+            "# Work\n[ ] w1\n# Home\n[ ] h1\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            cmd_todo_in(dir.path(), &args(&["add", "--list", "Work", "w2"])),
+            0
+        );
+        assert_eq!(
+            cmd_todo_in(dir.path(), &args(&["add", "-l", "Home", "h2"])),
+            0
+        );
+        assert_eq!(
+            cmd_todo_in(dir.path(), &args(&["add", "--list=Errands", "milk"])),
+            0
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("todos.txt")).unwrap(),
+            "# Work\n[ ] w1\n[ ] w2\n# Home\n[ ] h1\n[ ] h2\n# Errands\n[ ] milk\n"
+        );
+    }
+
+    #[test]
+    fn add_with_list_rejects_missing_or_empty_name() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(cmd_todo_in(dir.path(), &args(&["add", "--list"])), 2);
+        assert_eq!(
+            cmd_todo_in(dir.path(), &args(&["add", "--list", "  ", "item"])),
+            2
+        );
+        assert_eq!(
+            cmd_todo_in(dir.path(), &args(&["add", "--list=", "item"])),
+            2
+        );
+        assert_eq!(
+            cmd_todo_in(dir.path(), &args(&["add", "--list", "Work"])),
+            2
         );
     }
 
