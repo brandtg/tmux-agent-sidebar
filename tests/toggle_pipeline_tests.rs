@@ -345,11 +345,19 @@ fn narrow_client_auto_hides_the_split_and_a_wide_client_restores_it() {
     let out = server.tmux(&["split-window", "-t", &server.window, "-h"]);
     assert!(out.status.success(), "seeding the second pane failed");
     let pane_path = server.pane_path();
-    let window_layout = || server.window_option("window_layout");
+    let pane_geometry = || {
+        server.tmux_ok(&[
+            "list-panes",
+            "-t",
+            &server.window,
+            "-F",
+            "#{pane_id} #{pane_left} #{pane_top} #{pane_width} #{pane_height}",
+        ])
+    };
 
     // Create the split under a wide (desktop) client.
     assert_eq!(server.pane_count(), 2, "fixture: two base panes");
-    let pre_sidebar_layout = window_layout();
+    let pre_sidebar_geometry = pane_geometry();
     let code = run_toggle(&["toggle", &server.window, &pane_path, "200"]);
     assert_eq!(code, 0, "toggle create must exit 0");
     assert!(server.sidebar_pane().is_some(), "sidebar split must appear");
@@ -363,9 +371,9 @@ fn narrow_client_auto_hides_the_split_and_a_wide_client_restores_it() {
     );
     assert_eq!(server.pane_count(), 2, "only the base panes remain");
     assert_eq!(
-        window_layout(),
-        pre_sidebar_layout,
-        "the close must replay the pre-sidebar arrangement"
+        pane_geometry(),
+        pre_sidebar_geometry,
+        "the close must preserve the pre-sidebar pane arrangement"
     );
     assert_eq!(
         server.window_option("@sidebar_auto_hidden"),

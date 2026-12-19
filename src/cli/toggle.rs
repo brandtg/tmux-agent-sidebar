@@ -172,10 +172,11 @@ fn run_toggle(
 /// Create a window's split-pane sidebar: the shared open path for the
 /// `toggle` command and the `maintain-width` restore. Resolves the
 /// target pane from the current geometry, snapshots the pre-sidebar
-/// layout so the close path can replay it, records the width before the
-/// split (so the maintain-width hook the split fires sees last ==
-/// current and cannot insta-hide the pane just created), role-tags and
-/// dedupes the new pane, and puts focus back.
+/// layout (the legacy close-path fallback on windows whose live layout
+/// cannot be rebuilt), records the width before the split (so the
+/// maintain-width hook the split fires sees last == current and cannot
+/// insta-hide the pane just created), role-tags and dedupes the new
+/// pane, and puts focus back.
 fn open_split_sidebar(
     window_id: &str,
     pane_path: &str,
@@ -309,12 +310,14 @@ fn run_chained(commands: &[Vec<&str>]) {
 ///   the toggle-all sweep, which force-splits windows a small client may
 ///   already have shrunk. A failed `#{window_width}` query is not
 ///   recorded: the next crossing would be measured from a phantom zero;
-/// - the layout snapshot lets the close path put every pane back where
-///   it was (see `restore_window_layout`): tmux redistributes a killed
-///   pane's space to its layout-tree neighbors rather than undoing the
-///   original split, so without it every toggle cycle shaves a few
-///   columns off the panes next to the sidebar. An empty read (tmux
-///   failed to answer) writes nothing, same as the old dedicated helper.
+/// - the layout snapshot is the legacy close-path fallback (see
+///   `restore_window_layout`): tmux redistributes a killed pane's space
+///   to its layout-tree neighbors rather than undoing the original
+///   split, so without a restore every toggle cycle shaves a few columns
+///   off the panes next to the sidebar. The live preservation path
+///   (`layout_without_pane`) handles tmux 3.8+; this snapshot backs the
+///   older-tmux/zoomed/floating fallback. An empty read (tmux failed to
+///   answer) writes nothing, same as the old dedicated helper.
 fn chain_pre_split_writes(window_id: &str, window_width: u32, layout: &str) {
     let width_value = tmux::sanitize_option_value(&window_width.to_string());
     let layout_value = tmux::sanitize_option_value(layout);
@@ -369,18 +372,37 @@ fn find_window_sidebar(window_id: &str) -> Option<String> {
     })
 }
 
-/// Kill the sidebar pane, then replay the layout snapshot captured at
-/// open time. The restore must happen after the kill: while the sidebar
-/// pane still exists the saved layout's cell count doesn't match the
-/// window and `select-layout` would reject it.
+/// Kill the sidebar pane, preserving the arrangement the window currently
+/// has. The live layout tree is captured *before* the kill (while it
+/// still carries the sidebar leaf), with the sidebar dropped and the
+/// surviving panes rescaled proportionally to the full window — so panes
+/// the user resized or rearranged while the sidebar was open keep their
+/// proportions, and no stored layout is forced over them.
+///
+/// Legacy fallbacks (tmux < 3.8 with classic layout strings, zoomed or
+/// floating-pane windows, unparseable layouts): the recorded builtin base
+/// if any, then the pre-sidebar snapshot from open time.
 fn close_sidebar(sidebar_pane: &str, window_id: &str) {
+    let live_layout = crate::cli::layouts::layout_without_pane(window_id, sidebar_pane);
     let _ = tmux::run_tmux(&["kill-pane", "-t", sidebar_pane]);
-    // A window with a recorded sidebar-aware layout base restores by
-    // rebuilding that builtin at the current window size — size-correct
-    // by construction, and it replays the user's chosen arrangement
-    // rather than whatever geometry predated the sidebar. Windows that
-    // never used the layout keys keep the snapshot path.
-    if !crate::cli::layouts::restore_base_builtin(window_id) {
+    let restored = match &live_layout {
+        Some(layout) => {
+            let applied = tmux::run_tmux(&["select-layout", "-t", window_id, layout]).is_some();
+            if applied {
+                let _ = tmux::run_tmux(&[
+                    "set",
+                    "-wu",
+                    "-t",
+                    window_id,
+                    "--",
+                    tmux::SIDEBAR_SAVED_LAYOUT,
+                ]);
+            }
+            applied
+        }
+        None => false,
+    };
+    if !restored && !crate::cli::layouts::restore_base_builtin(window_id) {
         restore_window_layout(window_id);
     }
     // Whatever closed this sidebar — the manual toggle, the toggle-all
@@ -426,7 +448,9 @@ fn clear_close_path_state(window_id: &str) {
     ]);
 }
 
-/// Apply the saved pre-sidebar layout, then clear the snapshot. A
+/// Legacy close-path fallback: apply the saved pre-sidebar layout, then
+/// clear the snapshot. Used when `layout_without_pane` cannot rebuild the
+/// live tree (tmux < 3.8, zoomed/floating windows, parse failure). A
 /// failed `select-layout` (panes opened or closed since the snapshot)
 /// leaves the option in place: it is stale, but a fresh snapshot
 /// overwrites it on the next open and a matching one still restores
@@ -532,13 +556,19 @@ pub(crate) fn schedule_restore_after_pane_exit(pane_id: &str) {
     // state behind.
     clear_close_path_state(&window_id);
 
-    // A window with a recorded sidebar-aware layout base restores by
-    // rebuilding that builtin a moment later, when the pane is actually
-    // gone (the tree is generated from the surviving panes at fire
-    // time, so it is always size-correct), falling back to the saved
-    // pre-sidebar layout snapshot if `--restore-base` fails (mirroring
-    // `close_sidebar`). Windows that never used the layout keys go
-    // straight to the snapshot path below.
+    // Preserve the live arrangement, mirroring `close_sidebar`: compute
+    // the surviving tree now (while the TUI's pane still exists) and
+    // apply it once the pane has actually exited.
+    if let Some(layout) = crate::cli::layouts::layout_without_pane(&window_id, pane_id) {
+        let command = scheduled_restore_command(&window_id, &layout);
+        let _ = tmux::run_tmux(&["run-shell", "-b", &command]);
+        return;
+    }
+
+    // Legacy fallbacks (tmux < 3.8, zoomed/floating windows, unparseable
+    // layout): rebuild the recorded builtin base a moment later, falling
+    // back to the saved pre-sidebar layout snapshot if `--restore-base`
+    // fails.
     let base = tmux::display_message(
         &window_id,
         &format!("#{{{}}}", crate::cli::layouts::SIDEBAR_LAYOUT_BASE),
@@ -783,11 +813,12 @@ fn dedupe_window_sidebars() {
 /// window with a split-pane sidebar shrinks below the popup threshold —
 /// a phone client attached, or an existing small client shrank the
 /// window — the split pane would degenerate into a sliver, so the
-/// window's own sidebar closes (its saved layout replays via the normal
-/// close path) and the window is marked `@sidebar_auto_hidden`. The
-/// mirror direction undoes exactly that: a marked window whose viewport
-/// is wide again — an upward threshold crossing, or an at/above-
-/// threshold client selecting the window — reopens its split sidebar
+/// window's own sidebar closes (the surviving panes take the reclaimed
+/// columns via the normal close path) and the window is marked
+/// `@sidebar_auto_hidden`. The mirror direction undoes exactly that: a
+/// marked window whose viewport is wide again — an upward threshold
+/// crossing, or an at/above-threshold client selecting the window —
+/// reopens its split sidebar
 /// through the normal create path and clears the mark. Manual closes
 /// and the toggle-all sweep clear the mark, so only an auto-hide is
 /// ever restored. Per-window state only (one boolean option), and both
@@ -866,10 +897,10 @@ pub(crate) fn cmd_maintain_width(args: &[String]) -> i32 {
         // real panes keep the whole viewport. Either a client narrower
         // than the popup threshold drove this event (a phone attached,
         // switched to this window, or resized), or the window itself
-        // just crossed the threshold downward. The close replays the
-        // saved pre-sidebar layout; the restore direction below brings
-        // the sidebar back when a wide viewport drives the window
-        // again.
+        // just crossed the threshold downward. The close drops the
+        // sidebar and rescales the surviving panes proportionally; the
+        // restore direction below brings the sidebar back when a wide
+        // viewport drives the window again.
         close_sidebar(
             &sidebar_pane.expect("checked by both hide predicates"),
             window_id,

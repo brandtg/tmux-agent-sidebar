@@ -331,11 +331,13 @@ pub const SIDEBAR_AUTO_HIDE: &str = "@sidebar_auto_hide";
 /// manual close or a `toggle-all` sweep is never second-guessed.
 pub const SIDEBAR_AUTO_HIDDEN: &str = "@sidebar_auto_hidden";
 /// Window-scoped `#{window_layout}` snapshot taken immediately before the
-/// sidebar split is created. The close paths replay it with
-/// `select-layout` so every pane returns to its pre-sidebar geometry —
-/// without it, tmux hands a killed pane's space to its layout-tree
-/// neighbors and repeated toggles progressively shrink them. Cleared
-/// again once the restore succeeds.
+/// sidebar split is created. Kept as the legacy close-path fallback for
+/// windows whose live layout cannot be rebuilt (tmux < 3.8, zoomed or
+/// floating-pane windows, unparseable layout): the close paths replay it
+/// with `select-layout` so every pane returns to its pre-sidebar
+/// geometry. On tmux 3.8+ the close path instead preserves the current
+/// arrangement (`layout_without_pane`). Cleared once the restore
+/// succeeds.
 pub const SIDEBAR_SAVED_LAYOUT: &str = "@sidebar_saved_layout";
 /// Window-scoped last-seen `#{window_width}`, written by the
 /// `maintain-width` subcommand (and by the toggle paths whenever a split

@@ -395,16 +395,41 @@ fn maintain_width_self_heals_when_panes_change_then_replays() {
     assert_eq!(height_sum + 2, 40, "stacked base panes tile the height");
 }
 
+/// Regression: a recorded M-1-shape builtin base must not be forced back
+/// over the panes when the sidebar closes. The close path preserves the
+/// arrangement the user currently has: dropping the sidebar rescales the
+/// surviving panes proportionally (90:38 at 129 cols → 112:47 at 159),
+/// never rewriting them to the base's equal columns (80/79).
 #[test]
 #[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
-fn closing_the_sidebar_restores_the_recorded_base_builtin() {
+fn closing_the_sidebar_preserves_the_current_layout_over_a_recorded_base() {
     if skip_without_json_layouts() {
         return;
     }
     let server = ScopedServer::spawn_seeded();
     create_sidebar(&server);
-    let code = run_layouts(&["layouts", "even-vertical", &server.window]);
+
+    // The user applies the sidebar-aware even-horizontal builtin
+    // (prefix+M-1): the two base panes go equal columns and the builtin
+    // is recorded as the window's `@sidebar_layout_base`.
+    let code = run_layouts(&["layouts", "even-horizontal", &server.window]);
     assert_eq!(code, 0);
+    assert_eq!(
+        server.window_option("#{@sidebar_layout_base}"),
+        "even-horizontal"
+    );
+
+    // While the sidebar stays open they resize the panes into their own
+    // unequal arrangement.
+    let out = server.tmux(&["resize-pane", "-t", &server.pane, "-x", "90"]);
+    assert!(out.status.success(), "tmux resize-pane failed");
+    let main_w = server
+        .geometry()
+        .into_iter()
+        .find(|(id, ..)| id == &server.pane)
+        .map(|(_, _, _, w, _)| w)
+        .expect("main pane");
+    assert_eq!(main_w, 90, "fixture: main pane resized to 90 cols");
 
     let pane_path = server.tmux_ok(&[
         "display-message",
@@ -417,10 +442,11 @@ fn closing_the_sidebar_restores_the_recorded_base_builtin() {
     assert_eq!(code, 0, "toggle close must exit 0");
     assert!(server.sidebar_pane().is_none(), "sidebar gone");
 
-    // The base builtin (even-vertical over the two base panes) is
-    // rebuilt at the full window size — not the pre-sidebar snapshot.
+    // The 90:38 split is rescaled to the full window: spread(159, 90/38)
+    // → 112/47. The old close path replayed the recorded base instead,
+    // snapping the panes back to equal 80/79 columns.
     let (l, t, w, h) = server.pane_geometry(&server.pane);
-    assert_eq!((l, t, w, h), (0, 0, 160, 20), "first pane after restore");
+    assert_eq!((l, t, w, h), (0, 0, 112, 40), "first pane keeps its share");
     let other = server
         .geometry()
         .iter()
@@ -429,8 +455,71 @@ fn closing_the_sidebar_restores_the_recorded_base_builtin() {
         .expect("second base pane");
     assert_eq!(
         server.pane_geometry(&other),
-        (0, 21, 160, 19),
-        "second pane after restore"
+        (113, 0, 47, 40),
+        "second pane keeps its share"
+    );
+}
+
+/// Close → reopen → close keeps the user's proportions: the reopened
+/// sidebar is split off the edge without forcing a builtin layout, and
+/// the next close reclaims its columns proportionally again.
+#[test]
+#[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
+fn closing_and_reopening_the_sidebar_preserves_pane_proportions() {
+    if skip_without_json_layouts() {
+        return;
+    }
+    let server = ScopedServer::spawn_seeded();
+    create_sidebar(&server);
+    let pane_path = server.tmux_ok(&[
+        "display-message",
+        "-p",
+        "-t",
+        &server.pane,
+        "#{pane_current_path}",
+    ]);
+
+    // Side-by-side base panes with a custom 90/38 split, arranged while
+    // the sidebar is open.
+    let code = run_layouts(&["layouts", "even-horizontal", &server.window]);
+    assert_eq!(code, 0);
+    let out = server.tmux(&["resize-pane", "-t", &server.pane, "-x", "90"]);
+    assert!(out.status.success(), "tmux resize-pane failed");
+
+    let base_widths = |server: &ScopedServer| -> Vec<u32> {
+        let sidebar = server.sidebar_pane();
+        server
+            .geometry()
+            .into_iter()
+            .filter(|(id, ..)| Some(id) != sidebar.as_ref())
+            .map(|(_, _, _, w, _)| w)
+            .collect()
+    };
+    assert_eq!(
+        base_widths(&server),
+        vec![90, 38],
+        "fixture: custom 90/38 base split"
+    );
+
+    let code = run_toggle(&["toggle", &server.window, &pane_path, "200"]);
+    assert_eq!(code, 0, "close must exit 0");
+    assert!(server.sidebar_pane().is_none());
+    assert_eq!(
+        base_widths(&server),
+        vec![112, 47],
+        "close preserves proportions"
+    );
+
+    let code = run_toggle(&["toggle", &server.window, &pane_path, "200"]);
+    assert_eq!(code, 0, "reopen must exit 0");
+    assert!(server.sidebar_pane().is_some());
+    let code = run_toggle(&["toggle", &server.window, &pane_path, "200"]);
+    assert_eq!(code, 0, "second close must exit 0");
+    assert!(server.sidebar_pane().is_none());
+    assert_eq!(
+        base_widths(&server),
+        vec![112, 47],
+        "close-reopen-close converges on the same proportions"
     );
 }
 #[test]

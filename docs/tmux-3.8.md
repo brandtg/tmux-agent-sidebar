@@ -165,3 +165,12 @@ rough on light terminals.
   destroyed user proportions the replay now preserves); `@sidebar_layout_base`
   remains solely for the close-path builtin restore. Gated by
   `@sidebar_layout_replay` (default on) and the JSON-layout version check.
+- 2026-12-18 — Close path preserves the current arrangement: `toggle` /
+  `maintain-width` closes (and the TUI `q` exit) now capture the live
+  `#{window_layout}`, drop the sidebar leaf from the JSON tree and rescale
+  the surviving panes proportionally (`layouts::layout_without_pane`).
+  Previously they replayed the recorded `@sidebar_layout_base` builtin or
+  the pre-open snapshot, which forced an old M-1-shaped layout over panes
+  the user had resized or rearranged while the sidebar was open. The base
+  and snapshot remain as legacy fallbacks for tmux < 3.8 / zoomed /
+  floating windows, and `layouts --restore-base` stays explicit.
