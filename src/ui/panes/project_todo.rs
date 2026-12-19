@@ -18,7 +18,6 @@ use ratatui::{
 };
 
 use crate::state::{AppState, Focus, TodoRowTarget};
-use crate::ui::colors::shade_color;
 use crate::ui::text::{display_width, truncate_to_width, wrap_flow};
 
 /// Baseline rows the section occupies when nothing else leaves spare
@@ -123,7 +122,7 @@ pub(super) fn render_project_todo_panel(frame: &mut Frame, state: &mut AppState,
     let done_text_style = Style::default()
         .fg(theme.text_inactive)
         .add_modifier(Modifier::CROSSED_OUT);
-    let row_bg = shade_color(theme.selection_bg, 0.35);
+    let row_bg = theme.selection_bg;
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
@@ -572,7 +571,7 @@ mod tests {
         let output = render_panel_styled(&mut state, 30, 3);
         insta::assert_snapshot!(output, @"
         ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold].[fg:153,bold]m[fg:153,bold]d[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]1[fg:153,bold]/[fg:153,bold]2[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
-        [[fg:153,bg:235] [fg:153,bg:235]][fg:153,bg:235] [fg:153,bg:235]w[fg:153,bg:235]i[fg:153,bg:235]r[fg:153,bg:235]e[fg:153,bg:235] [fg:153,bg:235]t[fg:153,bg:235]h[fg:153,bg:235]e[fg:153,bg:235] [fg:153,bg:235]e[fg:153,bg:235]x[fg:153,bg:235]p[fg:153,bg:235]o[fg:153,bg:235]r[fg:153,bg:235]t[fg:153,bg:235]e[fg:153,bg:235]r[fg:153,bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235]
+        [[fg:153,bg:237] [fg:153,bg:237]][fg:153,bg:237] [fg:153,bg:237]w[fg:153,bg:237]i[fg:153,bg:237]r[fg:153,bg:237]e[fg:153,bg:237] [fg:153,bg:237]t[fg:153,bg:237]h[fg:153,bg:237]e[fg:153,bg:237] [fg:153,bg:237]e[fg:153,bg:237]x[fg:153,bg:237]p[fg:153,bg:237]o[fg:153,bg:237]r[fg:153,bg:237]t[fg:153,bg:237]e[fg:153,bg:237]r[fg:153,bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237]
         [[fg:240]✓[fg:240]][fg:240] [fg:240]s[fg:244,crossed]h[fg:244,crossed]i[fg:244,crossed]p[fg:244,crossed] [fg:244,crossed]i[fg:244,crossed]t[fg:244,crossed]
         ");
     }
@@ -589,7 +588,7 @@ mod tests {
         let output = render_panel_styled(&mut state, 30, 3);
         insta::assert_snapshot!(output, @"
         ─[fg:153,bold] [fg:153,bold]□[fg:153,bold] [fg:153,bold]t[fg:153,bold]o[fg:153,bold]d[fg:153,bold]o[fg:153,bold]s[fg:153,bold].[fg:153,bold]m[fg:153,bold]d[fg:153,bold] [fg:153,bold]·[fg:153,bold] [fg:153,bold]1[fg:153,bold]/[fg:153,bold]2[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]─[fg:153,bold]
-        [[fg:153,bg:235] [fg:153,bg:235]][fg:153,bg:235] [fg:153,bg:235]w[fg:255,bg:235]i[fg:255,bg:235]r[fg:255,bg:235]e[fg:255,bg:235] [fg:255,bg:235]t[fg:255,bg:235]h[fg:255,bg:235]e[fg:255,bg:235] [fg:255,bg:235]e[fg:255,bg:235]x[fg:255,bg:235]p[fg:255,bg:235]o[fg:255,bg:235]r[fg:255,bg:235]t[fg:255,bg:235]e[fg:255,bg:235]r[fg:255,bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235] [bg:235]
+        [[fg:153,bg:237] [fg:153,bg:237]][fg:153,bg:237] [fg:153,bg:237]w[fg:255,bg:237]i[fg:255,bg:237]r[fg:255,bg:237]e[fg:255,bg:237] [fg:255,bg:237]t[fg:255,bg:237]h[fg:255,bg:237]e[fg:255,bg:237] [fg:255,bg:237]e[fg:255,bg:237]x[fg:255,bg:237]p[fg:255,bg:237]o[fg:255,bg:237]r[fg:255,bg:237]t[fg:255,bg:237]e[fg:255,bg:237]r[fg:255,bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237] [bg:237]
         [[fg:240]✓[fg:240]][fg:240] [fg:240]s[fg:244,crossed]h[fg:244,crossed]i[fg:244,crossed]p[fg:244,crossed] [fg:244,crossed]i[fg:244,crossed]t[fg:244,crossed]
         ");
     }
