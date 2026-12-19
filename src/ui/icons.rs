@@ -18,7 +18,7 @@ impl Default for StatusIcons {
     fn default() -> Self {
         Self {
             running: "●".into(),
-            background: "◎".into(),
+            background: "⊙".into(),
             waiting: "◐".into(),
             idle: "○".into(),
             error: "✕".into(),
@@ -33,9 +33,9 @@ impl StatusIcons {
         match set {
             "nerd" => Some(Self {
                 running: "\u{f111}".into(),
-                // FA bullseye (f140), not the notched spinner (f1ce): it
-                // matches the default ◎ shape while staying single-cell.
-                background: "\u{f140}".into(),
+                // FA dot-circle-o (f192): one fewer ring than bullseye (f140),
+                // matching the default ⊙ shape while staying distinct from f111.
+                background: "\u{f192}".into(),
                 waiting: "\u{f042}".into(),
                 idle: "\u{f10c}".into(),
                 error: "\u{f00d}".into(),
@@ -115,7 +115,7 @@ mod tests {
     fn default_icons_match_current_glyphs() {
         let icons = StatusIcons::default();
         assert_eq!(icons.status_icon(&PaneStatus::Running), "●");
-        assert_eq!(icons.status_icon(&PaneStatus::Background), "◎");
+        assert_eq!(icons.status_icon(&PaneStatus::Background), "⊙");
         assert_eq!(icons.status_icon(&PaneStatus::Waiting), "◐");
         assert_eq!(icons.status_icon(&PaneStatus::Idle), "○");
         assert_eq!(icons.status_icon(&PaneStatus::Error), "✕");
@@ -126,12 +126,12 @@ mod tests {
     fn tmux_options_override_defaults() {
         let mut opts = HashMap::new();
         opts.insert(tmux::SIDEBAR_ICON_RUNNING.into(), "◉".into());
-        opts.insert(tmux::SIDEBAR_ICON_BACKGROUND.into(), "⊙".into());
+        opts.insert(tmux::SIDEBAR_ICON_BACKGROUND.into(), "◎".into());
         opts.insert(tmux::SIDEBAR_ICON_UNKNOWN.into(), "∎".into());
 
         let icons = StatusIcons::from_options(&opts);
         assert_eq!(icons.status_icon(&PaneStatus::Running), "◉");
-        assert_eq!(icons.status_icon(&PaneStatus::Background), "⊙");
+        assert_eq!(icons.status_icon(&PaneStatus::Background), "◎");
         assert_eq!(icons.status_icon(&PaneStatus::Unknown), "∎");
         assert_eq!(icons.status_icon(&PaneStatus::Waiting), "◐");
     }
@@ -143,7 +143,7 @@ mod tests {
 
         let icons = StatusIcons::from_options(&opts);
         assert_eq!(icons.status_icon(&PaneStatus::Running), "\u{f111}");
-        assert_eq!(icons.status_icon(&PaneStatus::Background), "\u{f140}");
+        assert_eq!(icons.status_icon(&PaneStatus::Background), "\u{f192}");
         assert_eq!(icons.status_icon(&PaneStatus::Waiting), "\u{f042}");
         assert_eq!(icons.status_icon(&PaneStatus::Idle), "\u{f10c}");
         assert_eq!(icons.status_icon(&PaneStatus::Error), "\u{f00d}");

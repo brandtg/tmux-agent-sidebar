@@ -322,7 +322,7 @@ impl PaneStatus {
     pub fn icon(&self) -> &'static str {
         match self {
             Self::Running => "●",
-            Self::Background => "◎",
+            Self::Background => "⊙",
             Self::Waiting => "◐",
             Self::Idle => "○",
             Self::Error => "✕",
@@ -356,7 +356,7 @@ mod tests {
     #[test]
     fn pane_status_icon_all_variants() {
         assert_eq!(PaneStatus::Running.icon(), "●");
-        assert_eq!(PaneStatus::Background.icon(), "◎");
+        assert_eq!(PaneStatus::Background.icon(), "⊙");
         assert_eq!(PaneStatus::Waiting.icon(), "◐");
         assert_eq!(PaneStatus::Idle.icon(), "○");
         assert_eq!(PaneStatus::Error.icon(), "✕");
