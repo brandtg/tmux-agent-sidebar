@@ -93,12 +93,17 @@ impl Default for ColorTheme {
             // nearest 256-cube point (174 reads salmon-pink, not orange).
             agent_claude: Color::Indexed(173),
             agent_codex: Color::Indexed(141),
-            agent_opencode: Color::Indexed(117),
+            // Muted sky blue (#5fafd7) — same hue as the OpenCode brand
+            // blue, pulled down from the neon #87d7ff (117) so the agent
+            // name reads matte instead of glowing.
+            agent_opencode: Color::Indexed(74),
             agent_hermes: Color::Indexed(214),
-            // Aquamarine — the agent palette already holds a terracotta
-            // (claude), periwinkle (codex), powder blue (opencode), and gold
-            // (hermes); a second blue would read as OpenCode's.
-            agent_antigravity: Color::Indexed(78),
+            // Muted jade (#5faf87) — a desaturated aquamarine, the matte
+            // counterpart of 78. The agent palette already holds a
+            // terracotta (claude), periwinkle (codex), muted sky blue
+            // (opencode), and gold (hermes); a second blue would read as
+            // OpenCode's.
+            agent_antigravity: Color::Indexed(72),
 
             text_active: Color::Indexed(255),
             text_muted: Color::Indexed(252),
@@ -573,8 +578,12 @@ mod tests {
         let theme = ColorTheme::default();
         assert_eq!(theme.agent_color(&AgentType::Claude), Color::Indexed(173));
         assert_eq!(theme.agent_color(&AgentType::Codex), Color::Indexed(141));
-        assert_eq!(theme.agent_color(&AgentType::OpenCode), Color::Indexed(117));
+        assert_eq!(theme.agent_color(&AgentType::OpenCode), Color::Indexed(74));
         assert_eq!(theme.agent_color(&AgentType::Hermes), Color::Indexed(214));
+        assert_eq!(
+            theme.agent_color(&AgentType::Antigravity),
+            Color::Indexed(72)
+        );
         assert_eq!(theme.agent_color(&AgentType::Unknown), theme.status_unknown);
     }
 

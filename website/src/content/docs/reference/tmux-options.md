@@ -79,9 +79,9 @@ The done / waiting / failed chyron flash — the banner that fires when a turn f
 | ------------------------------- | ------------------ | -------------------- |
 | `@sidebar_color_agent_claude`   | `173`&nbsp;(claude orange) | Claude brand color   |
 | `@sidebar_color_agent_codex`    | `141`&nbsp;(purple)     | Codex brand color    |
-| `@sidebar_color_agent_opencode` | `117`&nbsp;(light blue) | OpenCode brand color |
+| `@sidebar_color_agent_opencode` | `74`&nbsp;(muted sky blue) | OpenCode brand color |
 | `@sidebar_color_agent_hermes`   | `214`&nbsp;(orange)     | Hermes brand color   |
-| `@sidebar_color_agent_antigravity` | `78`&nbsp;(aquamarine) | Antigravity brand color |
+| `@sidebar_color_agent_antigravity` | `72`&nbsp;(muted jade) | Antigravity brand color |
 
 ## Text colors
 
