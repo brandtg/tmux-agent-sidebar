@@ -18,11 +18,58 @@ const TRANSCRIPT_TAIL_BYTES: u64 = 512 * 1024;
 /// Antigravity payloads carry a `workspacePaths` array (first entry is the
 /// workspace root) and a `conversationId` instead of Claude-style `cwd` /
 /// `session_id` — verified against real CLI 1.4.2 payloads. There is no
-/// `permission_mode`, worktree object, or subagent id.
+/// `permission_mode` or worktree object.
+///
+/// A subagent runs as its own conversation sharing the parent's
+/// `$TMUX_PANE`: its payloads carry the child's `conversationId` while
+/// `rootConversationId` names the parent conversation (verified against agy
+/// 1.6.2). Expose the child id as `agent_id` so the hook dispatch gate drops
+/// the child's lifecycle events before they can idle or re-key the parent
+/// pane, and route the event through the root conversation id so pane-less
+/// resolution still finds the parent's pane binding.
 fn base(input: &Value) -> EventBase {
+    let child = subagent_conversation_id(input);
     EventBase::new(input, ANTIGRAVITY_AGENT)
         .with_cwd(first_workspace_path(input))
-        .with_session_id(optional_str(input, "conversationId"))
+        .with_session_id(conversation_session_id(input))
+        .with_agent_id(child)
+}
+
+/// The child conversation id when the payload came from a subagent
+/// conversation; `None` for a top-level conversation. A top-level agy
+/// payload sets `rootConversationId` equal to its own `conversationId`
+/// (older payloads may omit it), while a nested conversation reports the
+/// top-level id in `rootConversationId` and may also carry
+/// `parentConversationId`.
+fn subagent_conversation_id(input: &Value) -> Option<String> {
+    let conversation = json_str(input, "conversationId");
+    let root = json_str(input, "rootConversationId");
+    let parent = json_str(input, "parentConversationId");
+    let is_child = !parent.is_empty()
+        || (!root.is_empty() && !conversation.is_empty() && root != conversation);
+    if !is_child {
+        return None;
+    }
+    if !conversation.is_empty() {
+        Some(conversation.to_string())
+    } else if !parent.is_empty() {
+        Some(parent.to_string())
+    } else {
+        None
+    }
+}
+
+/// The conversation id pane resolution should use. Subagent events belong to
+/// the root conversation that owns the pane, so use `rootConversationId`
+/// (falling back to `parentConversationId`) for them; top-level events keep
+/// using `conversationId`.
+fn conversation_session_id(input: &Value) -> Option<String> {
+    if let Some(child) = subagent_conversation_id(input) {
+        return optional_str(input, "rootConversationId")
+            .or_else(|| optional_str(input, "parentConversationId"))
+            .or(Some(child));
+    }
+    optional_str(input, "conversationId")
 }
 
 /// Antigravity mounts workspaces as a list; the first one anchors repo
@@ -323,6 +370,18 @@ impl EventAdapter for AntigravityAdapter {
                     let detail = if error.is_empty() { reason } else { error };
                     return Some(base(input).stop_failure(detail.to_string()));
                 }
+                // `fullyIdle: false` means agy still has background work
+                // (an `invoke_subagent` child, a background `run_command`,
+                // …) and will resume this conversation once it finishes.
+                // Treating this Stop as final flipped the pane to idle + done
+                // while the agent was still working; the later `fullyIdle:
+                // true` Stop resolves it. Subagent conversations also emit
+                // Stop, but their payloads carry a child `conversationId`
+                // (tagged as `agent_id` in `base`) and are dropped by the
+                // hook dispatch gate before they can touch the parent pane.
+                if input.get("fullyIdle").and_then(Value::as_bool) == Some(false) {
+                    return None;
+                }
                 // The Stop payload carries no assistant message; pull the
                 // final response from the transcript. agy parses hook stdout
                 // as the response — nothing may be printed, so unlike Codex
@@ -343,9 +402,10 @@ impl EventAdapter for AntigravityAdapter {
                         json_value_or_null(&tool_call, "args"),
                     ),
                     tool_response: tool_response(input),
-                    // Antigravity payloads carry `conversationId` (protojson
-                    // camelCase), matching `base()` above.
-                    session_id: optional_str(input, "conversationId"),
+                    // Route child tool activity through the root conversation
+                    // id as well; `conversationId` is the child's own id for
+                    // a subagent payload.
+                    session_id: conversation_session_id(input),
                 })
             }
             _ => None,
@@ -1105,6 +1165,197 @@ mod tests {
                 assert_eq!(prompt, "real user prompt");
             }
             other => panic!("expected UserPromptSubmit, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn stop_with_fully_idle_false_is_not_a_completed_turn() {
+        // A parent Stop while background work remains (subagent or async
+        // command) carries `fullyIdle: false`; it must not resolve the pane
+        // to idle + done. The later `fullyIdle: true` Stop owns completion.
+        assert!(
+            AntigravityAdapter
+                .parse(
+                    "stop",
+                    &json!({
+                        "terminationReason": "NO_TOOL_CALL",
+                        "error": "",
+                        "fullyIdle": false,
+                        "conversationId": "conv-parent",
+                        "rootConversationId": "conv-parent"
+                    }),
+                )
+                .is_none()
+        );
+        // Missing `fullyIdle` (older payloads / minimal fixtures) keeps the
+        // completed-turn behavior.
+        assert!(matches!(
+            AntigravityAdapter
+                .parse("stop", &json!({"terminationReason": "NO_TOOL_CALL"}))
+                .unwrap(),
+            AgentEvent::Stop { .. }
+        ));
+        // An error termination still surfaces even while background work is
+        // alive: the failure is explicit, and a later resume turn recovers.
+        assert!(matches!(
+            AntigravityAdapter
+                .parse(
+                    "stop",
+                    &json!({
+                        "terminationReason": "ERROR",
+                        "error": "boom",
+                        "fullyIdle": false
+                    }),
+                )
+                .unwrap(),
+            AgentEvent::StopFailure { .. }
+        ));
+    }
+
+    #[test]
+    fn subagent_conversation_events_are_tagged_for_the_parent_pane() {
+        let child = "child-conv";
+        let parent = "parent-conv";
+        let session_start = AntigravityAdapter
+            .parse(
+                "session-start",
+                &json!({
+                    "conversationId": child,
+                    "rootConversationId": parent,
+                    "workspacePaths": ["/tmp/w"]
+                }),
+            )
+            .unwrap();
+        match session_start {
+            AgentEvent::SessionStart {
+                agent_id,
+                session_id,
+                ..
+            } => {
+                assert_eq!(agent_id.as_deref(), Some(child));
+                assert_eq!(session_id.as_deref(), Some(parent));
+            }
+            other => panic!("expected SessionStart, got {:?}", other),
+        }
+
+        let prompt = AntigravityAdapter
+            .parse(
+                "user-prompt-submit",
+                &json!({
+                    "conversationId": child,
+                    "rootConversationId": parent,
+                    "workspacePaths": ["/tmp/w"]
+                }),
+            )
+            .unwrap();
+        match prompt {
+            AgentEvent::UserPromptSubmit {
+                agent_id,
+                session_id,
+                ..
+            } => {
+                assert_eq!(agent_id.as_deref(), Some(child));
+                assert_eq!(session_id.as_deref(), Some(parent));
+            }
+            other => panic!("expected UserPromptSubmit, got {:?}", other),
+        }
+
+        let stop = AntigravityAdapter
+            .parse(
+                "stop",
+                &json!({
+                    "conversationId": child,
+                    "rootConversationId": parent,
+                    "fullyIdle": true,
+                    "terminationReason": "NO_TOOL_CALL",
+                    "error": ""
+                }),
+            )
+            .unwrap();
+        match stop {
+            AgentEvent::Stop {
+                agent_id,
+                session_id,
+                ..
+            } => {
+                assert_eq!(agent_id.as_deref(), Some(child));
+                assert_eq!(session_id.as_deref(), Some(parent));
+            }
+            other => panic!("expected Stop, got {:?}", other),
+        }
+
+        // A top-level conversation reports itself as the root: no agent_id,
+        // and the conversation id is the pane session binding.
+        let main = AntigravityAdapter
+            .parse(
+                "session-start",
+                &json!({
+                    "conversationId": parent,
+                    "rootConversationId": parent,
+                    "workspacePaths": ["/tmp/w"]
+                }),
+            )
+            .unwrap();
+        match main {
+            AgentEvent::SessionStart {
+                agent_id,
+                session_id,
+                ..
+            } => {
+                assert!(agent_id.is_none());
+                assert_eq!(session_id.as_deref(), Some(parent));
+            }
+            other => panic!("expected SessionStart, got {:?}", other),
+        }
+
+        // `parentConversationId` alone is enough to identify a nested
+        // conversation and supplies the root fallback when root is absent.
+        let nested = AntigravityAdapter
+            .parse(
+                "stop",
+                &json!({
+                    "conversationId": "grandchild-conv",
+                    "parentConversationId": child,
+                    "fullyIdle": true,
+                    "terminationReason": "NO_TOOL_CALL",
+                    "error": ""
+                }),
+            )
+            .unwrap();
+        match nested {
+            AgentEvent::Stop {
+                agent_id,
+                session_id,
+                ..
+            } => {
+                assert_eq!(agent_id.as_deref(), Some("grandchild-conv"));
+                assert_eq!(session_id.as_deref(), Some(child));
+            }
+            other => panic!("expected Stop, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn activity_log_routes_child_conversation_through_the_root() {
+        let event = AntigravityAdapter
+            .parse(
+                "activity-log",
+                &json!({
+                    "conversationId": "child-conv",
+                    "rootConversationId": "parent-conv",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}
+                }),
+            )
+            .unwrap();
+        match event {
+            AgentEvent::ActivityLog { session_id, .. } => {
+                assert_eq!(
+                    session_id.as_deref(),
+                    Some("parent-conv"),
+                    "a subagent's tool activity must route through the parent conversation id"
+                );
+            }
+            other => panic!("expected ActivityLog, got {:?}", other),
         }
     }
 

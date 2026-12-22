@@ -63,7 +63,8 @@ impl EventBase {
         self
     }
 
-    /// Attach the subagent/teammate id (only Claude payloads carry one).
+    /// Attach the subagent/teammate id (Claude carries `agent_id`;
+    /// Antigravity derives it from a child `conversationId`).
     pub(crate) fn with_agent_id(mut self, agent_id: Option<String>) -> Self {
         self.agent_id = agent_id;
         self

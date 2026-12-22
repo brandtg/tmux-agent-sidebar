@@ -216,8 +216,10 @@ impl AgentEvent {
 
     /// The subagent/teammate id when the event came from a child context
     /// sharing the parent's `$TMUX_PANE` (Claude Code populates it only
-    /// for subagent/teammate hooks). Exhaustive over every variant so
-    /// newly added events cannot silently drop the parent-state gate.
+    /// for subagent/teammate hooks; Antigravity uses the child
+    /// `conversationId` when it differs from `rootConversationId`).
+    /// Exhaustive over every variant so newly added events cannot silently
+    /// drop the parent-state gate.
     pub fn agent_id(&self) -> Option<&str> {
         match self {
             Self::SessionStart { agent_id, .. }

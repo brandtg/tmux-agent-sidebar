@@ -67,6 +67,12 @@ carries no prompt text, so the sidebar recovers the prompt from the newest
 (`transcriptPath`) — the same file Antigravity's own transcript viewer
 reads. A missing or unreadable transcript degrades to a status-only update.
 
+A `Stop` with `fullyIdle: false` (subagents or background tasks still
+running) does not resolve the pane; the later `fullyIdle: true` Stop does.
+Hook payloads from subagent conversations carry a `rootConversationId`
+different from their `conversationId`; those child events are ignored so
+they cannot mark the parent pane idle or rewrite its identity.
+
 Conversation titles come from
 `~/.gemini/antigravity-cli/conversation_summaries.db`, read by a background
 poll every 10 seconds and matched to panes by conversation id — the same

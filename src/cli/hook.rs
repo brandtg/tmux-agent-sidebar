@@ -151,12 +151,14 @@ fn payload_preview(input: &serde_json::Value) -> String {
 /// (audit B-52).
 fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> (i32, bool) {
     // Claude populates `agent_id` only for subagent/teammate hook payloads
-    // sharing the parent's `$TMUX_PANE` (audit 2026-11-28 B-13). Without
-    // this gate a subagent's SessionStart/Stop resets the parent's run
-    // clock, clears its prompt, flips a running turn to idle/error, and
-    // fires premature notifications; subagent bookkeeping itself is the
-    // job of the dedicated SubagentStart/SubagentStop arms below, which
-    // carry the id into `@pane_subagents`.
+    // sharing the parent's `$TMUX_PANE` (audit 2026-11-28 B-13); Antigravity
+    // tags child-conversation payloads the same way (`conversationId` differs
+    // from `rootConversationId`, see the adapter's `base`). Without this gate
+    // a subagent's SessionStart/Stop resets the parent's run clock, clears
+    // its prompt, flips a running turn to idle/error, and fires premature
+    // notifications; subagent bookkeeping itself is the job of the dedicated
+    // SubagentStart/SubagentStop arms below, which carry the id into
+    // `@pane_subagents`.
     if event.agent_id().is_some_and(|id| !id.is_empty())
         && !matches!(
             event,
@@ -398,5 +400,99 @@ fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> (i32, bool) 
             handlers::on_teammate_idle(pane, &teammate_name, &idle_reason),
             true,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::antigravity::AntigravityAdapter;
+    use crate::event::EventAdapter;
+    use crate::tmux;
+    use serde_json::json;
+
+    #[test]
+    fn antigravity_subagent_lifecycle_events_leave_parent_pane_untouched() {
+        let _guard = tmux::test_mock::install();
+        let pane = "%AGY_SUBAGENT_DROP";
+        tmux::test_mock::set(pane, tmux::PANE_AGENT, "antigravity");
+        tmux::test_mock::set(pane, tmux::PANE_STATUS, "running");
+        tmux::test_mock::set(pane, tmux::PANE_SESSION_ID, "parent-conv");
+        tmux::test_mock::set(pane, tmux::PANE_SESSION_TITLE, "Parent title");
+        tmux::test_mock::set(pane, tmux::PANE_STARTED_AT, "1700000000");
+        tmux::test_mock::set(pane, tmux::PANE_PROMPT, "parent prompt");
+        tmux::test_mock::set(pane, tmux::PANE_CWD, "/repo");
+
+        let child = json!({
+            "conversationId": "child-conv",
+            "rootConversationId": "parent-conv",
+            "workspacePaths": ["/repo/child"]
+        });
+        let cases = [
+            ("session-start", child.clone()),
+            ("user-prompt-submit", child.clone()),
+            (
+                "stop",
+                json!({
+                    "conversationId": "child-conv",
+                    "rootConversationId": "parent-conv",
+                    "workspacePaths": ["/repo/child"],
+                    "fullyIdle": true,
+                    "terminationReason": "NO_TOOL_CALL",
+                    "error": ""
+                }),
+            ),
+            (
+                "stop",
+                json!({
+                    "conversationId": "child-conv",
+                    "rootConversationId": "parent-conv",
+                    "workspacePaths": ["/repo/child"],
+                    "fullyIdle": true,
+                    "terminationReason": "ERROR",
+                    "error": "subagent failed"
+                }),
+            ),
+        ];
+
+        for (event_name, payload) in cases {
+            let event = AntigravityAdapter
+                .parse(event_name, &payload)
+                .unwrap_or_else(|| panic!("{event_name} should parse"));
+            let (exit, mutated) = handle_event(pane, "antigravity", event);
+            assert_eq!(exit, 0);
+            assert!(!mutated, "{event_name} must be a no-op");
+        }
+
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("running"),
+            "a child conversation must not idle the parent pane"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_SESSION_ID).as_deref(),
+            Some("parent-conv"),
+            "a child conversation must not re-key the parent pane"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_SESSION_TITLE).as_deref(),
+            Some("Parent title")
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STARTED_AT).as_deref(),
+            Some("1700000000")
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_PROMPT).as_deref(),
+            Some("parent prompt")
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_CWD).as_deref(),
+            Some("/repo")
+        );
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_ATTENTION),
+            "a child Stop must not raise the parent's done attention flag"
+        );
     }
 }
