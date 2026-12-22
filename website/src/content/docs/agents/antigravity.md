@@ -14,7 +14,14 @@ Antigravity's summaries store.
 ### Status and prompts
 
 - Live status: `PreInvocation` marks the pane running (it fires before every
-  model call in the turn), `Stop` marks it idle
+  model call in the turn), and the final `Stop` marks it idle. A `Stop` with
+  `fullyIdle: false` means subagents or background tasks are still running
+  (agy resumes the conversation when they finish), so the pane stays running
+  until the `fullyIdle: true` Stop arrives
+- Subagent conversations share the parent's pane and fire their own hooks
+  under a child conversation id (`rootConversationId` names the parent).
+  Those child lifecycle events are ignored so they cannot idle the parent or
+  overwrite its prompt, session binding, or run clock
 - Prompt text from the newest `USER_INPUT` step of the conversation
   transcript, recovered on `PreInvocation` (the hook payload itself carries
   no prompt)
@@ -66,7 +73,7 @@ Antigravity's summaries store.
 | Permission badge            | Hook payloads carry no permission-mode field |
 | Background shell state      | `run_command`'s `RunPersistent` flag is not mapped |
 | Task progress counter       | No todo-style tool feeding the progress display |
-| Sub-agent display           | No subagent lifecycle hooks (`invoke_subagent` appears in the activity log only) |
+| Sub-agent display           | No subagent lifecycle hooks, only the child conversation's own hook events (`invoke_subagent` appears in the activity log only; child events are ignored) |
 | Worktree lifecycle tracking | The `WorktreeCreate` / `WorktreeRemove` hooks no longer exist in the plugin (see [Worktrees](/tmux-agent-sidebar/features/worktree/)) |
 
 ## Setup
