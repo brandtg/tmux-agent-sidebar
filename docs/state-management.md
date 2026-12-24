@@ -152,7 +152,7 @@ Per-pane file-based state:
 | Field | Update Frequency | Description |
 |-------|-----------------|-------------|
 | `repo_groups` | Every 1s | Panes grouped by git repo root (built from the worker-fed snapshot via `apply_session_snapshot`, not stored separately as a session list). The path fed into repo resolution is the launch anchor `@pane_launch_cwd` when set, falling back to the live cwd — so mid-session `cd`s into other checkouts don't regroup the pane |
-| `focus_state.focused_pane_id` | Every 1s, plus immediately on user-initiated pane jumps | Currently focused agent pane |
+| `focus_state.focused_pane_id` | Every 1s, plus immediately on user-initiated in-window pane jumps | Currently focused agent pane; a jump whose target lives in another tmux window leaves this sidebar's own-window context intact so tabbing back never marks the destination window |
 | `focus_state.proxy_focused_pane_id` | Every 1s, cleared immediately on user-initiated pane jumps | Agent pane standing in for the cursor while it sits on a non-agent pane whose row is hidden: the first agent sharing the cursor's window. Applied by the render layer only while the `w` toggle keeps window rows hidden |
 | `focus_state.sidebar_focused` | Every 1s | Whether sidebar pane itself has focus |
 | `focus_state.focus` | On user input | UI focus: `Panes` / `Todos` / `ProjectTodos`; input also triggers an immediate redraw so focus changes appear without waiting for the next poll tick. `Todos` survives a sidebar blur/refocus — coming back restores the keyboard context the user left, the same philosophy as the preserved cursor; the release path is the panel closing (locally or via a shared-visibility adoption), which hands focus back to `Panes`. `ProjectTodos` is the project checklist section stacked above the manual panel; the j/k walk moves `Panes → ProjectTodos → Todos` as one continuous list (the manual panel is pinned to the very bottom so its position never jumps when focus changes projects) |
@@ -401,6 +401,10 @@ struct FocusState {
     focus_written_at: Option<Instant>,
     proxy_focused_pane_id: Option<String>,
     prev_focused_pane_id: Option<String>,
+    /// Pane ids in the sidebar's own window from the last snapshot;
+    /// guards the optimistic jump write so a cross-window jump cannot
+    /// repoint this sidebar's focused/active window.
+    own_window_pane_ids: HashSet<String>,
 }
 
 struct ScrollStates {

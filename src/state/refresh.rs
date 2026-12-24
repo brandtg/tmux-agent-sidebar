@@ -3398,6 +3398,29 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_records_own_window_panes_even_when_the_listing_is_stale() {
+        // The jump guard in `activate_selected_pane` relies on the
+        // sidebar's own-window membership. Which panes share the window
+        // does not depend on whether the listing predates an optimistic
+        // focus write, so the set is recorded before the freshness check.
+        let mut state = AppState::new("%99".into());
+        let fetched_at = std::time::Instant::now();
+        state.focus_state.focus_written_at = Some(fetched_at + std::time::Duration::from_nanos(1));
+
+        state.find_focused_pane_from(
+            &[
+                ("%99".into(), true, "/tmp".into()),
+                ("%7".into(), false, "/tmp".into()),
+            ],
+            fetched_at,
+        );
+
+        assert!(state.focus_state.own_window_pane_ids.contains("%99"));
+        assert!(state.focus_state.own_window_pane_ids.contains("%7"));
+        assert!(!state.focus_state.own_window_pane_ids.contains("%404"));
+    }
+
+    #[test]
     fn fresh_snapshot_still_renames_the_target_after_a_jump() {
         let mut state = AppState::new("%99".into());
         state.focus_state.focused_pane_id = Some("%1".into());
