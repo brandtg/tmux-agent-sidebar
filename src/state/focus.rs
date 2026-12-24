@@ -42,6 +42,17 @@ pub struct FocusState {
     /// the active marker itself.
     pub proxy_focused_pane_id: Option<String>,
     pub prev_focused_pane_id: Option<String>,
+    /// Pane ids that shared the sidebar's own window as of the last
+    /// snapshot, sidebar pane included. A deliberate jump to a pane
+    /// outside this set switches the tmux client to another window: the
+    /// target is that window's context, not this sidebar's, so keeping
+    /// the optimistic `focused_pane_id` write would leave this sidebar
+    /// naming the destination window as focused. Tab back via tmux and
+    /// the window header / active bar / context selection all point at
+    /// the wrong window. Empty before the first snapshot (hand-built
+    /// test fixtures), where membership is unknown and the optimistic
+    /// write applies as before.
+    pub(crate) own_window_pane_ids: std::collections::HashSet<String>,
 }
 
 impl FocusState {
@@ -54,6 +65,7 @@ impl FocusState {
             focus_written_at: None,
             proxy_focused_pane_id: None,
             prev_focused_pane_id: None,
+            own_window_pane_ids: std::collections::HashSet::new(),
         }
     }
 }
@@ -104,6 +116,14 @@ impl AppState {
         panes: &[(String, bool, String)],
         fetched_at: std::time::Instant,
     ) {
+        // Record the sidebar's own-window membership before the
+        // freshness check: which panes share our window does not depend
+        // on when the listing was captured, and the optimistic jump
+        // guard in `activate_selected_pane` reads it.
+        if !panes.is_empty() {
+            self.focus_state.own_window_pane_ids =
+                panes.iter().map(|(id, _, _)| id.clone()).collect();
+        }
         if self
             .focus_state
             .focus_written_at
@@ -259,11 +279,25 @@ impl AppState {
 
         // Update the sidebar immediately so the active marker and
         // repo header highlight move without waiting for the next
-        // periodic tmux refresh. The proxy stands down for the tick in
-        // flight: the last snapshot still shows the previous cursor, so
-        // an unresolved proxy would keep pointing at the window just
-        // left instead of the pane being activated.
-        self.focus_state.focused_pane_id = Some(target_pane_id.clone());
+        // periodic tmux refresh. Only a target sharing this sidebar's
+        // window is this window's context: a jump to another window
+        // switches the tmux client there, so leaving this sidebar
+        // pointing at the destination window made every later tmux tab
+        // back here highlight (and select, via the context reconcile)
+        // the wrong window. The own-window context survives instead;
+        // the destination window's own sidebar tracks the target.
+        // The proxy stands down for the tick in flight: the last
+        // snapshot still shows the previous cursor, so an unresolved
+        // proxy would keep pointing at the window just left instead of
+        // the pane being activated.
+        let target_is_own_window_pane = self.focus_state.own_window_pane_ids.is_empty()
+            || self
+                .focus_state
+                .own_window_pane_ids
+                .contains(&target_pane_id);
+        if target_is_own_window_pane {
+            self.focus_state.focused_pane_id = Some(target_pane_id.clone());
+        }
         self.focus_state.proxy_focused_pane_id = None;
         // The jump always moves tmux focus off the sidebar pane, so drop
         // the focus flag the same frame instead of waiting for the next
@@ -618,6 +652,81 @@ mod tests {
             "the jump moves tmux focus off the sidebar pane, so the flag \
              must drop the same frame — the selection background is gated \
              on it and would otherwise linger until the next snapshot"
+        );
+    }
+
+    #[test]
+    fn activate_selected_pane_leaves_own_window_focus_when_target_is_another_window() {
+        // Regression: jumping from this sidebar to an agent in another
+        // tmux window used to write that pane id into this sidebar's
+        // `focused_pane_id`. The client switches away, this sidebar's
+        // active pane stays the sidebar, and `pick_active_pane` yields
+        // nothing — so the foreign id survived forever. Tab back via
+        // tmux and the window header, active bar, and context selection
+        // all named the destination window instead of this one.
+        let _tmux_down = crate::tmux::test_fail_tmux::install();
+        let mut state = AppState::new("%99".into());
+        let mut own = test_pane("%1");
+        own.tmux_session = "main".into();
+        own.window_index = 0;
+        let mut foreign = test_pane("%2");
+        foreign.tmux_session = "main".into();
+        foreign.window_index = 1;
+        state.repo_groups = vec![RepoGroup {
+            name: "alpha".into(),
+            has_focus: true,
+            panes: vec![
+                (own, PaneGitInfo::default()),
+                (foreign, PaneGitInfo::default()),
+            ],
+        }];
+        state.layout.pane_row_targets = vec![
+            RowTarget::pane("%1".into(), false),
+            RowTarget::pane("%2".into(), false),
+        ];
+        state.focus_state.focused_pane_id = Some("%1".into());
+        state.focus_state.own_window_pane_ids =
+            ["%99".to_string(), "%1".to_string()].into_iter().collect();
+        state.global.selected_pane_row = 1;
+
+        state.activate_selected_pane();
+
+        assert_eq!(
+            state.focus_state.focused_pane_id.as_deref(),
+            Some("%1"),
+            "a jump to another window must not repoint this sidebar's own-window context"
+        );
+    }
+
+    #[test]
+    fn activate_selected_pane_moves_focus_within_its_own_window() {
+        let _tmux_down = crate::tmux::test_fail_tmux::install();
+        let mut state = AppState::new("%99".into());
+        state.repo_groups = vec![RepoGroup {
+            name: "alpha".into(),
+            has_focus: true,
+            panes: vec![
+                (test_pane("%1"), PaneGitInfo::default()),
+                (test_pane("%2"), PaneGitInfo::default()),
+            ],
+        }];
+        state.layout.pane_row_targets = vec![
+            RowTarget::pane("%1".into(), false),
+            RowTarget::pane("%2".into(), false),
+        ];
+        state.focus_state.focused_pane_id = Some("%1".into());
+        state.focus_state.own_window_pane_ids =
+            ["%99".to_string(), "%1".to_string(), "%2".to_string()]
+                .into_iter()
+                .collect();
+        state.global.selected_pane_row = 1;
+
+        state.activate_selected_pane();
+
+        assert_eq!(
+            state.focus_state.focused_pane_id.as_deref(),
+            Some("%2"),
+            "a same-window jump still updates the active marker optimistically"
         );
     }
 
