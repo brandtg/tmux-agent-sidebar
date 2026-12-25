@@ -298,6 +298,7 @@ pub(in crate::cli::hook) fn on_stop(
     ctx: &AgentContext<'_>,
     last_message: &str,
     response: Option<&str>,
+    background_tasks: &[crate::event::BackgroundTask],
     notifications: Option<desktop_notification::DesktopNotificationSettings>,
 ) -> i32 {
     set_agent_meta(pane, ctx);
@@ -318,6 +319,25 @@ pub(in crate::cli::hook) fn on_stop(
         );
     }
     let bg_shell_live = !tmux::get_pane_option_value(pane, tmux::PANE_BG_CMD).is_empty();
+    // Claude Code 2.1.x reports live background work in the Stop payload
+    // itself (`background_tasks`). The turn ending does not mean the work
+    // ending — and the liveness list can lag the payload: an async
+    // subagent's `SubagentStart` races this Stop (independent hook
+    // processes, no ordering guarantee), so a Stop landing first reads an
+    // empty list and idles a pane whose delegation just began. The
+    // post-turn guards then block every later promotion (their own
+    // dangling-call defense), stranding the row in done while the agent
+    // works — the Claude counterpart of Antigravity's `fullyIdle` gate.
+    // Treat payload-reported live tasks as live work: subagent-typed
+    // tasks defer like children (the `SubagentStop` drain that follows
+    // owns the resolution); other kinds (shells, monitors) ride the
+    // background path the dead-shell sweep resolves.
+    let agent_tasks_live = background_tasks
+        .iter()
+        .any(|t| t.is_live() && t.is_subagent());
+    let other_tasks_live = background_tasks
+        .iter()
+        .any(|t| t.is_live() && !t.is_subagent());
     // A non-empty liveness list at the parent's Stop is live work, not
     // stale state: Claude Code's async/background Task children keep
     // running after the parent's turn ends, and a child Stop that
@@ -344,6 +364,15 @@ pub(in crate::cli::hook) fn on_stop(
     let children_live = with_subagent_lock(pane, || {
         let subagents = tmux::get_pane_option_value(pane, tmux::PANE_SUBAGENTS);
         if subagents.is_empty() {
+            if agent_tasks_live {
+                // The payload says a subagent is running but the list has
+                // not caught up (this Stop beat its `SubagentStart`):
+                // defer exactly like a live child — the drain that the
+                // child's `SubagentStop` brings resolves this pane.
+                tmux::set_pane_option(pane, tmux::PANE_STOP_PENDING, "1");
+                set_status(pane, "running");
+                return true;
+            }
             // Nothing live: clear leftovers (a stale list would strand
             // `pane_writes_allowed` and trip the SessionEnd subagent
             // guard) plus a stale deferred-Stop marker.
@@ -369,7 +398,7 @@ pub(in crate::cli::hook) fn on_stop(
             true
         }
     });
-    let bg_work_live = bg_shell_live || children_live;
+    let bg_work_live = bg_shell_live || children_live || other_tasks_live;
     if bg_work_live {
         tmux::unset_pane_option(pane, tmux::PANE_WAIT_REASON);
     } else {
@@ -1103,6 +1132,7 @@ mod tests {
             &ctx,
             "",
             None,
+            &[],
             Some(desktop_notification::DesktopNotificationSettings {
                 enabled: false,
                 events: Default::default(),
@@ -1138,6 +1168,7 @@ mod tests {
             &ctx,
             "",
             None,
+            &[],
             Some(desktop_notification::DesktopNotificationSettings {
                 enabled: false,
                 events: Default::default(),
@@ -1169,6 +1200,7 @@ mod tests {
             &ctx,
             "all finished",
             None,
+            &[],
             Some(desktop_notification::DesktopNotificationSettings {
                 enabled: false,
                 events: Default::default(),
@@ -1211,6 +1243,7 @@ mod tests {
             &ctx,
             "",
             None,
+            &[],
             Some(desktop_notification::DesktopNotificationSettings {
                 enabled: false,
                 events: Default::default(),
@@ -1249,6 +1282,214 @@ mod tests {
     }
 
     #[test]
+    fn on_stop_live_subagent_task_defers_without_liveness_list() {
+        // The async-handback race: Claude Code 2.1.x fires the parent's
+        // Stop and the subagent's SubagentStart as near-simultaneous,
+        // independent hook processes — when Stop lands first the
+        // liveness list is still empty. The Stop payload's own
+        // `background_tasks` reports the running subagent, so the pane
+        // must defer exactly like a live child instead of idling a
+        // delegation that just began (the post-turn guards then block
+        // every later promotion, stranding the row in done).
+        let _guard = tmux::test_mock::install();
+        let pane = "%STOP_RACED_TASK";
+        tmux::test_mock::set(pane, tmux::PANE_STARTED_AT, "1700000000");
+        let ctx = AgentContext {
+            agent: "claude",
+            cwd: "/repo",
+            permission_mode: "default",
+            worktree: &None,
+            session_id: &None,
+        };
+        let tasks = [crate::event::BackgroundTask {
+            task_type: "subagent".into(),
+            status: "running".into(),
+        }];
+
+        on_stop(
+            pane,
+            &ctx,
+            "",
+            None,
+            &tasks,
+            Some(desktop_notification::DesktopNotificationSettings {
+                enabled: false,
+                events: Default::default(),
+            }),
+        );
+
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("running"),
+            "a payload-reported running subagent must keep the pane active"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STOP_PENDING).as_deref(),
+            Some("1"),
+            "the SubagentStop drain that follows owns the resolution"
+        );
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_ATTENTION),
+            "the turn is not finished; no done flag yet"
+        );
+        fs::remove_file(crate::paths::pane_lock_path("subagent", pane)).ok();
+    }
+
+    #[test]
+    fn on_stop_raced_subagent_recovers_through_lifecycle() {
+        // The full race recovery: Stop lands before SubagentStart (the
+        // payload defers the pane), then the subagent's own start/stop
+        // arrive. The late SubagentStart appends to the liveness list
+        // the deferral left behind, and its SubagentStop drains to the
+        // deferred idle resolution — the pane never shows done while
+        // the subagent works.
+        use super::super::subagent::{on_subagent_start, on_subagent_stop};
+        let _guard = tmux::test_mock::install();
+        let pane = "%STOP_RACE_RECOVERY";
+        let ctx = AgentContext {
+            agent: "claude",
+            cwd: "/repo",
+            permission_mode: "default",
+            worktree: &None,
+            session_id: &None,
+        };
+        let notifications = Some(desktop_notification::DesktopNotificationSettings {
+            enabled: false,
+            events: Default::default(),
+        });
+        let tasks = [crate::event::BackgroundTask {
+            task_type: "subagent".into(),
+            status: "running".into(),
+        }];
+
+        on_stop(pane, &ctx, "", None, &tasks, notifications.clone());
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("running")
+        );
+
+        on_subagent_start(pane, "Explore", Some("sub-9"), None);
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_SUBAGENTS).as_deref(),
+            Some(",Explore:sub-9"),
+            "the late start must land in the liveness list"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("running"),
+            "the subagent's tools are working; the pane stays active"
+        );
+
+        on_subagent_stop(pane, Some("sub-9"), None, notifications);
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("idle"),
+            "the drain resolves the deferred Stop"
+        );
+        assert!(!tmux::test_mock::contains(pane, tmux::PANE_STOP_PENDING));
+        assert!(!tmux::test_mock::contains(pane, tmux::PANE_SUBAGENTS));
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_ATTENTION).as_deref(),
+            Some("done")
+        );
+        fs::remove_file(crate::paths::pane_lock_path("subagent", pane)).ok();
+    }
+
+    #[test]
+    fn on_stop_live_shell_task_lands_background() {
+        // A payload-reported running shell with no tracked bg command
+        // (auto-backgrounded commands never report through the
+        // PostToolUse bookkeeping): the pane lands in `background` —
+        // work still live — and the bg-shell discovery sweep adopts the
+        // untracked process, with the dead-shell sweep owning the final
+        // downgrade. It must not idle: that is the false-done the
+        // payload gate exists to prevent.
+        let _guard = tmux::test_mock::install();
+        let pane = "%STOP_SHELL_TASK";
+        let ctx = AgentContext {
+            agent: "claude",
+            cwd: "/repo",
+            permission_mode: "default",
+            worktree: &None,
+            session_id: &None,
+        };
+        let tasks = [crate::event::BackgroundTask {
+            task_type: "shell".into(),
+            status: "running".into(),
+        }];
+
+        on_stop(
+            pane,
+            &ctx,
+            "",
+            None,
+            &tasks,
+            Some(desktop_notification::DesktopNotificationSettings {
+                enabled: false,
+                events: Default::default(),
+            }),
+        );
+
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("background"),
+            "live shell work must not read as done"
+        );
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_STOP_PENDING),
+            "no drain will come for a shell task; the sweep owns it"
+        );
+    }
+
+    #[test]
+    fn on_stop_terminal_tasks_still_resolve_idle() {
+        // The payload gate must not over-fire: tasks in a terminal
+        // status (or an unknown one — a stale guess must not glue a
+        // finished pane into `background`) leave the plain idle path.
+        let _guard = tmux::test_mock::install();
+        let pane = "%STOP_TERMINAL_TASKS";
+        let ctx = AgentContext {
+            agent: "claude",
+            cwd: "/repo",
+            permission_mode: "default",
+            worktree: &None,
+            session_id: &None,
+        };
+        let tasks = [
+            crate::event::BackgroundTask {
+                task_type: "subagent".into(),
+                status: "completed".into(),
+            },
+            crate::event::BackgroundTask {
+                task_type: "shell".into(),
+                status: "failed".into(),
+            },
+        ];
+
+        on_stop(
+            pane,
+            &ctx,
+            "",
+            None,
+            &tasks,
+            Some(desktop_notification::DesktopNotificationSettings {
+                enabled: false,
+                events: Default::default(),
+            }),
+        );
+
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("idle"),
+            "terminal tasks are not live work"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_ATTENTION).as_deref(),
+            Some("done")
+        );
+    }
+
+    #[test]
     fn on_stop_bg_shell_and_children_keeps_background_status() {
         // A live bg shell owns the post-turn state even with children
         // running: `background` now, list kept so the children keep
@@ -1271,6 +1512,7 @@ mod tests {
             &ctx,
             "",
             None,
+            &[],
             Some(desktop_notification::DesktopNotificationSettings {
                 enabled: false,
                 events: Default::default(),
@@ -1314,6 +1556,7 @@ mod tests {
             &ctx,
             "",
             None,
+            &[],
             Some(desktop_notification::DesktopNotificationSettings {
                 enabled: false,
                 events: Default::default(),
@@ -1363,6 +1606,7 @@ mod tests {
             &ctx,
             "",
             None,
+            &[],
             Some(desktop_notification::DesktopNotificationSettings {
                 enabled: false,
                 events: Default::default(),
@@ -1607,6 +1851,7 @@ mod tests {
             &ctx,
             "",
             None,
+            &[],
             Some(desktop_notification::DesktopNotificationSettings {
                 enabled: false,
                 events: Default::default(),

@@ -122,13 +122,19 @@ impl EventBase {
         }
     }
 
-    pub(crate) fn stop(self, last_message: String, response: Option<String>) -> AgentEvent {
+    pub(crate) fn stop(
+        self,
+        last_message: String,
+        response: Option<String>,
+        background_tasks: Vec<crate::event::BackgroundTask>,
+    ) -> AgentEvent {
         AgentEvent::Stop {
             agent: self.agent.into(),
             cwd: self.cwd,
             permission_mode: self.permission_mode,
             last_message,
             response,
+            background_tasks,
             worktree: self.worktree,
             agent_id: self.agent_id,
             session_id: self.session_id,

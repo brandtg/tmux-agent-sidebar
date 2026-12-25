@@ -10,6 +10,13 @@ Claude Code is the reference agent for the sidebar — every feature is wired th
 ### Status and prompts
 
 - Live status (`running` / `background` / `waiting` / `idle` / `error`) from `SessionStart` / `UserPromptSubmit` / `Stop`
+- A `Stop` does not resolve the pane while Claude's `background_tasks` payload
+  reports live work: subagents keep the pane `running` (the last
+  `SubagentStop` drain resolves it), shells and monitors keep it
+  `background` (the dead-shell sweep resolves it). This covers the race
+  where the parent's `Stop` lands before the subagent's `SubagentStart`,
+  and commands Claude auto-backgrounds (long sleeps, long builds) that
+  never report through `run_in_background` bookkeeping
 - Prompt text from `UserPromptSubmit`
 - Response preview from `Stop`
 - Elapsed time since the last prompt
@@ -41,7 +48,7 @@ Every desktop notification event is available — `stop`, `notification`, `task_
 
 **Waiting status** — after you approve a permission prompt, the status stays `waiting` until the next hook event fires. This is a limitation of the Claude Code hook system.
 
-**Background shell state** — the sidebar marks a pane as `background` when Claude reports a Bash tool with `run_in_background`. It returns to `running` on the next non-background tool activity or on the next user prompt; the sidebar does not infer background state from command text alone.
+**Background shell state** — the sidebar marks a pane as `background` when Claude reports a Bash tool with `run_in_background`, or when a `Stop` payload lists a live shell task (auto-backgrounded commands). It returns to `running` on the next non-background tool activity or on the next user prompt; the background-shell sweep adopts untracked Claude processes and clears the marker when the process exits.
 
 ## Setup
 

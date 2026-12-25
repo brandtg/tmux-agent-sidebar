@@ -80,7 +80,9 @@ impl EventAdapter for OpenCodeAdapter {
             "notification" => {
                 Some(base(input).notification(json_str(input, "wait_reason").into(), false))
             }
-            "stop" => Some(base(input).stop(json_str(input, "last_message").into(), None)),
+            "stop" => {
+                Some(base(input).stop(json_str(input, "last_message").into(), None, Vec::new()))
+            }
             "stop-failure" => Some(base(input).stop_failure(json_str(input, "error").into())),
             "activity-log" => {
                 let raw_name = json_str(input, "tool_name");

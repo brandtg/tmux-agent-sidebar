@@ -69,6 +69,7 @@ impl EventAdapter for CodexAdapter {
             "stop" => Some(base(input).stop(
                 json_str(input, "last_assistant_message").into(),
                 Some("{\"continue\":true}".into()),
+                Vec::new(),
             )),
             "tool-start" => Some(base(input).tool_start(json_str(input, "tool_name").into())),
             // Codex's PostToolUse currently fires only for Bash (tool_input is
@@ -163,6 +164,7 @@ mod tests {
                 permission_mode: "".into(),
                 last_message: "done".into(),
                 response: Some("{\"continue\":true}".into()),
+                background_tasks: vec![],
                 worktree: None,
                 agent_id: None,
                 session_id: Some("sess-codex-3".into()),
@@ -292,6 +294,7 @@ mod tests {
                 permission_mode: "".into(),
                 last_message: "".into(),
                 response: Some("{\"continue\":true}".into()),
+                background_tasks: vec![],
                 worktree: None,
                 agent_id: None,
                 session_id: None,

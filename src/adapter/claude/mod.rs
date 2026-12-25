@@ -1,4 +1,4 @@
-use crate::event::{AgentEvent, AgentEventKind, EventAdapter, WorktreeInfo};
+use crate::event::{AgentEvent, AgentEventKind, BackgroundTask, EventAdapter, WorktreeInfo};
 use crate::tmux::CLAUDE_AGENT;
 use serde_json::Value;
 
@@ -41,6 +41,36 @@ fn parse_json_field(input: &Value, field: &str) -> Value {
             }
         })
         .unwrap_or(Value::Null)
+}
+
+/// Claude Code 2.1.x `Stop` payloads carry `background_tasks`: the
+/// background work still registered when the main conversation ended
+/// its response (`[{id, type, status, description, command?, agent_type?}]`
+/// — shells, subagents, monitors, workflows). Entries missing both
+/// decided fields are skipped; a malformed or absent array reads as
+/// "no tasks reported" (the pre-2.1.x shape), which keeps the plain
+/// idle path.
+fn parse_background_tasks(input: &Value) -> Vec<BackgroundTask> {
+    input
+        .get("background_tasks")
+        .and_then(Value::as_array)
+        .map(|tasks| {
+            tasks
+                .iter()
+                .filter_map(|task| {
+                    let task_type = json_str(task, "type");
+                    let status = json_str(task, "status");
+                    if task_type.is_empty() && status.is_empty() {
+                        return None;
+                    }
+                    Some(BackgroundTask {
+                        task_type: task_type.into(),
+                        status: status.into(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub struct ClaudeAdapter;
@@ -210,9 +240,11 @@ impl EventAdapter for ClaudeAdapter {
                 Some(base(input).notification("permission_prompt".into(), false))
             }
             "elicitation" => Some(base(input).notification("elicitation_dialog".into(), false)),
-            "stop" => {
-                Some(base(input).stop(json_str(input, "last_assistant_message").into(), None))
-            }
+            "stop" => Some(base(input).stop(
+                json_str(input, "last_assistant_message").into(),
+                None,
+                parse_background_tasks(input),
+            )),
             "stop-failure" => {
                 // Upstream fields: error_type (category), error_message (detail)
                 // Legacy fields: error, error_details
@@ -258,10 +290,16 @@ impl EventAdapter for ClaudeAdapter {
                 })
             }
             "subagent-stop" => {
+                // `agent_type` may be empty: Claude Code fires
+                // SubagentStop for its own internal agents (prompt
+                // suggestions, `/btw` side questions) with the type set
+                // to the session's agent name — or to `""` when there is
+                // none. The drain key is `agent_id`, and the handler
+                // never reads the type: dropping the event whole would
+                // strand the liveness entry whenever a start recorded it
+                // under a different type. A stop with no tracked entry
+                // drains as a no-op.
                 let agent_type = json_str(input, "agent_type");
-                if agent_type.is_empty() {
-                    return None;
-                }
                 Some(AgentEvent::SubagentStop {
                     agent_type: agent_type.into(),
                     agent_id: optional_str(input, "agent_id"),
