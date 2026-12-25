@@ -205,6 +205,16 @@ fn drain_liveness_entry(
                 let resolves_pane = bg_cmd_empty
                     && (status == "background"
                         || (stop_pending && (status == "running" || status == "idle")));
+                // The children's deferral is resolved, but a live bg shell
+                // still owns the post-turn state: hand the pane to it
+                // (`background`) and let the dead-shell sweep resolve when
+                // the shell exits. Skipping the resolution instead would
+                // strand the pane in `running` under a stale pending
+                // marker — the sweep only downgrades `background`, so
+                // nothing would ever drop it (the mirror image of the
+                // false-done bug the deferral exists to prevent).
+                let bg_shell_takes_over =
+                    !bg_cmd_empty && stop_pending && (status == "running" || status == "idle");
                 if resolves_pane {
                     tmux::unset_pane_option(pane, tmux::PANE_STOP_PENDING);
                     clear_run_state(pane);
@@ -263,6 +273,15 @@ fn drain_liveness_entry(
                     // sidebar clears the flag on focus; a new prompt or
                     // activity clears it hook-side.
                     set_attention(pane, "done");
+                } else if bg_shell_takes_over {
+                    tmux::unset_pane_option(pane, tmux::PANE_STOP_PENDING);
+                    clear_run_state(pane);
+                    tmux::set_pane_option(pane, tmux::PANE_STATUS, "background");
+                    // No notification and no done flag: the bg shell is
+                    // still working, so the turn's completion is not real
+                    // yet — the dead-shell sweep resolves the pane when
+                    // the shell exits, exactly as it does for a Stop that
+                    // landed with the shell already live.
                 }
             }
         }
@@ -598,7 +617,7 @@ mod tests {
             session_id: &None,
         };
         let started = std::time::Instant::now();
-        let exit = on_stop(pane, &ctx, "", None, Some(default_notifications()));
+        let exit = on_stop(pane, &ctx, "", None, &[], Some(default_notifications()));
         let elapsed = started.elapsed();
 
         assert_eq!(exit, 0);
@@ -864,10 +883,15 @@ mod tests {
     }
 
     #[test]
-    fn on_subagent_stop_keeps_running_with_live_bg_shell_and_marker() {
+    fn on_subagent_stop_hands_deferred_pane_to_live_bg_shell() {
         // A bg shell alive alongside the deferred children: the drain
-        // must not idle the pane while the shell runs — the shell's own
-        // sweep owns the resolution.
+        // must not idle the pane while the shell runs. It also must not
+        // skip the resolution outright — that stranded the pane in
+        // `running` under a stale pending marker once the shell exited
+        // (the dead-shell sweep only downgrades `background`, so nothing
+        // would ever drop it). The drain hands the pane to the shell
+        // instead: `background` + the marker cleared, the sweep owns the
+        // final downgrade.
         let _guard = tmux::test_mock::install();
         let pane = "%SUB_DRAIN_BG_ALIVE_RUNNING";
         tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, ",leaf:child-1");
@@ -879,8 +903,12 @@ mod tests {
 
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
-            Some("running"),
-            "a live bg shell still owns the pane's resolution"
+            Some("background"),
+            "the live bg shell takes the pane over from the drained children"
+        );
+        assert!(
+            !tmux::test_mock::contains(pane, tmux::PANE_STOP_PENDING),
+            "the handoff resolves the deferral; the sweep owns the shell"
         );
         fs::remove_file(crate::paths::pane_lock_path("subagent", pane)).ok();
     }

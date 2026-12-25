@@ -251,6 +251,7 @@ fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> (i32, bool) 
             permission_mode,
             last_message,
             response,
+            background_tasks,
             worktree,
             session_id,
             ..
@@ -260,6 +261,7 @@ fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> (i32, bool) 
                 &context::make_ctx(&agent, &cwd, &permission_mode, &worktree, &session_id),
                 &last_message,
                 response.as_deref(),
+                &background_tasks,
                 None,
             ),
             true,

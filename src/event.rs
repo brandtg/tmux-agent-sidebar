@@ -16,6 +16,38 @@ pub struct WorktreeInfo {
     pub original_repo_dir: String,
 }
 
+/// One entry of Claude Code's `background_tasks` array (2.1.x `Stop`
+/// payloads): a background shell, subagent, monitor, or workflow still
+/// registered when the main conversation ended its response. Only the
+/// two fields the run-state handlers decide from are pre-extracted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackgroundTask {
+    /// The task kind, e.g. `"subagent"` or `"shell"`.
+    pub task_type: String,
+    /// The task's lifecycle status as reported on the wire.
+    pub status: String,
+}
+
+impl BackgroundTask {
+    /// `true` when the task is still doing work. Only the wire's
+    /// `"running"` status counts: a status the sidebar does not know
+    /// must not glue a finished pane into `background` forever, so it
+    /// reads as terminal (the conservative direction — the next
+    /// `UserPromptSubmit` reclaims the pane either way).
+    pub fn is_live(&self) -> bool {
+        self.status == "running"
+    }
+
+    /// `true` for subagent tasks. Their completion arrives as a
+    /// `SubagentStop` drain, so a `Stop` deferral keyed on them has a
+    /// writer that resolves it. Other live kinds (shells, monitors)
+    /// resolve through the background-shell sweep instead and must not
+    /// open the deferred-Stop path.
+    pub fn is_subagent(&self) -> bool {
+        self.task_type == "subagent"
+    }
+}
+
 /// Internal event representation. All fields are pre-extracted by the adapter.
 /// The core handler never reads raw JSON or checks agent names.
 #[derive(Debug, Clone, PartialEq)]
@@ -77,6 +109,16 @@ pub enum AgentEvent {
         permission_mode: String,
         last_message: String,
         response: Option<String>,
+        /// Claude Code 2.1.x `Stop` payloads list every background task
+        /// still running when the main conversation ended its response
+        /// (`background_tasks`). The turn ending does not mean the work
+        /// ending: an async subagent's `SubagentStart` can race this
+        /// event, and auto-backgrounded commands never report through
+        /// the bg-shell bookkeeping at all. The handler treats live
+        /// tasks as live work — the Claude counterpart of Antigravity's
+        /// `fullyIdle` gate — so the pane does not drop to done while
+        /// the agent is still working.
+        background_tasks: Vec<BackgroundTask>,
         worktree: Option<WorktreeInfo>,
         agent_id: Option<String>,
         session_id: Option<String>,

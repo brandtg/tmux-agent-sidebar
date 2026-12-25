@@ -387,7 +387,7 @@ impl EventAdapter for AntigravityAdapter {
                 // as the response — nothing may be printed, so unlike Codex
                 // there is no synthesized marker (response: None).
                 let last_message = transcript_response(input);
-                Some(base(input).stop(last_message, None))
+                Some(base(input).stop(last_message, None, Vec::new()))
             }
             "activity-log" => {
                 let tool_call = json_value_or_null(input, "toolCall");
@@ -549,6 +549,7 @@ mod tests {
                 // agy parses hook stdout as the response — nothing may be
                 // printed, so unlike Codex there is no synthesized marker.
                 response: None,
+                background_tasks: vec![],
                 worktree: None,
                 agent_id: None,
                 session_id: Some("conv-2".into()),

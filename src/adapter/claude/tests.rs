@@ -298,10 +298,93 @@ fn stop() {
             permission_mode: "default".into(),
             last_message: "done".into(),
             response: None,
+            background_tasks: vec![],
             worktree: None,
             agent_id: None,
             session_id: None,
         }
+    );
+}
+
+#[test]
+fn stop_parses_background_tasks() {
+    // The 2.1.x wire shape, captured live: a Stop fired while a background
+    // shell and a subagent are still running. Only `type` + `status` are
+    // pre-extracted (the two fields the run-state handlers decide from).
+    let adapter = ClaudeAdapter;
+    let input = json!({
+        "session_id": "sess-9",
+        "last_assistant_message": "delegated",
+        "background_tasks": [
+            {"id": "b1imxvxq8", "type": "shell", "status": "running",
+             "description": "Sleep for two minutes", "command": "sleep 120"},
+            {"id": "adc04dcc", "type": "subagent", "status": "running",
+             "description": "Survey repo", "agent_type": "Explore"}
+        ],
+        "session_crons": []
+    });
+    let event = adapter.parse("stop", &input).unwrap();
+    assert_eq!(
+        event,
+        AgentEvent::Stop {
+            agent: "claude".into(),
+            cwd: "".into(),
+            permission_mode: "".into(),
+            last_message: "delegated".into(),
+            response: None,
+            background_tasks: vec![
+                BackgroundTask {
+                    task_type: "shell".into(),
+                    status: "running".into(),
+                },
+                BackgroundTask {
+                    task_type: "subagent".into(),
+                    status: "running".into(),
+                },
+            ],
+            worktree: None,
+            agent_id: None,
+            session_id: Some("sess-9".into()),
+        }
+    );
+}
+
+#[test]
+fn stop_background_tasks_malformed_entries_skipped() {
+    // Entries missing both decided fields carry nothing to decide on;
+    // a non-array payload (or none at all) reads as "no tasks reported",
+    // keeping the plain idle path.
+    let adapter = ClaudeAdapter;
+    let event = adapter
+        .parse(
+            "stop",
+            &json!({"background_tasks": [{"id": "x"}, "junk", {"type": "monitor", "status": "running"}]}),
+        )
+        .unwrap();
+    match event {
+        AgentEvent::Stop {
+            background_tasks, ..
+        } => {
+            assert_eq!(background_tasks.len(), 1);
+            assert_eq!(background_tasks[0].task_type, "monitor");
+        }
+        other => panic!("expected Stop, got {other:?}"),
+    }
+    assert!(
+        adapter
+            .parse("stop", &json!({"background_tasks": "nope"}))
+            .unwrap()
+            == AgentEvent::Stop {
+                agent: "claude".into(),
+                cwd: "".into(),
+                permission_mode: "".into(),
+                last_message: "".into(),
+                response: None,
+                background_tasks: vec![],
+                worktree: None,
+                agent_id: None,
+                session_id: None,
+            }
     );
 }
 
@@ -698,9 +781,27 @@ fn unknown_event_ignored() {
 }
 
 #[test]
-fn subagent_stop_empty_type_ignored() {
+fn subagent_stop_empty_type_still_parses_for_internal_agents() {
+    // Claude Code fires SubagentStop for its own internal agents (prompt
+    // suggestions, `/btw` side questions) with `agent_type: ""` when the
+    // session runs under no named agent. The drain keys on `agent_id` and
+    // the handler never reads the type: dropping the event whole would
+    // strand a liveness entry whenever a start recorded it under a
+    // different type.
     let adapter = ClaudeAdapter;
-    assert!(adapter.parse("subagent-stop", &json!({})).is_none());
+    let input = json!({"agent_type": "", "agent_id": "sub-7"});
+    let event = adapter.parse("subagent-stop", &input).unwrap();
+    assert_eq!(
+        event,
+        AgentEvent::SubagentStop {
+            agent_type: "".into(),
+            agent_id: Some("sub-7".into()),
+            child_session_id: None,
+            last_message: "".into(),
+            transcript_path: "".into(),
+            session_id: None,
+        }
+    );
 }
 
 #[test]
@@ -813,6 +914,7 @@ fn stop_empty_last_message() {
             permission_mode: "default".into(),
             last_message: "".into(),
             response: None,
+            background_tasks: vec![],
             worktree: None,
             agent_id: None,
             session_id: None,

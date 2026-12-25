@@ -206,9 +206,11 @@ impl EventAdapter for HermesAdapter {
                 }
                 Some(base(input).user_prompt_submit(json_str(&extra(input), "user_message").into()))
             }
-            "stop" => {
-                Some(base(input).stop(json_str(&extra(input), "assistant_response").into(), None))
-            }
+            "stop" => Some(base(input).stop(
+                json_str(&extra(input), "assistant_response").into(),
+                None,
+                Vec::new(),
+            )),
             "notification" => {
                 let kind = extra_str(input, "kind");
                 match wait_reason_for_kind(kind) {
