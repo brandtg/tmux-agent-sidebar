@@ -1,4 +1,5 @@
 use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -24,9 +25,13 @@ const TRANSCRIPT_TAIL_BYTES: u64 = 512 * 1024;
 /// `$TMUX_PANE`: its payloads carry the child's `conversationId` while
 /// `rootConversationId` names the parent conversation (verified against agy
 /// 1.6.2). Expose the child id as `agent_id` so the hook dispatch gate drops
-/// the child's lifecycle events before they can idle or re-key the parent
-/// pane, and route the event through the root conversation id so pane-less
-/// resolution still finds the parent's pane binding.
+/// the child's mid-turn events (prompts, and any arm still producing a
+/// parent-state variant) before they can idle or re-key the parent pane,
+/// and route the event through the root conversation id so pane-less
+/// resolution still finds the parent's pane binding. The child's
+/// `session-start`/`stop` arms turn into `SubagentStart`/`SubagentStop`
+/// (see `parse`), which the dedicated subagent handlers consume to drive
+/// the sidebar's subagent tree.
 fn base(input: &Value) -> EventBase {
     let child = subagent_conversation_id(input);
     EventBase::new(input, ANTIGRAVITY_AGENT)
@@ -70,6 +75,89 @@ fn conversation_session_id(input: &Value) -> Option<String> {
             .or(Some(child));
     }
     optional_str(input, "conversationId")
+}
+
+/// Locate a conversation's brain directory under `root`. Newer agy builds
+/// name it with the full conversation id; older payloads (see
+/// `session_start_payload`) used a short id prefix, so accept either an
+/// exact match or a directory whose name prefixes `id`.
+fn find_brain_dir(root: &Path, id: &str) -> Option<PathBuf> {
+    if id.is_empty() {
+        return None;
+    }
+    let exact = root.join(id);
+    if exact.is_dir() {
+        return Some(exact);
+    }
+    let entries = std::fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.is_empty() && id.starts_with(name) && entry.path().is_dir() {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+/// Display label for a child conversation. The hook payload carries no
+/// subagent role, but the parent brain directory keeps one descriptor per
+/// child at `.system_generated/subagents/<child id>.json` with
+/// `subagentDescriptor.role` (e.g. "Shell Runner") and `typeName`. Read it
+/// when the transcript path lets us find the parent brain; otherwise fall
+/// back to a generic label so the tree still gets a stable row.
+fn subagent_role_label(input: &Value) -> String {
+    let child = json_str(input, "conversationId");
+    let direct_parent = json_str(input, "parentConversationId");
+    let parent = if direct_parent.is_empty() {
+        json_str(input, "rootConversationId")
+    } else {
+        direct_parent
+    };
+    if !child.is_empty()
+        && !parent.is_empty()
+        && let Some(brain_root) = transcript_brain_root(input, child)
+        && let Some(parent_dir) = find_brain_dir(&brain_root, parent)
+    {
+        let descriptor = parent_dir
+            .join(".system_generated")
+            .join("subagents")
+            .join(format!("{child}.json"));
+        if let Ok(text) = std::fs::read_to_string(descriptor)
+            && let Ok(value) = serde_json::from_str::<Value>(&text)
+            && let Some(details) = value.get("subagentDescriptor")
+        {
+            for key in ["role", "typeName"] {
+                if let Some(label) = details.get(key).and_then(Value::as_str)
+                    && !label.is_empty()
+                {
+                    return label.to_string();
+                }
+            }
+        }
+    }
+    "Subagent".to_string()
+}
+
+/// The brain root (`~/.gemini/antigravity-cli/brain`) derived from the
+/// child's transcript path, whose directory chain contains the child's own
+/// brain directory.
+fn transcript_brain_root(input: &Value, child: &str) -> Option<PathBuf> {
+    let raw = json_str(input, "transcriptPath");
+    if raw.is_empty() {
+        return None;
+    }
+    let expanded = expand_tilde(raw);
+    let path = Path::new(&expanded);
+    let child_dir = path.ancestors().find(|ancestor| {
+        let Some(name) = ancestor.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        !name.is_empty() && (name == child || child.starts_with(name))
+    })?;
+    child_dir.parent().map(Path::to_path_buf)
 }
 
 /// Antigravity mounts workspaces as a list; the first one anchors repo
@@ -354,11 +442,37 @@ fn transcript_response(input: &Value) -> String {
 impl EventAdapter for AntigravityAdapter {
     fn parse(&self, event_name: &str, input: &Value) -> Option<AgentEvent> {
         match event_name {
-            "session-start" => Some(base(input).session_start(String::new())),
+            "session-start" => match subagent_conversation_id(input) {
+                Some(child) => Some(AgentEvent::SubagentStart {
+                    agent_type: subagent_role_label(input),
+                    agent_id: Some(child),
+                    child_session_id: None,
+                    session_id: conversation_session_id(input),
+                }),
+                None => Some(base(input).session_start(String::new())),
+            },
             // PreInvocation carries no prompt text; recover it from the
             // transcript — see the caveat on HOOK_REGISTRATIONS.
             "user-prompt-submit" => Some(base(input).user_prompt_submit(transcript_prompt(input))),
             "stop" => {
+                // A child conversation's Stop is its subagent's end: emit
+                // SubagentStop so the tree row drains instead of being
+                // dropped by the dispatch gate. Still honor `fullyIdle:
+                // false` (the child has background work of its own and will
+                // stop again when done).
+                if let Some(child) = subagent_conversation_id(input) {
+                    if input.get("fullyIdle").and_then(Value::as_bool) == Some(false) {
+                        return None;
+                    }
+                    return Some(AgentEvent::SubagentStop {
+                        agent_type: subagent_role_label(input),
+                        agent_id: Some(child),
+                        child_session_id: None,
+                        last_message: transcript_response(input),
+                        transcript_path: json_str(input, "transcriptPath").to_string(),
+                        session_id: conversation_session_id(input),
+                    });
+                }
                 // Normal completions end with e.g. `model_stop` /
                 // `NO_TOOL_CALL`; a turn that died from a system error
                 // carries reason `ERROR` (protojson enum) / `error` and/or
@@ -375,10 +489,7 @@ impl EventAdapter for AntigravityAdapter {
                 // …) and will resume this conversation once it finishes.
                 // Treating this Stop as final flipped the pane to idle + done
                 // while the agent was still working; the later `fullyIdle:
-                // true` Stop resolves it. Subagent conversations also emit
-                // Stop, but their payloads carry a child `conversationId`
-                // (tagged as `agent_id` in `base`) and are dropped by the
-                // hook dispatch gate before they can touch the parent pane.
+                // true` Stop resolves it.
                 if input.get("fullyIdle").and_then(Value::as_bool) == Some(false) {
                     return None;
                 }
@@ -1227,17 +1338,15 @@ mod tests {
                 }),
             )
             .unwrap();
-        match session_start {
-            AgentEvent::SessionStart {
-                agent_id,
-                session_id,
-                ..
-            } => {
-                assert_eq!(agent_id.as_deref(), Some(child));
-                assert_eq!(session_id.as_deref(), Some(parent));
+        assert_eq!(
+            session_start,
+            AgentEvent::SubagentStart {
+                agent_type: "Subagent".into(),
+                agent_id: Some(child.into()),
+                child_session_id: None,
+                session_id: Some(parent.into()),
             }
-            other => panic!("expected SessionStart, got {:?}", other),
-        }
+        );
 
         let prompt = AntigravityAdapter
             .parse(
@@ -1273,17 +1382,33 @@ mod tests {
                 }),
             )
             .unwrap();
-        match stop {
-            AgentEvent::Stop {
-                agent_id,
-                session_id,
-                ..
-            } => {
-                assert_eq!(agent_id.as_deref(), Some(child));
-                assert_eq!(session_id.as_deref(), Some(parent));
+        assert_eq!(
+            stop,
+            AgentEvent::SubagentStop {
+                agent_type: "Subagent".into(),
+                agent_id: Some(child.into()),
+                child_session_id: None,
+                last_message: "".into(),
+                transcript_path: "".into(),
+                session_id: Some(parent.into()),
             }
-            other => panic!("expected Stop, got {:?}", other),
-        }
+        );
+
+        // An errored child Stop still drains the tree row rather than
+        // producing a parent state change.
+        let errored = AntigravityAdapter
+            .parse(
+                "stop",
+                &json!({
+                    "conversationId": child,
+                    "rootConversationId": parent,
+                    "fullyIdle": true,
+                    "terminationReason": "ERROR",
+                    "error": "subagent failed"
+                }),
+            )
+            .unwrap();
+        assert!(matches!(errored, AgentEvent::SubagentStop { .. }));
 
         // A top-level conversation reports itself as the root: no agent_id,
         // and the conversation id is the pane session binding.
@@ -1323,16 +1448,53 @@ mod tests {
                 }),
             )
             .unwrap();
-        match nested {
-            AgentEvent::Stop {
-                agent_id,
-                session_id,
-                ..
-            } => {
-                assert_eq!(agent_id.as_deref(), Some("grandchild-conv"));
-                assert_eq!(session_id.as_deref(), Some(child));
+        assert_eq!(
+            nested,
+            AgentEvent::SubagentStop {
+                agent_type: "Subagent".into(),
+                agent_id: Some("grandchild-conv".into()),
+                child_session_id: None,
+                last_message: "".into(),
+                transcript_path: "".into(),
+                session_id: Some(child.into()),
             }
-            other => panic!("expected Stop, got {:?}", other),
+        );
+    }
+
+    #[test]
+    fn subagent_label_reads_the_parent_brain_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let brain = dir.path().join("brain");
+        let child = "e768da32-b8f1-4651-810b-5bcbb53857a4";
+        let parent = "04151efa-2fec-4832-b520-de54f6dde094";
+        let child_logs = brain.join(child).join(".system_generated/logs");
+        let parent_subagents = brain.join(parent).join(".system_generated/subagents");
+        std::fs::create_dir_all(&child_logs).unwrap();
+        std::fs::create_dir_all(&parent_subagents).unwrap();
+        std::fs::write(
+            parent_subagents.join(format!("{child}.json")),
+            json!({
+                "conversationId": child,
+                "subagentDescriptor": {"typeName": "self", "role": "Shell Runner"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let transcript = child_logs.join("transcript.jsonl");
+        std::fs::write(&transcript, "").unwrap();
+
+        let payload = json!({
+            "conversationId": child,
+            "rootConversationId": parent,
+            "transcriptPath": transcript,
+            "workspacePaths": ["/tmp/w"],
+        });
+        let event = AntigravityAdapter.parse("session-start", &payload).unwrap();
+        match event {
+            AgentEvent::SubagentStart { agent_type, .. } => {
+                assert_eq!(agent_type, "Shell Runner");
+            }
+            other => panic!("expected SubagentStart, got {:?}", other),
         }
     }
 
