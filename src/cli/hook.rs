@@ -414,9 +414,9 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn antigravity_subagent_lifecycle_events_leave_parent_pane_untouched() {
+    fn antigravity_subagent_lifecycle_drives_tree_without_touching_parent_pane() {
         let _guard = tmux::test_mock::install();
-        let pane = "%AGY_SUBAGENT_DROP";
+        let pane = "%AGY_SUBAGENT_TREE";
         tmux::test_mock::set(pane, tmux::PANE_AGENT, "antigravity");
         tmux::test_mock::set(pane, tmux::PANE_STATUS, "running");
         tmux::test_mock::set(pane, tmux::PANE_SESSION_ID, "parent-conv");
@@ -430,41 +430,46 @@ mod tests {
             "rootConversationId": "parent-conv",
             "workspacePaths": ["/repo/child"]
         });
-        let cases = [
-            ("session-start", child.clone()),
-            ("user-prompt-submit", child.clone()),
-            (
-                "stop",
-                json!({
-                    "conversationId": "child-conv",
-                    "rootConversationId": "parent-conv",
-                    "workspacePaths": ["/repo/child"],
-                    "fullyIdle": true,
-                    "terminationReason": "NO_TOOL_CALL",
-                    "error": ""
-                }),
-            ),
-            (
-                "stop",
-                json!({
-                    "conversationId": "child-conv",
-                    "rootConversationId": "parent-conv",
-                    "workspacePaths": ["/repo/child"],
-                    "fullyIdle": true,
-                    "terminationReason": "ERROR",
-                    "error": "subagent failed"
-                }),
-            ),
-        ];
+        let child_stop = |termination_reason: &str, error: &str| {
+            json!({
+                "conversationId": "child-conv",
+                "rootConversationId": "parent-conv",
+                "workspacePaths": ["/repo/child"],
+                "fullyIdle": true,
+                "terminationReason": termination_reason,
+                "error": error
+            })
+        };
 
-        for (event_name, payload) in cases {
+        // A child's prompt is still dropped by the parent-state gate.
+        let prompt = AntigravityAdapter
+            .parse("user-prompt-submit", &child)
+            .unwrap();
+        let (exit, mutated) = handle_event(pane, "antigravity", prompt);
+        assert_eq!(exit, 0);
+        assert!(!mutated, "a child prompt must stay a no-op");
+
+        // Child start/stop drive the subagent tree (`@pane_subagents`), not
+        // the parent's run state.
+        for (event_name, payload) in [
+            ("session-start", child.clone()),
+            ("stop", child_stop("NO_TOOL_CALL", "")),
+            ("session-start", child.clone()),
+            ("stop", child_stop("ERROR", "subagent failed")),
+        ] {
             let event = AntigravityAdapter
                 .parse(event_name, &payload)
                 .unwrap_or_else(|| panic!("{event_name} should parse"));
             let (exit, mutated) = handle_event(pane, "antigravity", event);
             assert_eq!(exit, 0);
-            assert!(!mutated, "{event_name} must be a no-op");
+            assert!(mutated, "{event_name} should update the subagent list");
         }
+        assert!(
+            tmux::test_mock::get(pane, tmux::PANE_SUBAGENTS)
+                .unwrap_or_default()
+                .is_empty(),
+            "the last child Stop must drain the tree entry"
+        );
 
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
@@ -496,5 +501,6 @@ mod tests {
             !tmux::test_mock::contains(pane, tmux::PANE_ATTENTION),
             "a child Stop must not raise the parent's done attention flag"
         );
+        std::fs::remove_file(crate::paths::pane_lock_path("subagent", pane)).ok();
     }
 }

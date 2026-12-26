@@ -99,6 +99,37 @@ impl EventAdapter for OpenCodeAdapter {
                     session_id: optional_str(input, "session_id"),
                 })
             }
+            // Subagent tree rows. OpenCode has no upstream SubagentStart /
+            // SubagentStop hook: the plugin bridge derives them from child
+            // sessions (`parentID`) and child turns, and forwards them as
+            // these CLI-only events with the root main session id and the
+            // child's `agent` name as the display type.
+            "subagent-start" => {
+                let agent_type = json_str(input, "agent_type");
+                if agent_type.is_empty() {
+                    return None;
+                }
+                Some(AgentEvent::SubagentStart {
+                    agent_type: agent_type.to_string(),
+                    agent_id: optional_str(input, "agent_id"),
+                    child_session_id: optional_str(input, "child_session_id"),
+                    session_id: optional_str(input, "session_id"),
+                })
+            }
+            "subagent-stop" => {
+                let agent_type = json_str(input, "agent_type");
+                if agent_type.is_empty() {
+                    return None;
+                }
+                Some(AgentEvent::SubagentStop {
+                    agent_type: agent_type.to_string(),
+                    agent_id: optional_str(input, "agent_id"),
+                    child_session_id: optional_str(input, "child_session_id"),
+                    last_message: json_str(input, "last_message").to_string(),
+                    transcript_path: String::new(),
+                    session_id: optional_str(input, "session_id"),
+                })
+            }
             _ => None,
         }
     }
@@ -377,5 +408,67 @@ mod tests {
                 session_id: Some("ses-1".into()),
             }
         );
+    }
+
+    #[test]
+    fn subagent_start_maps_bridge_payload() {
+        let event = OpenCodeAdapter
+            .parse(
+                "subagent-start",
+                &json!({
+                    "session_id": "ses-main",
+                    "agent_type": "explore",
+                    "agent_id": "abc123",
+                    "child_session_id": "ses_abc123"
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            event,
+            AgentEvent::SubagentStart {
+                agent_type: "explore".into(),
+                agent_id: Some("abc123".into()),
+                child_session_id: Some("ses_abc123".into()),
+                session_id: Some("ses-main".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn subagent_stop_maps_bridge_payload() {
+        let event = OpenCodeAdapter
+            .parse(
+                "subagent-stop",
+                &json!({
+                    "session_id": "ses-main",
+                    "agent_type": "explore",
+                    "agent_id": "abc123",
+                    "child_session_id": "ses_abc123"
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            event,
+            AgentEvent::SubagentStop {
+                agent_type: "explore".into(),
+                agent_id: Some("abc123".into()),
+                child_session_id: Some("ses_abc123".into()),
+                last_message: "".into(),
+                transcript_path: "".into(),
+                session_id: Some("ses-main".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn subagent_events_require_a_type() {
+        for name in ["subagent-start", "subagent-stop"] {
+            assert!(
+                OpenCodeAdapter
+                    .parse(name, &json!({"agent_id": "abc"}))
+                    .is_none(),
+                "{name}"
+            );
+        }
     }
 }

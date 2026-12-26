@@ -16,7 +16,7 @@ surface is similar to Codex but with a different event source.
   them
 - Prompt text from the `prompt` session hook
 - Response preview from `stop`
-- Elapsed time for the current turn: starts at the last user prompt and keeps counting across responses, retries, and permission waits until OpenCode goes idle. Subagent runs (the `task` tool spawns them in child sessions) are part of the same turn — their lifecycle events are filtered out so they cannot stop the clock mid-turn or restart it after the turn ends
+- Elapsed time for the current turn: starts at the last user prompt and keeps counting across responses, retries, and permission waits until OpenCode goes idle. Subagent runs (the `task` tool spawns them in child sessions) are part of the same turn — their main-state lifecycle events are filtered out so they cannot stop the clock mid-turn or restart it after the turn ends, while their turns still drive subagent tree rows (see below)
 
 ### Session titles
 
@@ -41,6 +41,14 @@ surface is similar to Codex but with a different event source.
 - API failure reason from `session.execution.failed`
 - `notification` desktop alerts for permission and question prompts
 
+### Sub-agent tree
+
+- Child sessions (the `task` tool spawns them with a `parentID`) appear as
+  tree rows on the parent pane while a child turn is running: the bridge
+  forwards `subagent-start` / `subagent-stop` hooks under the root main
+  session id, labelled with the child session's `agent` name (`explore`,
+  `build`, …), and drains the row when the child's turn ends
+
 ### Activity log
 
 - Tool calls recorded from the `execute.after` tool hook
@@ -56,7 +64,6 @@ surface is similar to Codex but with a different event source.
 | Permission badge           | OpenCode does not expose the Claude-style permission modes |
 | Background shell state     | OpenCode does not currently document a background Bash flag |
 | Task progress counter      | The bridge does not map a task-progress event |
-| Sub-agent tree             | OpenCode does not emit Claude-style sub-agent hooks |
 | Worktree lifecycle tracking | The `WorktreeCreate` / `WorktreeRemove` hooks no longer exist in the plugin (see [Worktrees](/tmux-agent-sidebar/features/worktree/)) |
 
 ## Setup

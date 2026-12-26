@@ -32,9 +32,30 @@ pub(in crate::cli::hook) fn on_user_prompt_submit(
     // permission-mode write is not filtered by the guard the list keeps
     // closed. Read-gated: a failed read skips the cleanup rather than
     // reading as "nothing to clear" (audit 2026-11-26 L-hook-3 posture).
-    let leftovers = tmux::get_pane_options(pane, &[tmux::PANE_STOP_PENDING, tmux::PANE_SUBAGENTS])
-        .is_some_and(|reads| reads.iter().any(|v| !v.is_empty()));
-    if leftovers {
+    //
+    // A non-empty subagent list under a still-running pane with no
+    // deferred Stop is *live mid-turn work*, not a leftover: Antigravity's
+    // `PreInvocation` maps to `UserPromptSubmit` and fires before every
+    // model call, so an unconditional reclaim wiped the subagent tree on
+    // the parent's very next model call while its children were still
+    // running. Only a deferred-Stop marker or a finished pane (status !=
+    // running) makes the list stale.
+    let reclaim = tmux::get_pane_options(
+        pane,
+        &[
+            tmux::PANE_STOP_PENDING,
+            tmux::PANE_SUBAGENTS,
+            tmux::PANE_STATUS,
+        ],
+    )
+    .is_some_and(|reads| {
+        let nonempty = |i: usize| reads.get(i).is_some_and(|v| !v.is_empty());
+        let stop_pending = nonempty(0);
+        let subagents = nonempty(1);
+        let running = reads.get(2).map(String::as_str) == Some("running");
+        stop_pending || (subagents && !running)
+    });
+    if reclaim {
         with_subagent_lock(pane, || {
             tmux::apply_pane_options(
                 pane,
@@ -829,6 +850,39 @@ mod tests {
             tmux::test_mock::get(pane, tmux::PANE_PERMISSION_MODE).as_deref(),
             Some("default"),
             "the reclaimed pane's permission mode must be writable again"
+        );
+    }
+
+    #[test]
+    fn on_user_prompt_submit_preserves_live_subagents_mid_turn() {
+        // Antigravity maps PreInvocation to UserPromptSubmit and fires it
+        // before every model call in a turn. A running pane whose subagent
+        // list is non-empty with no deferred Stop is mid-turn work, not a
+        // leftover from a prior turn — reclaiming it erased the tree rows
+        // while the children were still alive.
+        let _guard = tmux::test_mock::install();
+        let pane = "%PROMPT_LIVE_SUBAGENTS";
+        tmux::test_mock::set(pane, tmux::PANE_STATUS, "running");
+        tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, ",Explore:sub-1");
+        tmux::test_mock::set(pane, tmux::PANE_SUBAGENT_SESSIONS, "child-sess-1:sub-1");
+        let ctx = AgentContext {
+            agent: "antigravity",
+            cwd: "/repo",
+            permission_mode: "",
+            worktree: &None,
+            session_id: &None,
+        };
+
+        let exit = on_user_prompt_submit(pane, &ctx, "same turn");
+        assert_eq!(exit, 0);
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_SUBAGENTS).as_deref(),
+            Some(",Explore:sub-1"),
+            "a mid-turn continuation must not clear live subagent rows"
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_SUBAGENT_SESSIONS).as_deref(),
+            Some("child-sess-1:sub-1")
         );
     }
 

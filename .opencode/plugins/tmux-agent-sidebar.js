@@ -830,6 +830,14 @@ export default {
     // child sessionID → parent sessionID, from session.created and the
     // prompt-time session.get lookup.
     const parents = new Map();
+    // Child sessionID → { root, type } for subagents currently shown as
+    // tree rows in the sidebar (`@pane_subagents`). Mirrors
+    // `activeChildTurns`: a child is added when its turn starts and removed
+    // when that turn drains, so the row does not linger after the task
+    // completes. The short id (prefix `ses_` stripped) becomes the tree
+    // tag; the full child session id rides along as the start-time session
+    // mapping so the stop drains both the liveness and mapping lists.
+    const liveSubagents = new Map();
 
     // One-time server lookups are bounded so a hung RPC cannot wedge the
     // pump or the hook chain (audit 2026-11-25 M-bridge-1).
@@ -865,6 +873,18 @@ export default {
       if (projectID && myProjectID) return true; // same project, directory unknown on one side
       if (projectID || myProjectID) return false; // only one side known: cannot confirm
       return true;
+    };
+    // The subagent's agent name (`explore`, `build`, …) from a session
+    // record (`session.created` info, `session.get`, or the experimental.idle
+    // background entry). The record shape has carried it flat as a string;
+    // tolerate an object `{ name }` for forward compatibility.
+    const agentNameOf = (info) => {
+      const agent = info?.agent;
+      if (typeof agent === "string" && agent !== "") return agent;
+      if (agent && typeof agent.name === "string" && agent.name !== "") {
+        return agent.name;
+      }
+      return "";
     };
     const lookupSessionInfo = async (session_id) => {
       if (sessionProjects.has(session_id)) return sessionProjects.get(session_id);
@@ -904,6 +924,7 @@ export default {
               directory,
               parentID: sessionIdOf(session.parentID),
               title: typeof session.title === "string" ? session.title : "",
+              agent: agentNameOf(session),
             };
           }
         }
@@ -1027,6 +1048,43 @@ export default {
       }
     };
 
+    // OpenCode session ids are `ses_<suffix>`; the tree renders the first
+    // four characters of the subagent id, so strip the shared prefix or
+    // every row would tag as `#ses_`.
+    const subagentIdOf = (child) => child.replace(/^ses[_-]/, "");
+    const subagentTypeOf = (child, hint) => {
+      if (typeof hint === "string" && hint !== "") return hint;
+      const cached = sessionProjects.get(child);
+      return typeof cached?.agent === "string" && cached.agent !== ""
+        ? cached.agent
+        : "subagent";
+    };
+    const startSubagent = (child, root, hint = "") => {
+      if (liveSubagents.has(child)) return;
+      const type = subagentTypeOf(child, hint);
+      liveSubagents.set(child, { root, type });
+      hook("subagent-start", {
+        cwd,
+        session_id: root,
+        agent_type: type,
+        agent_id: subagentIdOf(child),
+        child_session_id: child,
+      });
+    };
+    const stopSubagent = (child) => {
+      const entry = liveSubagents.get(child);
+      if (!entry) return;
+      liveSubagents.delete(child);
+      hook("subagent-stop", {
+        cwd,
+        session_id: entry.root,
+        agent_type: entry.type,
+        agent_id: subagentIdOf(child),
+        child_session_id: child,
+        last_message: "",
+      });
+    };
+
     // While no main session is known every event passes through (the
     // pre-gating behavior); once one is learned, foreign sessions are
     // dropped. Concurrent mains all pass — each routes to its own pane.
@@ -1117,6 +1175,7 @@ export default {
         tool_input: {},
         tool_response: null,
       });
+      startSubagent(child, root);
     };
 
     // A child turn ended: release it and forward the held stop when the
@@ -1125,6 +1184,7 @@ export default {
       const entry = activeChildTurns.get(child);
       if (!entry) return;
       activeChildTurns.delete(child);
+      stopSubagent(child);
       const root = entry.root;
       if (activeTurns.has(root) || rootHasActiveChildren(root)) return;
       hook("stop", { cwd, session_id: root, last_message: "" });
@@ -1155,6 +1215,7 @@ export default {
       for (const [child, entry] of [...activeChildTurns]) {
         if (now - entry.at < TURN_STALE_MS) continue;
         activeChildTurns.delete(child);
+        stopSubagent(child);
         const root = entry.root;
         if (activeTurns.has(root) || rootHasActiveChildren(root)) continue;
         await stopIfPaneRunning(root);
@@ -1299,12 +1360,14 @@ export default {
                 at: Date.now(),
               });
             }
+            startSubagent(child, session_id, item.agent);
           }
           // The list is authoritative: a tracked child it no longer
           // reports has drained, even if its terminal event was lost.
           for (const [child, entry] of [...activeChildTurns]) {
             if (entry.root === session_id && !listed.has(child)) {
               activeChildTurns.delete(child);
+              stopSubagent(child);
             }
           }
           pruneSessionCaches();
@@ -1378,6 +1441,7 @@ export default {
                         : "",
                   parentID,
                   title: typeof info?.title === "string" ? info.title : "",
+                  agent: agentNameOf(info),
                 });
                 pruneSessionCaches();
                 if (parentID) {
@@ -1506,11 +1570,18 @@ export default {
                   // this session's pane (H-bridge-1): the last child's
                   // terminal event — or the idle hook's drained re-fire —
                   // sends it. A shutdown interrupt kills the children with
-                  // the daemon, so no drain stop would ever come — that
-                  // one always lands.
+                  // the daemon, so no drain stop would ever come — drain
+                  // their tree rows here and always land the stop.
                   const shutdown =
                     event.type === "session.execution.interrupted" &&
                     data.reason === "shutdown";
+                  if (shutdown) {
+                    for (const [child, entry] of [...activeChildTurns]) {
+                      if (entry.root !== session_id) continue;
+                      activeChildTurns.delete(child);
+                      stopSubagent(child);
+                    }
+                  }
                   if (shutdown || !rootHasActiveChildren(session_id)) {
                     hook("stop", { cwd, session_id, last_message: "" });
                   }

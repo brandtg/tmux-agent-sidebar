@@ -147,6 +147,8 @@ fi
                 projectID: override.projectID ?? projectID ?? "",
                 location: { directory: override.directory ?? sessionDirectory },
                 title: override.title ?? titles[sessionID] ?? "",
+                parentID: override.parentID ?? "",
+                agent: override.agent ?? "",
               };
             }
             if (!sessionDirectory) throw new Error("not found");
@@ -1579,10 +1581,13 @@ test("a background subagent keeps the pane running until it drains (H-bridge-1)"
       "session-title " + JSON.stringify({ cwd: "/repo", session_id: MAIN, title: "Main" }),
       "user-prompt-submit " + JSON.stringify({ cwd: "/repo", session_id: MAIN, prompt: "run agents" }),
       // The child's start lights the pane (activity forward, routed under
-      // the root main so it resolves against the pane's own binding).
+      // the root main so it resolves against the pane's own binding) and
+      // adds its tree row.
       "activity-log " + JSON.stringify({ cwd: "/repo", session_id: MAIN, tool_name: "Agent", tool_input: {}, tool_response: null }),
+      "subagent-start " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "subagent", agent_id: "child", child_session_id: CHILD }),
       // NO stop after the main's succeeded — held while the child runs.
       "activity-log " + JSON.stringify({ cwd: "/repo", session_id: MAIN, tool_name: "read", tool_input: {}, tool_response: { output: "o", metadata: null } }),
+      "subagent-stop " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "subagent", agent_id: "child", child_session_id: CHILD, last_message: "" }),
       "stop " + JSON.stringify({ cwd: "/repo", session_id: MAIN, last_message: "" }),
     ]);
   } finally {
@@ -1609,8 +1614,12 @@ test("two background subagents stop the pane only after the last one drains", as
     assert.deepEqual(h.events(), [
       "user-prompt-submit " + JSON.stringify({ cwd: "/repo", session_id: MAIN, prompt: "go" }),
       "activity-log " + JSON.stringify({ cwd: "/repo", session_id: MAIN, tool_name: "Agent", tool_input: {}, tool_response: null }),
+      "subagent-start " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "subagent", agent_id: "c1", child_session_id: "ses_c1" }),
       "activity-log " + JSON.stringify({ cwd: "/repo", session_id: MAIN, tool_name: "Agent", tool_input: {}, tool_response: null }),
+      "subagent-start " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "subagent", agent_id: "c2", child_session_id: "ses_c2" }),
+      "subagent-stop " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "subagent", agent_id: "c1", child_session_id: "ses_c1", last_message: "" }),
       "activity-log " + JSON.stringify({ cwd: "/repo", session_id: MAIN, tool_name: "bash", tool_input: {}, tool_response: { output: "o", metadata: null } }),
+      "subagent-stop " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "subagent", agent_id: "c2", child_session_id: "ses_c2", last_message: "" }),
       "stop " + JSON.stringify({ cwd: "/repo", session_id: MAIN, last_message: "" }),
     ]);
   } finally {
@@ -1633,6 +1642,8 @@ test("a mid-turn child finishing never stops the pane under a running main turn"
     assert.deepEqual(h.events(), [
       "user-prompt-submit " + JSON.stringify({ cwd: "/repo", session_id: MAIN, prompt: "go" }),
       "activity-log " + JSON.stringify({ cwd: "/repo", session_id: MAIN, tool_name: "Agent", tool_input: {}, tool_response: null }),
+      "subagent-start " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "subagent", agent_id: "child", child_session_id: CHILD }),
+      "subagent-stop " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "subagent", agent_id: "child", child_session_id: CHILD, last_message: "" }),
       // Exactly one stop, from the main turn's own terminal event.
       "stop " + JSON.stringify({ cwd: "/repo", session_id: MAIN, last_message: "" }),
     ]);
@@ -1659,6 +1670,8 @@ test("a child starting after the main stop flips the pane back via an activity f
       "user-prompt-submit " + JSON.stringify({ cwd: "/repo", session_id: MAIN, prompt: "go" }),
       "stop " + JSON.stringify({ cwd: "/repo", session_id: MAIN, last_message: "" }),
       "activity-log " + JSON.stringify({ cwd: "/repo", session_id: MAIN, tool_name: "Agent", tool_input: {}, tool_response: null }),
+      "subagent-start " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "subagent", agent_id: "child", child_session_id: CHILD }),
+      "subagent-stop " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "subagent", agent_id: "child", child_session_id: CHILD, last_message: "" }),
       "stop " + JSON.stringify({ cwd: "/repo", session_id: MAIN, last_message: "" }),
     ]);
   } finally {
@@ -1680,6 +1693,8 @@ test("a failed child releases the turn and drains the pane with a plain stop", a
     assert.deepEqual(h.events(), [
       "user-prompt-submit " + JSON.stringify({ cwd: "/repo", session_id: MAIN, prompt: "go" }),
       "activity-log " + JSON.stringify({ cwd: "/repo", session_id: MAIN, tool_name: "Agent", tool_input: {}, tool_response: null }),
+      "subagent-start " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "subagent", agent_id: "child", child_session_id: CHILD }),
+      "subagent-stop " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "subagent", agent_id: "child", child_session_id: CHILD, last_message: "" }),
       // The child's failure is the child's — the drain lands a plain stop,
       // not the turn-level stop-failure.
       "stop " + JSON.stringify({ cwd: "/repo", session_id: MAIN, last_message: "" }),
@@ -1704,6 +1719,10 @@ test("a shutdown interrupt always stops the pane even with children tracked", as
     assert.deepEqual(h.events(), [
       "user-prompt-submit " + JSON.stringify({ cwd: "/repo", session_id: MAIN, prompt: "go" }),
       "activity-log " + JSON.stringify({ cwd: "/repo", session_id: MAIN, tool_name: "Agent", tool_input: {}, tool_response: null }),
+      "subagent-start " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "subagent", agent_id: "child", child_session_id: CHILD }),
+      // Daemon shutdown kills the child too: drain its tree row before the
+      // stop so the pane cannot defer onto a dead subagent.
+      "subagent-stop " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "subagent", agent_id: "child", child_session_id: CHILD, last_message: "" }),
       "stop " + JSON.stringify({ cwd: "/repo", session_id: MAIN, last_message: "" }),
     ]);
   } finally {
@@ -1736,7 +1755,11 @@ test("the experimental.idle background list holds and releases the stop", async 
 
     assert.deepEqual(h.events(), [
       "user-prompt-submit " + JSON.stringify({ cwd: "/repo", session_id: MAIN, prompt: "go" }),
+      // The idle hook's background entry teaches the bridge the child and
+      // emits its tree row with the agent name it carries.
+      "subagent-start " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "explore", agent_id: "child", child_session_id: CHILD }),
       "activity-log " + JSON.stringify({ cwd: "/repo", session_id: MAIN, tool_name: "read", tool_input: {}, tool_response: { output: "o", metadata: null } }),
+      "subagent-stop " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "explore", agent_id: "child", child_session_id: CHILD, last_message: "" }),
       "stop " + JSON.stringify({ cwd: "/repo", session_id: MAIN, last_message: "" }),
     ]);
   } finally {
@@ -2081,6 +2104,57 @@ test("form replies unwrap the form owner and unbind empty/global owners (B-24)",
     assert.ok(replies[2].includes('"session_id":""') && replies[2].includes("bind=0"), replies[2]);
   } finally {
     delete process.env.TMUX_RECORD_ENV;
+    h.dispose();
+  }
+});
+
+// The sidebar's subagent tree is driven by SubagentStart/SubagentStop.
+// OpenCode has no upstream subagent hook, so the bridge derives the pair
+// from a child session's turns: start when the child turn starts, stop
+// when it drains, with the session's `agent` name as the display type and
+// the shared `ses_` id prefix stripped so the tree tag is distinct.
+test("a child turn emits subagent tree start/stop with the session agent", async () => {
+  const h = await loadPlugin();
+  try {
+    const plugin = await h.init("/repo");
+    await plugin.prompt({ sessionID: MAIN, prompt: { text: "go" } });
+    await plugin.event({
+      type: "session.created",
+      data: { sessionID: "ses_abc123", info: { parentID: MAIN, agent: "explore", title: "sub" } },
+    });
+    await plugin.event({ type: "session.execution.started", data: { sessionID: "ses_abc123" } });
+    await plugin.event({ type: "session.execution.succeeded", data: { sessionID: "ses_abc123" } });
+    await settle(h);
+
+    assert.deepEqual(h.events(), [
+      "user-prompt-submit " + JSON.stringify({ cwd: "/repo", session_id: MAIN, prompt: "go" }),
+      "activity-log " + JSON.stringify({ cwd: "/repo", session_id: MAIN, tool_name: "Agent", tool_input: {}, tool_response: null }),
+      "subagent-start " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "explore", agent_id: "abc123", child_session_id: "ses_abc123" }),
+      "subagent-stop " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "explore", agent_id: "abc123", child_session_id: "ses_abc123", last_message: "" }),
+    ]);
+  } finally {
+    h.dispose();
+  }
+});
+
+test("a missed session.created resolves the child's agent via the server lookup", async () => {
+  const h = await loadPlugin({
+    sessions: { ses_def456: { parentID: MAIN, agent: "build", directory: "/repo" } },
+  });
+  try {
+    const plugin = await h.init("/repo");
+    await plugin.prompt({ sessionID: MAIN, prompt: { text: "go" } });
+    await plugin.event({ type: "session.execution.started", data: { sessionID: "ses_def456" } });
+    await plugin.event({ type: "session.execution.succeeded", data: { sessionID: "ses_def456" } });
+    await settle(h);
+
+    assert.deepEqual(h.events(), [
+      "user-prompt-submit " + JSON.stringify({ cwd: "/repo", session_id: MAIN, prompt: "go" }),
+      "activity-log " + JSON.stringify({ cwd: "/repo", session_id: MAIN, tool_name: "Agent", tool_input: {}, tool_response: null }),
+      "subagent-start " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "build", agent_id: "def456", child_session_id: "ses_def456" }),
+      "subagent-stop " + JSON.stringify({ cwd: "/repo", session_id: MAIN, agent_type: "build", agent_id: "def456", child_session_id: "ses_def456", last_message: "" }),
+    ]);
+  } finally {
     h.dispose();
   }
 });
