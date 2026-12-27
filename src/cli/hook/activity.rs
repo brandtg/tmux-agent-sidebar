@@ -192,12 +192,11 @@ pub(super) fn handle_activity_log(
     // Claude has no prompt pending at PostToolUse time — its `PostToolUse`
     // IS the resume signal — so it stays unguarded by the pending-action
     // gate (the post-turn dangling guard below is a different concern).
+    let wait_reason = reads.get(1).map(String::as_str).unwrap_or_default();
     let pending_action = (agent_name == crate::tmux::OPENCODE_AGENT
         || agent_name == crate::tmux::ANTIGRAVITY_AGENT)
         && current_status == "waiting"
-        && super::handlers::is_pending_action_wait_reason(
-            reads.get(1).map(String::as_str).unwrap_or_default(),
-        );
+        && super::handlers::is_pending_action_wait_reason(wait_reason);
     // Hermes is excluded from the promotion below. Its turns are bracketed
     // by `pre_llm_call` (→ running) and `post_llm_call` (→ idle), but its
     // background forks (skill review, side questions) emit `post_tool_call`
@@ -225,17 +224,20 @@ pub(super) fn handle_activity_log(
     // the `on_tool_start` dangling-call guard). Waiting/error/empty still
     // promote: they are mid-turn or unclaimed states.
     //
-    // Exception, same as `on_tool_start`: a tool result from a DIFFERENT
+    // Exceptions, same as `on_tool_start`: a tool result from a DIFFERENT
     // session than the pane's binding is a session adoption in progress —
     // a continued-in handoff keeps tooling under a fresh session id with
     // no `UserPromptSubmit`, and its results are real work the pane must
-    // render (see `session_takeover`).
+    // render (see `session_takeover`) — and `session_resumed_compact` marks
+    // an auto-compact mid-turn resume whose tool calls continue under the
+    // same session id without a `UserPromptSubmit`.
     let claude_post_turn = agent_name == crate::tmux::CLAUDE_AGENT
         && (current_status == "idle" || current_status == "background")
         && !super::handlers::session_takeover(
             session_id,
             reads.get(4).map(String::as_str).unwrap_or_default(),
-        );
+        )
+        && !super::handlers::is_compact_resume_wait_reason(wait_reason);
     if agent_name != crate::tmux::HERMES_AGENT
         && !claude_post_turn
         && !agy_internal_churn
@@ -852,6 +854,39 @@ mod tests {
         );
         // The entry itself must still land.
         assert!(fs::read_to_string(&path).unwrap().contains("|Bash|recap"));
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn handle_activity_log_promotes_compact_resumed_idle_with_same_session() {
+        // If the pane is still `idle` + `session_resumed_compact` when a
+        // PostToolUse lands (e.g. PreToolUse raced SessionStart or was
+        // dropped), the completion itself must still lift the compact
+        // marker and promote the pane — even though the session id matches
+        // the pane's binding (not a `session_takeover`).
+        let _guard = tmux::test_mock::install();
+        let pane_id = "%CLI_COMPACT_RESUME";
+        let path = crate::activity::log_file_path(pane_id);
+        let _ = fs::remove_file(&path);
+        tmux::test_mock::set(pane_id, tmux::PANE_STATUS, "idle");
+        tmux::test_mock::set(pane_id, tmux::PANE_SESSION_ID, "sess-compact");
+        tmux::test_mock::set(pane_id, tmux::PANE_WAIT_REASON, "session_resumed_compact");
+
+        handle_activity_log(
+            pane_id,
+            "claude",
+            "Bash",
+            &json!({"command": "rg foo"}),
+            &Value::Null,
+            Some("sess-compact"),
+        );
+
+        assert_eq!(
+            tmux::test_mock::get(pane_id, tmux::PANE_STATUS).as_deref(),
+            Some("running")
+        );
+        assert!(!tmux::test_mock::contains(pane_id, tmux::PANE_WAIT_REASON));
+        assert!(tmux::test_mock::contains(pane_id, tmux::PANE_STARTED_AT));
         fs::remove_file(&path).ok();
     }
 
