@@ -220,6 +220,75 @@ fn hook_sh_claude_user_prompt_submit_records_prompt() {
 
 #[test]
 #[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
+fn hook_sh_claude_compact_resume_tool_events_promote_running() {
+    // Auto-compact mid-turn fires SessionStart(source=compact) and then
+    // continues the interrupted turn's tools under the SAME session id
+    // with no UserPromptSubmit. Regression for the pane sitting at
+    // idle + "resumed (compact)" while Bash calls were running.
+    let server = ScopedServer::spawn_hookpipe();
+    let plugin = stage_plugin_dir();
+
+    let (code, out) = run_hook(
+        plugin.path(),
+        &server.pane,
+        "claude",
+        "session-start",
+        r#"{"session_id":"e2e-compact","hook_event_name":"SessionStart","source":"compact"}"#,
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(server.pane_option("@pane_status"), "idle");
+    assert_eq!(
+        server.pane_option("@pane_wait_reason"),
+        "session_resumed_compact"
+    );
+
+    let (code, out) = run_hook(
+        plugin.path(),
+        &server.pane,
+        "claude",
+        "tool-start",
+        r#"{"session_id":"e2e-compact","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        server.pane_option("@pane_status"),
+        "running",
+        "a post-compact tool call in the same session must promote the pane"
+    );
+    assert!(
+        server.pane_option("@pane_wait_reason").is_empty(),
+        "resuming after compact must clear the resumed (compact) label"
+    );
+    assert!(!server.pane_option("@pane_started_at").is_empty());
+
+    // Once Stop lands, post-turn dangling calls are blocked again.
+    let (code, out) = run_hook(
+        plugin.path(),
+        &server.pane,
+        "claude",
+        "stop",
+        r#"{"session_id":"e2e-compact","hook_event_name":"Stop"}"#,
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(server.pane_option("@pane_status"), "idle");
+
+    let (code, out) = run_hook(
+        plugin.path(),
+        &server.pane,
+        "claude",
+        "activity-log",
+        r#"{"session_id":"e2e-compact","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"ls"},"tool_response":{"stdout":"ok"}}"#,
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        server.pane_option("@pane_status"),
+        "idle",
+        "post-Stop dangling PostToolUse must still not promote"
+    );
+}
+
+#[test]
+#[ignore = "requires local tmux; mutates process-global env (run via make test-ignored)"]
 fn hook_sh_codex_session_start_writes_agent_identity() {
     let server = ScopedServer::spawn_hookpipe();
     let plugin = stage_plugin_dir();

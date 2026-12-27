@@ -205,14 +205,17 @@ pub(in crate::cli::hook) fn on_tool_start(pane: &str, ctx: &AgentContext<'_>) ->
     if ctx.agent == crate::tmux::HERMES_AGENT {
         return (0, false);
     }
-    // One batched read for status, the run clock, and the session binding
-    // the post-turn guard compares against (audit 2026-11-19 C2 pattern).
+    // One batched read for status, the run clock, the session binding
+    // the post-turn guard compares against, and the wait reason that
+    // distinguishes a post-compact resume from a post-Stop idle (audit
+    // 2026-11-19 C2 pattern).
     let Some(reads) = tmux::get_pane_options(
         pane,
         &[
             tmux::PANE_STATUS,
             tmux::PANE_STARTED_AT,
             tmux::PANE_SESSION_ID,
+            tmux::PANE_WAIT_REASON,
         ],
     ) else {
         // A failed read must not read as an unclaimed pane — an empty
@@ -241,17 +244,24 @@ pub(in crate::cli::hook) fn on_tool_start(pane: &str, ctx: &AgentContext<'_>) ->
     // are mid-turn states (stranded permission denial, auto-retry), and
     // an empty status is an unclaimed pane.
     //
-    // Exception: a tool call from a DIFFERENT session than the pane's
-    // binding is a session adoption in progress (see
-    // `session_takeover`) — a continued-in handoff re-keys the pane's
-    // conversation to a fresh session id and keeps tooling with no
-    // `UserPromptSubmit` ever firing. Those calls are the new session's
-    // real turn and must promote, or the freshly adopted session renders
-    // idle while it works.
+    // Exceptions:
+    // - A tool call from a DIFFERENT session than the pane's binding is a
+    //   session adoption in progress (see `session_takeover`) — a
+    //   continued-in handoff re-keys the pane's conversation to a fresh
+    //   session id and keeps tooling with no `UserPromptSubmit` ever firing.
+    //   Those calls are the new session's real turn and must promote, or the
+    //   freshly adopted session renders idle while it works.
+    // - `session_resumed_compact` means this `idle` came from
+    //   `SessionStart(compact)`, not `Stop`: auto-compact continues the
+    //   interrupted turn's tool calls under the same session id with no
+    //   `UserPromptSubmit` (observed live 2026-12-27: pane stuck on
+    //   `idle` + "resumed (compact)" while Bash calls ran).
     let bound = reads.get(2).map(String::as_str).unwrap_or_default();
+    let wait_reason = reads.get(3).map(String::as_str).unwrap_or_default();
     if ctx.agent == crate::tmux::CLAUDE_AGENT
         && (current_status == "idle" || current_status == "background")
         && !super::status_priority::session_takeover(ctx.session_id.as_deref(), bound)
+        && !super::status_priority::is_compact_resume_wait_reason(wait_reason)
     {
         return (0, false);
     }
@@ -1107,6 +1117,62 @@ mod tests {
         assert!(
             !tmux::test_mock::contains(pane, tmux::PANE_STARTED_AT),
             "no run clock without a real turn opener"
+        );
+    }
+
+    #[test]
+    fn on_tool_start_promotes_compact_resumed_turn_without_user_prompt() {
+        // Auto-compact mid-turn: `SessionStart(compact)` parks the pane at
+        // `idle` + `session_resumed_compact`, and the resumed turn's tool
+        // calls continue under the SAME session id with no `UserPromptSubmit`.
+        // Once the turn ends, `Stop` clears the marker so a later dangling
+        // post-turn call is blocked again.
+        let _guard = tmux::test_mock::install();
+        let pane = "%TOOL_START_COMPACT";
+        let sid = Some("sess-compact".to_string());
+        let ctx = AgentContext {
+            agent: "claude",
+            cwd: "/repo",
+            permission_mode: "auto",
+            worktree: &None,
+            session_id: &sid,
+        };
+        super::super::session::on_session_start(pane, &ctx, "compact");
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("idle")
+        );
+
+        let (exit, mutated) = on_tool_start(pane, &ctx);
+        assert_eq!(exit, 0);
+        assert!(mutated, "a compact-resumed tool call must promote the pane");
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("running")
+        );
+        assert!(!tmux::test_mock::contains(pane, tmux::PANE_WAIT_REASON));
+        assert!(tmux::test_mock::contains(pane, tmux::PANE_STARTED_AT));
+
+        // Turn ends: Stop clears the marker and returns the pane to idle.
+        on_stop(
+            pane,
+            &ctx,
+            "",
+            None,
+            &[],
+            Some(crate::desktop_notification::DesktopNotificationSettings {
+                enabled: false,
+                events: Default::default(),
+            }),
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
+            Some("idle")
+        );
+        let (_, mutated_after_stop) = on_tool_start(pane, &ctx);
+        assert!(
+            !mutated_after_stop,
+            "post-Stop dangling calls must still be blocked once the compact marker is gone"
         );
     }
 

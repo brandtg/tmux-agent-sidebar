@@ -75,6 +75,20 @@ pub(in crate::cli::hook) fn session_takeover(event_session: Option<&str>, bound:
     }
 }
 
+/// Whether the pane's `idle` state came from `SessionStart` (`source=compact`)
+/// rather than from `Stop`. Auto-compact fires `SessionStart(compact)` in the
+/// middle of a turn — `on_session_start` parks the pane at `idle` with
+/// `session_resumed_compact` — and the interrupted turn then continues its
+/// tool calls under the SAME session id with no `UserPromptSubmit` to
+/// re-open it. Without this exemption the post-turn dangling-call guard
+/// mistakes those real calls for post-`Stop` background churn and holds the
+/// pane at `idle` ("resumed (compact)") while it works. A genuine post-`Stop`
+/// pane never carries the reason (`on_stop` → `clear_run_state` unsets
+/// `@pane_wait_reason`), so dangling calls after `Stop` stay blocked.
+pub(in crate::cli::hook) fn is_compact_resume_wait_reason(wait_reason: &str) -> bool {
+    wait_reason == "session_resumed_compact"
+}
+
 /// Status `Notification` should land in.
 pub(in crate::cli::hook) fn resolve_notification_status(
     wait_reason: &str,
@@ -171,5 +185,13 @@ mod tests {
         // Missing or empty session ids carry no evidence either way.
         assert!(!session_takeover(None, "old-session"));
         assert!(!session_takeover(Some(""), "old-session"));
+    }
+
+    #[test]
+    fn is_compact_resume_wait_reason_matches_only_compact_marker() {
+        assert!(is_compact_resume_wait_reason("session_resumed_compact"));
+        assert!(!is_compact_resume_wait_reason("session_resumed"));
+        assert!(!is_compact_resume_wait_reason("permission_prompt"));
+        assert!(!is_compact_resume_wait_reason(""));
     }
 }
