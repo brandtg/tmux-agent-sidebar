@@ -1,6 +1,6 @@
 ---
 title: Quick switcher
-description: An alt-tab for agents — fuzzy-find any live agent pane and jump, attention-needing agents first.
+description: An alt-tab for agents — fuzzy-find any live agent pane and jump, flagged and attention-needing agents first.
 ---
 
 import { Image } from 'astro:assets';
@@ -8,7 +8,7 @@ import switcher from '../../../assets/captures/switcher.png';
 
 <Image src={switcher} alt="the quick switcher popup — a fuzzy list of agent panes with status icons, the selection resting on the agent to jump to next" densities={[1.5, 2]} />
 
-The quick switcher is an alt-tab between agents. Open it from anywhere, type a few letters, `Enter` — and your tmux client lands on that pane. With no query the list leads with the agents that need attention (a finished turn or a waiting prompt); when none do, it orders by jump recency and the selection starts on the pane you were last on before this one, so `<key> <enter> <key> <enter>` bounces between the two agents you're working in.
+The quick switcher is an alt-tab between agents. Open it from anywhere, type a few letters, `Enter` — and your tmux client lands on that pane. With no query the list leads with the agents you flagged (`f` in the sidebar), then agents that need attention (a finished turn or a waiting prompt); within each group it orders by jump recency, and the selection starts on the pane you were last on before this one, so `<key> <enter> <key> <enter>` bounces between the two agents you're working in.
 
 ## Opening it
 
@@ -21,7 +21,7 @@ The list holds agent panes only — it is an alt-tab between agents, so the side
 
 ## Jump history
 
-Every jump is recorded in the `@sidebar_switch_mru` tmux option (most recent first, 32 entries), so the recency ordering survives restarts. Agents that need attention rank ahead of the rest regardless of recency — within each group, recency orders them. Typing a query switches ranking to relevance — recency is no opinion about what you're searching for — with attention entries leading only among equal matches; clearing the query restores the attention-first default.
+Every jump is recorded in the `@sidebar_switch_mru` tmux option (most recent first, 32 entries), so the recency ordering survives restarts. Flagged agents rank ahead of everything, then agents that need attention — within each group, recency orders them. Typing a query switches ranking to relevance — recency is no opinion about what you're searching for — with flagged and attention entries leading only among equal matches; clearing the query restores the flagged-first default.
 
 ## Popup size
 
