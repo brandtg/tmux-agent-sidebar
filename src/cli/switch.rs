@@ -38,20 +38,22 @@
 //! the popup closes either way) — and the wheel steps the selection like
 //! the arrows.
 //!
-//! Ordering puts the agents that need attention first: a `@pane_attention`
-//! flag (done / waiting) outranks recency, so opening the switcher and
-//! pressing Enter lands on an agent that wants the user — among flagged
-//! entries the most recently jumped one leads. Only when no agent needs
+//! Ordering puts the user's inbox-pinned agents first: a `@pane_flagged`
+//! pin outranks everything, then among pinned entries (and separately
+//! among unpinned ones) a `@pane_attention` flag (done / waiting) outranks
+//! recency — so opening the switcher and pressing Enter lands on a flagged
+//! agent, or failing that one that wants the user; within each group the
+//! most recently jumped entry leads. Only when no agent is pinned or needs
 //! attention does the list fall back to plain jump recency, and the default
-//! selection is then the first entry that is not the pane you are on — the
-//! "last agent" — so `<key> <enter> <key> <enter>` still bounces between
-//! the two agents you are working in. Every jump is recorded in the
-//! `@sidebar_switch_mru` global option (most recent first, capped);
-//! never-jumped panes keep tmux order behind the jumped-to ones. With a
-//! query typed, ranking is relevance instead (recency is no opinion about
-//! what you are searching for) — attention entries lead only among equal
-//! matches — and clearing the query falls back to the attention-first
-//! default.
+//! selection is always the first ranked entry that is not the pane you are
+//! on — the "last agent" — so `<key> <enter> <key> <enter>` still bounces
+//! between the two agents you are working in, including between flagged
+//! ones. Every jump is recorded in the `@sidebar_switch_mru` global option
+//! (most recent first, capped); never-jumped panes keep tmux order behind
+//! the jumped-to ones. With a query typed, ranking is relevance instead
+//! (recency is no opinion about what you are searching for) — flagged and
+//! attention entries lead only among equal matches — and clearing the query
+//! falls back to the flagged-first default.
 //!
 //! Keys: type to filter, ↑/↓ (or Tab/Shift-Tab, Ctrl-N/Ctrl-P,
 //! Ctrl-J/Ctrl-K) to move, Enter to jump — the popup closes and the
@@ -159,12 +161,13 @@ struct SwitchEntry {
     status: PaneStatus,
     /// The `@pane_attention` flag from the snapshot — drives the icon's
     /// done/waiting flash, exactly like the sidebar's rows. It also ranks
-    /// the entry: a flagged agent leads the list (see
-    /// [`SwitchState::refresh`]).
+    /// the entry within its flag group (see [`SwitchState::refresh`]).
     attention: PaneAttention,
     /// The `@pane_flagged` inbox pin from the snapshot — renders the
     /// orange `┃` left-gutter marker on the identity line, matching the
-    /// sidebar's rows.
+    /// sidebar's rows. It also ranks the entry: flagged agents lead the
+    /// list regardless of attention or recency (see
+    /// [`SwitchState::refresh`]).
     flagged: bool,
     /// When the current run started (unix seconds), for the compact elapsed
     /// cue next to the session name on running entries.
@@ -614,27 +617,28 @@ impl SwitchState {
             .map(|(i, _)| self.entries[*i].pane_id.as_str())
     }
 
-    /// Swap in a fresh snapshot. Entries are (re-)ordered with the agents
-    /// that need attention first — within each group by jump recency,
-    /// never-jumped panes keeping their tmux order behind the jumped-to
-    /// ones — then the selection stays pinned to its pane: the refresh may
-    /// reorder or drop entries under the cursor, and an index would
-    /// silently move the selection onto a different agent. No pinned pane
-    /// (first load, or the selection's pane died) falls back to the
-    /// attention-first default.
+    /// Swap in a fresh snapshot. Entries are (re-)ordered with the
+    /// user-flagged agents first, then among each flag group the agents
+    /// that need attention, then by jump recency — never-jumped panes keep
+    /// their tmux order behind the jumped-to ones — then the selection
+    /// stays pinned to its pane: the refresh may reorder or drop entries
+    /// under the cursor, and an index would silently move the selection
+    /// onto a different agent. No pinned pane (first load, or the
+    /// selection's pane died) falls back to the flagged-first default.
     fn refresh(&mut self, entries: Vec<SwitchEntry>) {
         let pinned = self
             .ranked
             .get(self.selected)
             .map(|(i, _)| self.entries[*i].pane_id.clone());
         let mut ordered = entries;
-        // Attention first: a flagged entry (key `false`) outranks an
-        // unflagged one (key `true`) regardless of recency, so the next
-        // Enter lands on an agent that wants the user. Recency orders
-        // within each group; the stable sort keeps tmux order for the
-        // never-jumped tail.
+        // Flagged first: an inbox-pinned entry (key `false`) outranks an
+        // unpinned one (key `true`) regardless of attention or recency, so
+        // the next Enter lands on a flagged agent. Within each group,
+        // attention comes next (`false` beats `true`), then recency; the
+        // stable sort keeps tmux order for the never-jumped tail.
         ordered.sort_by_key(|e| {
             (
+                !e.flagged,
                 e.attention == PaneAttention::None,
                 self.mru
                     .iter()
@@ -2050,6 +2054,13 @@ mod tests {
         entry_from_info(&info)
     }
 
+    fn entry_at_with_flag(pane_id: &str, attention: PaneAttention, flagged: bool) -> SwitchEntry {
+        let mut info = make_info(AgentType::Claude, PaneStatus::Idle, pane_id);
+        info.attention = attention;
+        info.flagged = flagged;
+        entry_from_info(&info)
+    }
+
     fn ranked_ids(state: &SwitchState) -> Vec<&str> {
         state
             .ranked
@@ -2134,6 +2145,61 @@ mod tests {
             Some("%1".into()),
         );
         assert_eq!(state.selected_pane_id(), Some("%2"));
+    }
+
+    // ─── inbox-flag-first ordering ───────────────────────────────────
+
+    #[test]
+    fn flagged_entries_rank_ahead_of_attention_and_recency() {
+        // %1 needs attention and was jumped most recently, but %2 carries
+        // the user's inbox pin: the pin leads, then attention, then recency.
+        let state = SwitchState::new(
+            vec![
+                entry_at_with_flag("%1", PaneAttention::Done, false),
+                entry_at_with_flag("%2", PaneAttention::None, true),
+                entry_at_with_flag("%3", PaneAttention::None, false),
+            ],
+            vec!["%1".into(), "%3".into()],
+            None,
+        );
+        assert_eq!(ranked_ids(&state), vec!["%2", "%1", "%3"]);
+    }
+
+    #[test]
+    fn flagged_group_is_ordered_by_attention_then_recency() {
+        // Within the flagged group attention still beats recency, and
+        // recency breaks ties.
+        let state = SwitchState::new(
+            vec![
+                entry_at_with_flag("%1", PaneAttention::None, true),
+                entry_at_with_flag("%2", PaneAttention::Done, true),
+                entry_at_with_flag("%3", PaneAttention::None, true),
+            ],
+            vec!["%3".into(), "%1".into()],
+            None,
+        );
+        assert_eq!(ranked_ids(&state), vec!["%2", "%3", "%1"]);
+    }
+
+    #[test]
+    fn default_selection_toggles_between_flagged_agents() {
+        // On flagged %1 with flagged %2 and unflagged %3: the default
+        // selection is the other highest-priority flagged agent (%2), and
+        // after jumping there the next open preselects %1 again — the
+        // alt-tab bounce is preserved within the flagged group.
+        let entries = || {
+            vec![
+                entry_at_with_flag("%1", PaneAttention::None, true),
+                entry_at_with_flag("%2", PaneAttention::None, true),
+                entry_at_with_flag("%3", PaneAttention::Done, false),
+            ]
+        };
+        let mut state = SwitchState::new(entries(), vec!["%1".into()], Some("%1".into()));
+        assert_eq!(state.selected_pane_id(), Some("%2"));
+
+        state.record_jump("%2");
+        let replay = SwitchState::new(entries(), state.mru, Some("%2".into()));
+        assert_eq!(replay.selected_pane_id(), Some("%1"));
     }
 
     // ─── entry fields ────────────────────────────────────────────────
@@ -3265,7 +3331,10 @@ mod tests {
         let mut flagged = make_info(AgentType::Codex, PaneStatus::Idle, "%2");
         flagged.flagged = true;
         flagged.prompt = "pinned".into();
-        let s = state(vec![entry_from_info(&plain), entry_from_info(&flagged)]);
+        // Flagged entries rank first, so the pinned row leads the list; move
+        // the selection down onto the plain row to observe it unselected.
+        let mut s = state(vec![entry_from_info(&plain), entry_from_info(&flagged)]);
+        s.move_selection(1);
 
         let theme = ColorTheme::default();
         let icons = StatusIcons::default();
@@ -3274,10 +3343,10 @@ mod tests {
         terminal.draw(|f| draw(f, &s, &theme, &icons, 0)).unwrap();
         let buf = terminal.backend().buffer();
 
-        // Row 4 is the second (unselected, flagged) entry's identity line
-        // (query 0, divider 1, first entry 2-3).
-        assert_eq!(buf[(1, 4)].symbol(), FLAG_MARKER);
-        assert_eq!(buf[(1, 4)].fg, theme.flag);
-        assert_ne!(buf[(1, 4)].bg, theme.selection_bg);
+        // Row 2 is the first (unselected, flagged) entry's identity line
+        // (query 0, divider 1).
+        assert_eq!(buf[(1, 2)].symbol(), FLAG_MARKER);
+        assert_eq!(buf[(1, 2)].fg, theme.flag);
+        assert_ne!(buf[(1, 2)].bg, theme.selection_bg);
     }
 }
