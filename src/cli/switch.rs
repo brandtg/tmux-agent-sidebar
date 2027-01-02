@@ -60,6 +60,10 @@
 //! invoking client lands on the pane — Esc, Ctrl-C, or Ctrl-D on an
 //! empty query to leave without jumping. Line editing is the shared
 //! [`LineEdit`] vocabulary (arrows, home/end, Ctrl-U clear, Ctrl-W kill word).
+//! The jump consumes the target's `@pane_attention` flag (`select_pane`
+//! unsets it before selecting), so the done/waiting cue clears even when
+//! the sidebar is closed — the sidebar itself is otherwise what consumes
+//! the flag on focus.
 
 use std::collections::HashSet;
 use std::io;
