@@ -8,7 +8,7 @@ import switcher from '../../../assets/captures/switcher.png';
 
 <Image src={switcher} alt="the quick switcher popup — a fuzzy list of agent panes with status icons, the selection resting on the agent to jump to next" densities={[1.5, 2]} />
 
-The quick switcher is an alt-tab between agents. Open it from anywhere, type a few letters, `Enter` — and your tmux client lands on that pane. With no query the list leads with the agents you flagged (`f` in the sidebar), then agents that need attention (a finished turn or a waiting prompt); within each group it orders by jump recency, and the selection starts on the pane you were last on before this one, so `<key> <enter> <key> <enter>` bounces between the two agents you're working in.
+The quick switcher is an alt-tab between agents. Open it from anywhere, type a few letters, `Enter` — and your tmux client lands on that pane. Landing on an agent also clears its attention flag (the finished-turn / waiting-prompt cue), even when the sidebar is closed. With no query the list leads with the agents you flagged (`f` in the sidebar), then agents that need attention (a finished turn or a waiting prompt); within each group it orders by jump recency, and the selection starts on the pane you were last on before this one, so `<key> <enter> <key> <enter>` bounces between the two agents you're working in.
 
 ## Opening it
 

@@ -2,6 +2,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use super::options::PANE_ATTENTION;
 use crate::subprocess;
 
 /// Deadline for tmux IPC; every render-path query (list-panes,
@@ -299,15 +300,28 @@ pub fn kill_window(window_id: &str) -> Result<(), String> {
 pub fn select_pane(pane_id: &str) {
     // One probe returns both targets (the audit's J2: this jump path
     // paid two `display-message` spawns here plus three more below),
-    // and the three state changes chain into a single tmux client
-    // process via tmux's `;` separator — one round trip instead of
-    // five serial ones, in the same order.
+    // and the state changes chain into a single tmux client process via
+    // tmux's `;` separator — one round trip instead of five serial
+    // ones, in the same order.
     let probe = display_message(pane_id, "#{session_id}|#{window_id}");
     let (session_id, window_id) = match probe.split_once('|') {
         Some((session_id, window_id)) => (session_id, window_id),
         None => ("", ""),
     };
-    let mut argv: Vec<&str> = Vec::new();
+    let argv = select_pane_argv(session_id, window_id, pane_id);
+    let _ = run_tmux(&argv);
+}
+
+/// The tmux command chain for [`select_pane`]. The attention flag is
+/// unset FIRST so the `after-select-pane` hook's wake-up snapshot already
+/// sees it cleared: focusing a pane consumes `@pane_attention` in the
+/// sidebar's `mark_focused_pane_seen`, but the sidebar is not always
+/// running (closed, or a popup-only setup), so the quick switcher and
+/// overview jumps land the client on the pane without anything else
+/// consuming the done/waiting flag — it used to survive the jump and keep
+/// flashing in the switcher and on sidebar reopen.
+fn select_pane_argv<'a>(session_id: &'a str, window_id: &'a str, pane_id: &'a str) -> Vec<&'a str> {
+    let mut argv: Vec<&str> = vec!["set", "-t", pane_id, "-p", "-u", "--", PANE_ATTENTION, ";"];
     if !session_id.is_empty() {
         argv.extend(["switch-client", "-t", session_id, ";"]);
     }
@@ -315,7 +329,7 @@ pub fn select_pane(pane_id: &str) {
         argv.extend(["select-window", "-t", window_id, ";"]);
     }
     argv.extend(["select-pane", "-t", pane_id]);
-    let _ = run_tmux(&argv);
+    argv
 }
 
 /// Switch the invoking tmux client to `session`'s window `index` — the
@@ -391,5 +405,49 @@ pub mod test_fail_tmux {
 
     pub(super) fn should_fail() -> bool {
         FAIL.with(|f| f.get())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_pane_chain_clears_attention_before_switching() {
+        let argv = select_pane_argv("@1", "@2", "%3");
+        assert_eq!(
+            &argv[..8],
+            &["set", "-t", "%3", "-p", "-u", "--", PANE_ATTENTION, ";"]
+        );
+        let select_position = argv
+            .iter()
+            .position(|arg| *arg == "select-pane")
+            .expect("select-pane must be in the chain");
+        assert!(
+            select_position > 7,
+            "attention unset must precede select-pane"
+        );
+        assert_eq!(&argv[select_position..], &["select-pane", "-t", "%3"]);
+    }
+
+    #[test]
+    fn select_pane_chain_skips_missing_targets() {
+        let argv = select_pane_argv("", "", "%3");
+        assert_eq!(
+            argv,
+            vec![
+                "set",
+                "-t",
+                "%3",
+                "-p",
+                "-u",
+                "--",
+                PANE_ATTENTION,
+                ";",
+                "select-pane",
+                "-t",
+                "%3",
+            ]
+        );
     }
 }
